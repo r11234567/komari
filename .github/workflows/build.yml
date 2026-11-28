@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   core:
+    needs: bundle
     name: Go tests, formatting and release policy
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -139,6 +140,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Restore the generated frontend
+        uses: ./.github/actions/restore-frontend
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
@@ -191,6 +194,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Restore the generated frontend
+        uses: ./.github/actions/restore-frontend
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
@@ -295,6 +300,8 @@ jobs:
     if: github.event_name != 'push'
     needs: core
     uses: ./.github/workflows/telemetry-storage.yml
+    with:
+      restore-frontend: true
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

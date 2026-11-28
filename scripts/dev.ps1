@@ -30,9 +30,8 @@ try {
         $env:GOTOOLCHAIN = "go" + (Get-Content -Raw .go-version).Trim()
         $env:CGO_ENABLED = "1"
         if (-not $env:CC) { $env:CC = "zig cc" }
-        if ($Mode -eq "build" -or
-            -not (Test-Path "web/public/systemUI/dist/index.html") -or
-            -not (Test-Path "web/public/bundledThemes/default/dist/index.html")) {
+        if ($Mode -ne "build") { & node scripts/build-frontend.cjs --check-built }
+        if ($Mode -eq "build" -or $LASTEXITCODE -ne 0) {
             Invoke-Checked node @("scripts/build-frontend.cjs", "--install")
         }
         switch ($Mode) {

@@ -11,6 +11,9 @@ inputs:
   artifact-name:
     description: Optional artifact name for the packed system UI.
     default: ""
+  verify-web:
+    description: Run the standalone Web dependency and unit checks before generating bundles.
+    default: 'true'
   audit-artifact-suffix:
     description: Optional suffix for audit artifacts from a matrix job.
     default: ""
@@ -31,6 +34,7 @@ runs:
       shell: bash
       env:
         WEB_SOURCE_DIR: ${{ inputs.source-dir }}
+        VERIFY_WEB: ${{ inputs.verify-web }}
         KOMARI_WEB_REF: ${{ inputs.ref }}
       run: |
         set -euxo pipefail
@@ -54,15 +58,19 @@ runs:
         node scripts/build-frontend.cjs --check-only
 
         echo "Building Komari Web bundles from $web_dir..."
-        (
-          cd "$web_dir"
-          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-install npm ci --no-audit
-          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-security npm run test:dependency-security
-          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-audit npm run audit:security
-          npm run lint
-          npm test
-        )
-        node scripts/build-frontend.cjs
+        if [[ "$VERIFY_WEB" == true ]]; then
+          (
+            cd "$web_dir"
+            bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-install npm ci --no-audit
+            bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-security npm run test:dependency-security
+            bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-audit npm run audit:security
+            npm run lint
+            npm test
+          )
+          node scripts/build-frontend.cjs
+        else
+          node scripts/build-frontend.cjs --install
+        fi
 
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}
@@ -80,7 +88,7 @@ runs:
         path: ${{ runner.temp }}/${{ inputs.artifact-name }}.tar.gz
 
     - name: Preserve dependency security logs on success or failure
-      if: always()
+      if: ${{ always() && inputs.verify-web == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: web-security-${{ github.job }}${{ inputs.audit-artifact-suffix }}-${{ github.run_id }}-${{ github.run_attempt }}
