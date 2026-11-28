@@ -103,7 +103,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
 
       - name: Run backend regression suite
         run: go test ./...
@@ -160,7 +160,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
 
       - name: Install Zig cross-compiler toolchain
         uses: ./.github/actions/setup-zig

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -21,6 +22,18 @@ func (ConfigItem) TableName() string {
 	return "configs"
 }
 
+var retiredKeys = []string{RetiredAdminKey, "auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen"}
+
+func isRetiredKey(key string) bool {
+	return slices.Contains(retiredKeys, key)
+}
+
+// PurgeRetiredSettings removes obsolete rows from an existing key/value
+// config table. Startup migrations handle older wide config tables first.
+func PurgeRetiredSettings(gdb *gorm.DB) error {
+	return gdb.Where("key IN ?", retiredKeys).Delete(&ConfigItem{}).Error
+}
+
 var (
 	db    *gorm.DB
 	SetDb = func(gdb *gorm.DB) {
@@ -28,12 +41,8 @@ var (
 		if err := db.AutoMigrate(&ConfigItem{}); err != nil {
 			panic("failed to migrate config item table: " + err.Error())
 		}
-		res := db.Where("key = ?", RetiredAdminKey).Delete(&ConfigItem{})
-		if res.Error != nil {
-			panic("failed to retire legacy administrator key: " + res.Error.Error())
-		}
-		if res.RowsAffected > 0 {
-			logger.Info("config", "retired legacy static administrator API key from configuration store", "removed_rows", res.RowsAffected)
+		if err := PurgeRetiredSettings(db); err != nil {
+			panic("failed to purge retired settings: " + err.Error())
 		}
 	}
 )
@@ -41,6 +50,9 @@ var (
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
 func GetAs[T any](key string, defaul ...any) (T, error) {
 	var t T
+	if isRetiredKey(key) {
+		return t, fmt.Errorf("setting %q is retired", key)
+	}
 	var item ConfigItem
 
 	err := db.First(&item, "key = ?", key).Error
@@ -85,7 +97,7 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 	result := make(map[string]any)
 	keyList := make([]string, 0, len(keys))
 	for k := range keys {
-		if k == RetiredAdminKey {
+		if isRetiredKey(k) {
 			continue
 		}
 		keyList = append(keyList, k)
@@ -109,7 +121,7 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 	// 收集需要写入数据库的默认值
 	var toInsert []ConfigItem
 	for k, def := range keys {
-		if k == RetiredAdminKey {
+		if isRetiredKey(k) {
 			continue
 		}
 		if _, found := foundKeys[k]; !found {
@@ -168,7 +180,7 @@ func GetManyAs[T any]() (*T, error) {
 		}
 		// 解析 json tag，处理 "key,omitempty" 格式
 		key := strings.Split(jsonTag, ",")[0]
-		if key == "" || key == "-" {
+		if key == "" || key == "-" || isRetiredKey(key) {
 			continue
 		}
 
@@ -370,7 +382,7 @@ func convertAndSet(val any, fieldVal reflect.Value) error {
 func GetAll() (map[string]any, error) {
 	var items []ConfigItem
 	result := make(map[string]any)
-	if err := db.Where("key <> ?", RetiredAdminKey).Find(&items).Error; err != nil {
+	if err := db.Where("key NOT IN ?", retiredKeys).Find(&items).Error; err != nil {
 		return nil, err
 	}
 
@@ -385,8 +397,8 @@ func GetAll() (map[string]any, error) {
 
 // Set 设置单个配置
 func Set(key string, value any) error {
-	if key == RetiredAdminKey {
-		return fmt.Errorf("legacy administrator key is retired")
+	if isRetiredKey(key) {
+		return fmt.Errorf("setting %q is retired", key)
 	}
 	oldVal := map[string]any{}
 	{
@@ -423,8 +435,10 @@ func Set(key string, value any) error {
 }
 
 func SetMany(cst map[string]any) error {
-	if _, found := cst[RetiredAdminKey]; found {
-		return fmt.Errorf("legacy administrator key is retired")
+	for _, key := range retiredKeys {
+		if _, found := cst[key]; found {
+			return fmt.Errorf("setting %q is retired", key)
+		}
 	}
 	var items []ConfigItem
 	for k, v := range cst {

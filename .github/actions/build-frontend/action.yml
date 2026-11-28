@@ -2,9 +2,6 @@ name: Build Komari web bundles
 description: Build the isolated system UI and the official default public theme from third_party/komari-web, then optionally upload both as an artifact.
 
 inputs:
-  node-version:
-    description: Node.js version used to build komari-web.
-    default: "24"
   source-dir:
     description: Submodule directory containing komari-web.
     default: third_party/komari-web
@@ -24,7 +21,11 @@ runs:
     - name: Setup Node.js
       uses: actions/setup-node@v5
       with:
-        node-version: ${{ inputs.node-version }}
+        node-version-file: .node-version
+
+    - name: Set up the repository npm version
+      shell: bash
+      run: npm install --global "npm@$(cat .npm-version)"
 
     - name: Build Komari web bundles
       shell: bash
@@ -43,49 +44,25 @@ runs:
         requested_ref="$KOMARI_WEB_REF"
         if [ -n "$requested_ref" ] && [ "$requested_ref" != "latest" ]; then
           echo "Switching $web_dir to requested ref $requested_ref"
-          cd "$web_dir"
-          git fetch --depth=1 origin "$requested_ref" || git fetch origin "$requested_ref"
-          git checkout "$requested_ref"
-          cd -
+          git -C "$web_dir" fetch --depth=1 origin "$requested_ref" || git -C "$web_dir" fetch origin "$requested_ref"
+          git -C "$web_dir" checkout --detach FETCH_HEAD
+          export KOMARI_WEB_SHA="$(git -C "$web_dir" rev-parse HEAD)"
         fi
 
         # Ref overrides may introduce a different nested protocol gitlink.
         git -C "$web_dir" submodule update --init --recursive
-        node "$web_dir/scripts/ci/check-protocol.cjs"
-        backend_proto="$(git -C third_party/komari-proto rev-parse HEAD)"
-        web_proto="$(git -C "$web_dir/third_party/komari-proto" rev-parse HEAD)"
-        if [ "$backend_proto" != "$web_proto" ]; then
-          echo "Backend/Web protocol commits differ: $backend_proto / $web_proto" >&2
-          exit 1
-        fi
+        node scripts/build-frontend.cjs --check-only
 
         echo "Building Komari Web bundles from $web_dir..."
-        cd "$web_dir"
-        bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-install npm ci --no-audit
-        bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-security npm run test:dependency-security
-        bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-audit npm run audit:security
-        npm run lint
-        npm test
-        npm run build:system
-        cd -
-
-        rm -rf web/public/systemUI
-        mkdir -p web/public/systemUI
-        cp -r "$web_dir/dist" web/public/systemUI/
-
-        grep -F '/system-assets/' web/public/systemUI/dist/index.html
-
-        cd "$web_dir"
-        npm run build
-        cd -
-
-        rm -rf web/public/bundledThemes/default
-        mkdir -p web/public/bundledThemes/default
-        cp "$web_dir/komari-theme.json" web/public/bundledThemes/default/
-        cp -r "$web_dir/dist" web/public/bundledThemes/default/
-
-        grep -F '/assets/' web/public/bundledThemes/default/dist/index.html
-        test -f web/public/bundledThemes/default/komari-theme.json
+        (
+          cd "$web_dir"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-install npm ci --no-audit
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-security npm run test:dependency-security
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-audit-check.sh" web-dependency-audit npm run audit:security
+          npm run lint
+          npm test
+        )
+        node scripts/build-frontend.cjs
 
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}

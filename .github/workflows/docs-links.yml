@@ -1,0 +1,19 @@
+name: Documentation links
+on:
+  pull_request:
+    paths:
+      - '**/*.md'
+      - 'docs/**'
+      - 'scripts/ci/check-doc-links.py'
+      - '.github/workflows/docs-links.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  links:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/ci/check-doc-links.py

@@ -21,7 +21,6 @@ type Settings struct {
 	Theme                  string `json:"theme" default:"default"`                             // 新安装默认使用官方公共主题
 	PrivateSite            bool   `json:"private_site" default:"false"`                        // 是否为私有站点，默认 false
 
-	AutoDiscoveryKey      string `json:"auto_discovery_key" default:""`          // Deprecated: 自动发现已被移除，保留以防旧配置反序列化错误
 	ScriptDomain          string `json:"script_domain" default:""`               // 自定义脚本域名
 	SendIpAddrToGuest     bool   `json:"send_ip_addr_to_guest" default:"false"`  // 是否向访客页面发送 IP 地址，默认 false
 	VisitorAuditEnabled   bool   `json:"visitor_audit_enabled" default:"false"`  // 是否允许公开访客事件写入审计日志，默认 false
@@ -32,9 +31,6 @@ type Settings struct {
 	// GeoIP 配置
 	GeoIpEnabled  bool   `json:"geo_ip_enabled" default:"true"`
 	GeoIpProvider string `json:"geo_ip_provider" default:"ipinfo"` // empty, mmdb, ip-api, geojs
-	// Deprecated: Nezha Agent compatibility has been removed; retained for configuration backward-compatibility.
-	NezhaCompatEnabled bool   `json:"nezha_compat_enabled" default:"false"`
-	NezhaCompatListen  string `json:"nezha_compat_listen" default:"0.0.0.0:5555"`
 	// OAuth 配置
 	OAuthEnabled          bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider         string `json:"o_auth_provider" default:"github"`
@@ -78,7 +74,6 @@ const (
 	ThemeKey                  = "theme"
 	PrivateSiteKey            = "private_site"
 	RetiredAdminKey           = "api_key"
-	AutoDiscoveryKeyKey       = "auto_discovery_key"
 	ScriptDomainKey           = "script_domain"
 	SendIpAddrToGuestKey      = "send_ip_addr_to_guest"
 	VisitorAuditEnabledKey    = "visitor_audit_enabled"
@@ -91,8 +86,6 @@ const (
 	BaseScriptsURLKey        = "base_scripts_url"
 	GeoIpEnabledKey          = "geo_ip_enabled"
 	GeoIpProviderKey         = "geo_ip_provider"
-	NezhaCompatEnabledKey    = "nezha_compat_enabled"
-	NezhaCompatListenKey     = "nezha_compat_listen"
 	OAuthEnabledKey          = "o_auth_enabled"
 	OAuthProviderKey         = "o_auth_provider"
 	DisablePasswordLoginKey  = "disable_password_login"
