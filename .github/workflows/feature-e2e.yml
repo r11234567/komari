@@ -40,17 +40,24 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Read the immutable Agent revision
+        id: e2e-agent-pin
+        shell: bash
+        run: |
+          revision=$(cat scripts/ci/e2e/agent-revision.txt)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - name: Checkout the repaired Agent at an immutable revision
         uses: actions/checkout@v4
         with:
           repository: r11234567/komari-agent
-          ref: b372e21da32a34a07f1e08150b8d0ed46c8def8c
+          ref: ${{ steps.e2e-agent-pin.outputs.revision }}
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Resolve runner paths after the job has acquired a runner
         run: |
           printf 'E2E_ROOT=%s/komari-e2e\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -66,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nginx libnss3-tools
-          npm install --prefix "$E2E_TOOLS" --no-audit --no-fund --no-package-lock @playwright/test@1.56.1
+          bash scripts/ci/e2e/install-browser-tools.sh "$E2E_TOOLS"
           if [[ '${{ inputs.database_only }}' != true || '${{ inputs.skip_csv }}' == true ]]; then
             "$E2E_TOOLS/node_modules/.bin/playwright" install --with-deps chromium
           fi
@@ -185,17 +192,24 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Read the immutable Agent revision
+        id: e2e-agent-pin
+        shell: bash
+        run: |
+          revision=$(cat scripts/ci/e2e/agent-revision.txt)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - name: Checkout the repaired Agent at an immutable revision
         uses: actions/checkout@v4
         with:
           repository: r11234567/komari-agent
-          ref: b372e21da32a34a07f1e08150b8d0ed46c8def8c
+          ref: ${{ steps.e2e-agent-pin.outputs.revision }}
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Resolve runner paths after the job has acquired a runner
         run: |
           printf 'E2E_ROOT=%s/komari-e2e\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -211,7 +225,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nginx libnss3-tools
-          npm install --prefix "$E2E_TOOLS" --no-audit --no-fund --no-package-lock @playwright/test@1.56.1
+          bash scripts/ci/e2e/install-browser-tools.sh "$E2E_TOOLS"
           "$E2E_TOOLS/node_modules/.bin/playwright" install --with-deps chromium
       - name: Start isolated HTTPS panel and install nonroot Agent
         run: bash scripts/ci/run-audit-check.sh e2e-entry-setup bash scripts/ci/e2e/setup.sh

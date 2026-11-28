@@ -27,22 +27,29 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Read the immutable Agent revision
+        id: e2e-agent-pin
+        shell: bash
+        run: |
+          revision=$(cat scripts/ci/e2e/agent-revision.txt)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: r11234567/komari-agent
-          ref: b372e21da32a34a07f1e08150b8d0ed46c8def8c
+          ref: ${{ steps.e2e-agent-pin.outputs.revision }}
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version-file: e2e-agent/go.mod
+          go-version-file: .go-version
           cache-dependency-path: |
             go.sum
             e2e-agent/go.sum
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version-file: .node-version
       - name: Verify all protocol and source revisions
         run: |
           export E2E_ROOT="$RUNNER_TEMP/komari-e2e" E2E_TOOLS="$RUNNER_TEMP/komari-e2e-tools"
@@ -57,7 +64,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends acl cloud-image-utils netcat-openbsd nginx openssh-client python3-pexpect qemu-system-x86 qemu-utils ubuntu-keyring
           if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -u):rw" /dev/kvm; fi
-          npm install --prefix "$RUNNER_TEMP/host-approval-tools" --no-audit --no-fund --no-package-lock @playwright/test@1.56.1
+          bash scripts/ci/e2e/install-browser-tools.sh "$RUNNER_TEMP/host-approval-tools"
           "$RUNNER_TEMP/host-approval-tools/node_modules/.bin/playwright" install --with-deps --only-shell chromium
       - name: Fetch and verify the official Ubuntu guest image
         run: |

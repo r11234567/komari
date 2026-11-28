@@ -1,6 +1,6 @@
 # 构建面板
 
-从干净检出开始，执行 `git submodule update --init --recursive`。Go 最低版本读 [go.mod](../../go.mod)；Web 在 Node 24 上走 npm 锁文件，协议固定为 gitlink。[CI 构建入口](../../.github/actions/build-frontend/action.yml)是发布权威：它校验面板和 Web 的协议 SHA 一致，运行安全、lint 和回归检查，构建两套独立 Vite 产物。
+从干净检出开始，执行 `git submodule update --init --recursive`。Go 最低版本读 [go.mod](../../go.mod)，CI 编译器读 [.go-version](../../.go-version)。Web 使用 [.node-version](../../.node-version) 和 [.npm-version](../../.npm-version)，协议由 gitlink 固定。[CI 构建入口](../../.github/actions/build-frontend/action.yml)运行安全、lint 和回归检查。本地运行 `node scripts/build-frontend.cjs --install` 安装锁定依赖并构建两套产物；CI 和本地脚本都校验面板和 Web 的协议 SHA，并写入 `web/public/systemUI/dist/source.json`。
 
 使用 Bash（Windows 可使用 Git Bash 或 WSL），从面板根执行以下命令：
 

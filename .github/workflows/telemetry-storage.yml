@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Raw-oracle historical windows after migration, retention and restart
         env:
           KOMARI_TELEMETRY_INDEPENDENT_OUTPUT: ${{ github.workspace }}/ci-artifacts/independent
@@ -106,7 +106,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Full storage race, real SQL drivers, restart and fault contracts
         run: bash scripts/ci/run-audit-check.sh telemetry-storage bash scripts/ci/run-go-tests.sh -race ./pkg/metric ./database/metricstore ./database/trafficledger
           ./pkg/historyexport

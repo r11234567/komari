@@ -19,10 +19,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version-file: .node-version
       - name: Check manual descriptions and concurrent edits
         shell: bash
         run: |
@@ -124,7 +124,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Run database integration tests
         env:
           METRIC_MYSQL_DSN: root:root@tcp(127.0.0.1:3306)/komari?parseTime=true
@@ -141,7 +141,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - name: Require every independent Web workflow on the exact gitlink
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,10 +193,10 @@ jobs:
           submodules: recursive
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: .go-version
       - uses: actions/setup-node@v5
         with:
-          node-version: '24'
+          node-version-file: .node-version
       - name: Check local protocol dependency and bump regressions
         shell: bash
         run: |
