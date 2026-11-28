@@ -8,8 +8,19 @@ on:
 permissions:
   contents: read
 jobs:
+  frontend:
+    name: Build and package pinned frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/build-frontend
+        with:
+          artifact-name: komari-frontend
   core:
-    needs: bundle
+    needs: frontend
     name: Go tests, formatting and release policy
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -134,6 +145,7 @@ jobs:
     needs: core
   bundle:
     name: Pinned Web checks, embedded UI and server build
+    needs: frontend
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -162,10 +174,8 @@ jobs:
         run: |-
           if [ -d ci-artifacts ]; then mv ci-artifacts "$RUNNER_TEMP/web-evidence-ci-artifacts"; fi
           mkdir -p ci-artifacts
-      - name: Build the pinned UI using the existing release action
-        uses: ./.github/actions/build-frontend
-        with:
-          artifact-name: komari-frontend
+      - name: Restore the generated frontend
+        uses: ./.github/actions/restore-frontend
       - name: Compile the complete server with the newly generated embedded UI
         run: bash scripts/ci/run-audit-check.sh integrated-build go build -trimpath -o "${RUNNER_TEMP}/komari-audit"
         env:
