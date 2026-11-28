@@ -3,6 +3,7 @@ package connectapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"regexp"
@@ -14,7 +15,6 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/privilegeddelivery"
 	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/agent"
@@ -47,7 +47,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	now := time.Now().UTC()
 	var kind, id string
 	var finalized bool
-	var revision, expires time.Time
+	var revision, captured, triggered time.Time
 	var summary, detail []byte
 	switch r := req.Msg.Record.(type) {
 	case *metrics.SubmitTrafficEvidenceRequest_Hour:
@@ -56,7 +56,8 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 		}
 		hour := r.Hour.HourUtc.AsTime()
 		kind, id = trafficevidence.Hour, hour.Format(time.RFC3339)
-		revision, expires = r.Hour.Through.AsTime(), hour.Add(trafficevidence.HourRetention)
+		revision, captured = r.Hour.Through.AsTime(), hour
+		finalized = revision.Equal(hour.Add(time.Hour))
 		// Build the stored record from known fields only.
 		services := make(map[string]*metrics.TrafficEvidenceBytes, len(r.Hour.Services))
 		for name, count := range r.Hour.Services {
@@ -65,6 +66,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 		summary, err = proto.Marshal(&metrics.TrafficEvidenceHour{
 			HourUtc: timestamppb.New(hour), Through: timestamppb.New(revision), Observed: cleanEvidenceBytes(r.Hour.Observed),
 			Services: services, Unexplained: cleanEvidenceBytes(r.Hour.Unexplained), Partial: r.Hour.Partial,
+			Coverage: cleanCoverage(r.Hour.Coverage), AttributedServices: cleanEvidenceMap(r.Hour.AttributedServices),
 		})
 	case *metrics.SubmitTrafficEvidenceRequest_Incident:
 		event := r.Incident
@@ -74,7 +76,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 		kind, id = trafficevidence.Incident, event.Id
 		finalized = event.Complete
 		revision = event.End.AsTime()
-		expires = revision.Add(trafficevidence.IncidentRetention)
+		captured, triggered = revision, event.TriggeredAt.AsTime()
 		event = cleanEvidenceIncident(event)
 		detail, err = proto.Marshal(event)
 		if err == nil {
@@ -87,17 +89,14 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, nil)
 	}
-	if expires.After(now) {
-		if err := store.Put(ctx, agent, kind, id, revision, expires, summary, detail, finalized); err != nil {
-			return nil, connectError(connect.CodeUnavailable, nil)
-		}
+	if err := store.Put(ctx, agent, kind, id, revision, captured, triggered, now, summary, detail, finalized); err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
 	}
 	return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{Accepted: true}), nil
 }
 
 func trafficEvidenceReader(ctx context.Context, agent string) (*trafficevidence.Store, error) {
-	meta := rpc.MetaFromContext(ctx)
-	if meta == nil || meta.Principal == nil || meta.Principal.Type != rpc.PrincipalUser || meta.SessionToken == "" {
+	if evidenceReaderID(ctx) == "" {
 		return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator browser session is required"))
 	}
 	if !validEvidenceID(agent) {
@@ -117,42 +116,151 @@ func trafficEvidenceReader(ctx context.Context, agent string) (*trafficevidence.
 	return store, nil
 }
 
+func evidenceReaderID(ctx context.Context) string {
+	meta := rpc.MetaFromContext(ctx)
+	if meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser && meta.SessionToken != "" {
+		return meta.UserUUID
+	}
+	return ""
+}
+
+// Read the applied revision for every relevant node using one query. A
+// monitoring overview must not initialize privilege state or renew approvals.
+func evidenceMonitoringSettings(ctx context.Context, id string) (map[string]bool, error) {
+	var rows []struct{ UUID, Config string }
+	db := dbcore.GetDBInstance().WithContext(ctx).Model(&models.Client{}).
+		Select("clients.uuid AS uuid, coalesce(r.config, '') AS config").
+		Joins("LEFT JOIN client_privileged_states s ON s.client=clients.uuid").
+		Joins("LEFT JOIN client_privileged_revisions r ON r.client=s.client AND r.revision=s.applied_revision")
+	if id != "" {
+		db = db.Where("clients.uuid = ?", id)
+	}
+	if err := db.Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		var config struct {
+			Enabled bool `json:"traffic_monitoring_enabled"`
+		}
+		if row.Config != "" {
+			_ = json.Unmarshal([]byte(row.Config), &config)
+		}
+		out[row.UUID] = config.Enabled
+	}
+	return out, nil
+}
+
+func (s *metricsService) GetTrafficEvidenceOverview(ctx context.Context, _ *connect.Request[metrics.GetTrafficEvidenceOverviewRequest]) (*connect.Response[metrics.GetTrafficEvidenceOverviewResponse], error) {
+	reader := evidenceReaderID(ctx)
+	if reader == "" {
+		return nil, connectError(connect.CodePermissionDenied, nil)
+	}
+	store := trafficevidence.Current()
+	if store == nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	nodes, err := evidenceMonitoringSettings(ctx, "")
+	if err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	snapshots, err := store.Overview(ctx, reader, time.Now().UTC())
+	if err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	result := &metrics.GetTrafficEvidenceOverviewResponse{}
+	for id, enabled := range nodes {
+		item := snapshots[id]
+		node := &metrics.TrafficEvidenceNode{
+			AgentId: id, AgentOnline: agent.IsAgentOnline(id), MonitoringEnabled: enabled,
+			Monitoring:          agent.GetConnectCapabilities(id).GetTrafficMonitoring(),
+			IncidentsIn_72Hours: item.Counts.Recent, UnreadIncidentsIn_72Hours: item.Counts.Unread,
+		}
+		if len(item.Hour.Summary) != 0 {
+			record := new(metrics.TrafficEvidenceHour)
+			if err := proto.Unmarshal(item.Hour.Summary, record); err != nil {
+				return nil, connectError(connect.CodeInternal, nil)
+			}
+			node.DataThrough, node.Coverage = record.Through, record.Coverage
+			if !item.Hour.Received.IsZero() {
+				node.LastReportedAt = timestamppb.New(item.Hour.Received)
+			}
+		}
+		result.Nodes = append(result.Nodes, node)
+	}
+	return connect.NewResponse(result), nil
+}
+
 func (s *metricsService) ListTrafficEvidence(ctx context.Context, req *connect.Request[metrics.ListTrafficEvidenceRequest]) (*connect.Response[metrics.ListTrafficEvidenceResponse], error) {
 	store, err := trafficEvidenceReader(ctx, req.Msg.AgentId)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	hours, err := store.List(ctx, req.Msg.AgentId, trafficevidence.Hour, now)
+	policy, err := store.Retention(ctx)
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
-	incidents, err := store.List(ctx, req.Msg.AgentId, trafficevidence.Incident, now)
+	limit := req.Msg.HourLimit
+	if limit == 0 {
+		limit = 168
+	}
+	hours, err := store.HourWindow(ctx, req.Msg.AgentId, now, int(min(limit, policy.HourDays*24)))
+	if err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	incidents, counts, err := store.Incidents(ctx, req.Msg.AgentId, evidenceReaderID(ctx), now)
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
 	result := &metrics.ListTrafficEvidenceResponse{
-		Monitoring:  agent.GetConnectCapabilities(req.Msg.AgentId).GetTrafficMonitoring(),
-		AgentOnline: agent.IsAgentOnline(req.Msg.AgentId),
+		Monitoring:        agent.GetConnectCapabilities(req.Msg.AgentId).GetTrafficMonitoring(),
+		AgentOnline:       agent.IsAgentOnline(req.Msg.AgentId),
+		HourRetentionDays: policy.HourDays, IncidentRetentionHours: policy.IncidentHours,
+		IncidentsIn_72Hours: counts.Recent, UnreadIncidentsIn_72Hours: counts.Unread,
 	}
-	if snapshot, stateErr := privilegeddelivery.GetStateWithDB(dbcore.GetDBInstance().WithContext(ctx), req.Msg.AgentId); stateErr == nil && snapshot.Applied != nil {
-		result.MonitoringEnabled = snapshot.Applied.Settings.TrafficMonitoringEnabled
+	settings, err := evidenceMonitoringSettings(ctx, req.Msg.AgentId)
+	if err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	result.MonitoringEnabled = settings[req.Msg.AgentId]
+	if len(hours) > 0 && !hours[0].Received.IsZero() {
+		result.LastReportedAt = timestamppb.New(hours[0].Received)
 	}
 	for _, data := range hours {
 		record := new(metrics.TrafficEvidenceHour)
-		if err := proto.Unmarshal(data, record); err != nil {
+		if err := proto.Unmarshal(data.Summary, record); err != nil {
 			return nil, connectError(connect.CodeInternal, nil)
 		}
 		result.Hours = append(result.Hours, record)
 	}
 	for _, data := range incidents {
 		record := new(metrics.TrafficEvidenceIncident)
-		if err := proto.Unmarshal(data, record); err != nil {
+		if err := proto.Unmarshal(data.Summary, record); err != nil {
 			return nil, connectError(connect.CodeInternal, nil)
 		}
+		record.Read = data.Read
 		result.Incidents = append(result.Incidents, record)
 	}
 	return connect.NewResponse(result), nil
+}
+
+func (s *metricsService) MarkTrafficEvidenceRead(ctx context.Context, req *connect.Request[metrics.MarkTrafficEvidenceReadRequest]) (*connect.Response[metrics.MarkTrafficEvidenceReadResponse], error) {
+	store, err := trafficEvidenceReader(ctx, req.Msg.AgentId)
+	if err != nil {
+		return nil, err
+	}
+	if !validEvidenceID(req.Msg.IncidentId) {
+		return nil, connectError(connect.CodeInvalidArgument, nil)
+	}
+	err = store.MarkRead(ctx, req.Msg.AgentId, req.Msg.IncidentId, evidenceReaderID(ctx), time.Now().UTC())
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, connectError(connect.CodeNotFound, nil)
+	}
+	if err != nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	return connect.NewResponse(&metrics.MarkTrafficEvidenceReadResponse{}), nil
 }
 
 func (s *metricsService) GetTrafficEvidenceIncident(ctx context.Context, req *connect.Request[metrics.GetTrafficEvidenceIncidentRequest]) (*connect.Response[metrics.GetTrafficEvidenceIncidentResponse], error) {
@@ -197,7 +305,61 @@ func validEvidenceHour(hour *metrics.TrafficEvidenceHour, now time.Time) bool {
 			return false
 		}
 	}
-	return hour.Unexplained.GetRxBytes() <= hour.Observed.GetRxBytes() && hour.Unexplained.GetTxBytes() <= hour.Observed.GetTxBytes()
+	if hour.Unexplained.GetRxBytes() > hour.Observed.GetRxBytes() || hour.Unexplained.GetTxBytes() > hour.Observed.GetTxBytes() {
+		return false
+	}
+	coverage := hour.Coverage
+	if coverage == nil {
+		return len(hour.AttributedServices) == 0
+	}
+	if !validEvidenceTime(coverage.ObservedSince, now) || coverage.ObservedSince.AsTime().Before(start) ||
+		!coverage.ObservedSince.AsTime().Before(end) ||
+		time.Duration(coverage.CoveredSeconds)*time.Second > end.Sub(coverage.ObservedSince.AsTime()) ||
+		!evidenceLabel.MatchString(coverage.Sampler) || !evidenceLabel.MatchString(coverage.InterfaceName) {
+		return false
+	}
+	switch coverage.ObservationScope {
+	case "interface_ip", "host_addresses", "mixed":
+	default:
+		return false
+	}
+	for _, labels := range [][]string{coverage.AttributionSources, coverage.Issues, coverage.LatestIssues} {
+		if len(labels) > 16 {
+			return false
+		}
+		for _, label := range labels {
+			if !evidenceLabel.MatchString(label) {
+				return false
+			}
+		}
+	}
+	rx, tx := hour.Observed.GetRxBytes(), hour.Observed.GetTxBytes()
+	for name, count := range hour.AttributedServices {
+		if _, exists := hour.Services[name]; !exists || count == nil || count.RxBytes > rx || count.TxBytes > tx {
+			return false
+		}
+		rx, tx = rx-count.RxBytes, tx-count.TxBytes
+	}
+	return true
+}
+
+func cleanCoverage(c *metrics.TrafficEvidenceCoverage) *metrics.TrafficEvidenceCoverage {
+	if c == nil {
+		return nil
+	}
+	return &metrics.TrafficEvidenceCoverage{
+		Sampler: c.Sampler, InterfaceName: c.InterfaceName, ObservedSince: timestamppb.New(c.ObservedSince.AsTime()),
+		CoveredSeconds: c.CoveredSeconds, AttributionSources: c.AttributionSources, Issues: c.Issues,
+		LatestIssues: c.LatestIssues, UnmatchedIpBytes: c.UnmatchedIpBytes, ObservationScope: c.ObservationScope, InvalidIpBytes: c.InvalidIpBytes,
+	}
+}
+
+func cleanEvidenceMap(values map[string]*metrics.TrafficEvidenceBytes) map[string]*metrics.TrafficEvidenceBytes {
+	result := make(map[string]*metrics.TrafficEvidenceBytes, len(values))
+	for name, count := range values {
+		result[name] = cleanEvidenceBytes(count)
+	}
+	return result
 }
 
 func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time) bool {

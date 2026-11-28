@@ -169,11 +169,16 @@ async function main() {
     assert.equal(empty.hours?.length ?? 0, 0);
 
     collector = startCollector();
-    const captured = await until('real flow snapshot and Xray hour to arrive via the enrolled Agent', 550, async () => {
+    const captured = await until('real flow snapshot and live Xray hour to arrive via the enrolled Agent', 550, async () => {
       assert.equal(daemon.child.exitCode, null, 'Agent uploader stopped');
       assert([null, 0].includes(collector.child.exitCode), 'Real traffic fixture stopped');
       return list();
     }, body => body.incidents?.length === 1 && body.hours?.some(hour => BigInt(hour.services?.xray?.txBytes || 0) >= 8n << 20n));
+    assert(captured.hours.some(hour => hour.coverage?.observationScope === 'interface_ip'));
+    assert(captured.hours.some(hour => hour.coverage?.sampler === 'ebpf'));
+    assert(captured.lastReportedAt, 'last actual upload time was not exposed');
+    assert.equal(captured.unreadIncidentsIn72Hours, 1);
+    assert.equal(captured.incidentsIn72Hours, 1);
     const incident = captured.incidents[0];
     assert.equal(incident.reason, 'fast_unexplained_ingress');
     assert.equal(incident.sampler, 'ebpf');
@@ -191,9 +196,11 @@ async function main() {
 
     await page.goto('/admin/traffic-evidence');
     await expect(page.getByRole('heading', { name: 'Traffic monitoring' })).toBeVisible();
+    await expect(page.getByRole('region', { name: '24-hour traffic' })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Hourly breakdown' })).toHaveAttribute('aria-selected', 'true');
-    await page.getByRole('tab', { name: 'Incidents' }).click();
-    await expect(page.getByText('Collecting', { exact: true })).toBeVisible();
+    const incidents = page.getByRole('tab', { name: /Incidents/ });
+    await expect(incidents).toContainText('1 unread / 1 (72 h)');
+    await incidents.click();
     await expect(page.getByText('192.0.2.2', { exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: 'View', exact: true }).click();
     const dialog = page.getByRole('dialog');
@@ -206,7 +213,9 @@ async function main() {
       assert(count >= 1_500_000 && count <= 1_650_000, `Unexpected byte count for ${ip}: ${label}`);
     }
     await dialog.getByRole('button', { name: 'Close' }).click();
+    await expect(incidents).toContainText('0 unread / 1 (72 h)');
     await page.getByRole('tab', { name: 'Hourly breakdown' }).click();
+    await page.getByText('Source counts (not directly comparable)', { exact: true }).first().click();
     await expect(page.getByText(/^Xray ·/).first()).toBeVisible();
     await expect(page.getByText('192.0.2.2', { exact: true })).toHaveCount(0);
 
@@ -229,7 +238,20 @@ async function main() {
     const captureExit = await collector.result;
     assert.deepEqual(captureExit, { code: 0, signal: null });
     console.log(fs.readFileSync(path.join(root, 'traffic-collector.log'), 'utf8'));
-    console.log('PASS: real capture, authenticated upload, guest denial, browser IP and byte counts, Xray attribution, restart and replay');
+    assert.equal((await list()).unreadIncidentsIn72Hours ?? 0, 0, 'read status was lost across restart');
+    await page.goto('/admin/settings/metrics');
+    const settings = page.locator('#traffic-monitoring-storage');
+    await expect(settings.getByRole('heading', { name: 'Traffic monitoring storage' })).toBeVisible();
+    const days = settings.getByRole('spinbutton', { name: 'Hourly summaries (days)' });
+    await expect(days).toHaveValue('7');
+    await days.fill('8');
+    await settings.getByRole('button', { name: 'Review retention change' }).click();
+    const retention = page.getByRole('dialog', { name: 'Review retention change' });
+    await expect(retention).toContainText('0 hour records and 0 incidents');
+    await retention.getByRole('button', { name: 'Apply retention' }).click();
+    await expect(retention).toHaveCount(0);
+    await until('updated traffic retention persisted', 15, list, body => body.hourRetentionDays === 8);
+    console.log('PASS: live capture, authenticated upload, guest denial, capture scope, browser peer counts, raw Xray stats, read state, restart and replay');
   } catch (error) {
     for (const name of ['traffic-agent.log', 'traffic-agent-replay.log', 'traffic-collector.log']) {
       const file = path.join(root, name);

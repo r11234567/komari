@@ -68,3 +68,87 @@ func TestTrafficEvidenceOnlyBoundAgentCanUpload(t *testing.T) {
 	}))
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 }
+
+func TestTrafficEvidenceLiveRevisionsAndLegacyHours(t *testing.T) {
+	ctx := t.Context()
+	closeEvidence, err := trafficevidence.Start(filepath.Join(t.TempDir(), "store.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeEvidence(context.Background())) })
+
+	agent := metricsconnect.NewMetricsServiceClient(newDPoPTestClient(testAccessToken, testAgentPrivKey), testServer.URL)
+	admin, _, _ := actionFixture(t)
+	now := time.Now().UTC()
+	start := now.Truncate(time.Hour).Add(-time.Hour)
+	hour := &metrics.TrafficEvidenceHour{
+		HourUtc: timestamppb.New(start), Through: timestamppb.New(start.Add(30 * time.Minute)),
+		Observed:    &metrics.TrafficEvidenceBytes{RxBytes: 71_172_788, TxBytes: 80_590_468},
+		Unexplained: &metrics.TrafficEvidenceBytes{},
+		Services:    map[string]*metrics.TrafficEvidenceBytes{"xray": {RxBytes: 90_000_000}},
+		Coverage: &metrics.TrafficEvidenceCoverage{
+			Sampler: "ebpf", InterfaceName: "eth0", ObservedSince: timestamppb.New(start), CoveredSeconds: 1800,
+			ObservationScope: "interface_ip", UnmatchedIpBytes: 872,
+			AttributionSources: []string{"xray"}, Issues: []string{"unmatched_ip"},
+		},
+	}
+	submit := func(record *metrics.TrafficEvidenceHour) error {
+		_, err := agent.SubmitTrafficEvidence(ctx, connect.NewRequest(&metrics.SubmitTrafficEvidenceRequest{
+			AgentId: testClientUUID, Record: &metrics.SubmitTrafficEvidenceRequest_Hour{Hour: record},
+		}))
+		return err
+	}
+	m := new(metricsService)
+	list := func() *metrics.ListTrafficEvidenceResponse {
+		r, err := m.ListTrafficEvidence(admin, connect.NewRequest(&metrics.ListTrafficEvidenceRequest{AgentId: testClientUUID, HourLimit: 24}))
+		require.NoError(t, err)
+		return r.Msg
+	}
+
+	hour.AttributedServices = map[string]*metrics.TrafficEvidenceBytes{"xray": {TxBytes: hour.Observed.TxBytes + 1}}
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(submit(hour)))
+	hour.AttributedServices = nil
+	require.NoError(t, submit(hour))
+	first := list()
+	require.Len(t, first.Hours, 1)
+	require.NotNil(t, first.LastReportedAt)
+	require.True(t, proto.Equal(first.Hours[0], hour))
+	time.Sleep(time.Millisecond)
+	require.NoError(t, submit(hour))
+	require.True(t, proto.Equal(first.LastReportedAt, list().LastReportedAt), "retransmit must not refresh health")
+	reset := proto.CloneOf(hour)
+	reset.Through = timestamppb.New(start.Add(40 * time.Minute))
+	reset.Coverage.ObservedSince = timestamppb.New(start.Add(35 * time.Minute))
+	reset.Coverage.CoveredSeconds = 300
+	reset.Observed.RxBytes += 2_000
+	require.NoError(t, submit(reset))
+	require.True(t, proto.Equal(first.Hours[0], list().Hours[0]), "a reset must not overwrite an earlier prefix")
+
+	final := proto.CloneOf(hour)
+	final.Through = timestamppb.New(start.Add(time.Hour))
+	final.Coverage.CoveredSeconds = 3540
+	final.Coverage.Issues = append(final.Coverage.Issues, "sample_gap")
+	final.Observed.RxBytes += 1234
+	final.Partial = true
+	require.NoError(t, submit(final))
+	require.NoError(t, submit(hour))
+	require.True(t, proto.Equal(list().Hours[0], final))
+
+	before := start.Add(-time.Hour)
+	legacy := &metrics.TrafficEvidenceHour{
+		HourUtc: timestamppb.New(before), Through: timestamppb.New(start), Observed: &metrics.TrafficEvidenceBytes{TxBytes: 123},
+		Partial: true,
+	}
+	require.NoError(t, submit(legacy))
+	result := list()
+	require.Len(t, result.Hours, 2)
+	require.Nil(t, result.Hours[1].Coverage)
+	report, err := m.GetTrafficEvidenceOverview(admin, connect.NewRequest(&metrics.GetTrafficEvidenceOverviewRequest{}))
+	require.NoError(t, err)
+	for _, node := range report.Msg.Nodes {
+		if node.AgentId == testClientUUID {
+			require.True(t, proto.Equal(node.Coverage, final.Coverage))
+			require.True(t, proto.Equal(node.LastReportedAt, result.LastReportedAt))
+			return
+		}
+	}
+	t.Fatal("overview missed the bound node")
+}
