@@ -1,6 +1,10 @@
 name: CI / Telemetry storage contracts
 on:
   workflow_call:
+    inputs:
+      restore-frontend:
+        type: boolean
+        default: false
   workflow_dispatch:
 permissions:
   contents: read
@@ -115,6 +119,14 @@ jobs:
           go list -json ./pkg/metric > ci-artifacts/production-metric-package.json
           python3 scripts/ci/check-production-telemetry.py ci-artifacts/production-metric-package.json
           go test -race -count=1 -timeout=12m ./pkg/metric ./database/metricstore ./database/trafficledger
+      - name: Restore the generated frontend from CI
+        if: inputs.restore-frontend
+        uses: ./.github/actions/restore-frontend
+      - name: Generate the embedded frontend for a standalone run
+        if: ${{ !inputs.restore-frontend }}
+        uses: ./.github/actions/build-frontend
+        with:
+          verify-web: 'false'
       - name: Offline metadata rollback snapshot and active key preservation
         run: go test -race -count=1 -timeout=5m ./cmd -run '^TestCompactMetadata'
       - name: Full store startup after legacy table retirement

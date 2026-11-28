@@ -24,4 +24,5 @@ runs:
         tar -xzf "$RUNNER_TEMP/frontend-artifact/${{ inputs.artifact-name }}.tar.gz" -C web/public
         grep -F '/system-assets/' web/public/systemUI/dist/index.html
         grep -F '/assets/' web/public/bundledThemes/default/dist/index.html
+        test -f web/public/systemUI/dist/source.json
         test -f web/public/bundledThemes/default/komari-theme.json

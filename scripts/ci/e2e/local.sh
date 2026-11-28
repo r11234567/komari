@@ -16,11 +16,15 @@ export GOMAXPROCS=2
 export GOMEMLIMIT=3GiB
 export NODE_PATH=$E2E_TOOLS/node_modules
 export NODE_EXTRA_CA_CERTS=$E2E_ROOT/tls/ca.crt
-export PATH=$RUNNER_TEMP/node-v24.11.0-linux-x64/bin:/usr/bin:/usr/sbin:/bin:/sbin
 source_dir=$(cd "$(dirname "$0")/../../.." && pwd)
 export GITHUB_WORKSPACE=$RUNNER_TEMP/repo
 stage=${1:-help}
 if [[ $stage == prepare ]]; then
+  [[ $(node -p 'process.versions.node') == "$(cat "$source_dir/.node-version")" &&
+     $(npm --version) == "$(cat "$source_dir/.npm-version")" ]] || {
+    echo 'Use the Node and npm releases pinned by .node-version and .npm-version.' >&2
+    exit 2
+  }
   [[ ! -e $RUNNER_TEMP ]] || { echo "Fixture already exists: $RUNNER_TEMP" >&2; exit 2; }
   for unit in komari-e2e.service komari-e2e-panel.service komari-e2e-export.service; do
     [[ $(systemctl show "$unit" --property=LoadState --value) == not-found ]] || { echo "Existing unit: $unit" >&2; exit 2; }
@@ -38,9 +42,7 @@ if [[ $stage == prepare ]]; then
   rsync -a "$source_dir/scripts/ci/" "$GITHUB_WORKSPACE/scripts/ci/"
   mkdir -p "$E2E_ROOT/bin" "$E2E_ARTIFACTS" "$E2E_TOOLS"
   chown -R "$KOMARI_E2E_USER:$(id -gn "$KOMARI_E2E_USER")" "$E2E_ROOT"
-  curl --fail --location https://nodejs.org/dist/v24.11.0/node-v24.11.0-linux-x64.tar.xz -o "$RUNNER_TEMP/node.tar.xz"
-  tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP"
-  npm install --prefix "$E2E_TOOLS" --no-audit --no-fund --no-package-lock @playwright/test@1.56.1
+  bash "$GITHUB_WORKSPACE/scripts/ci/e2e/install-browser-tools.sh" "$E2E_TOOLS"
   "$E2E_TOOLS/node_modules/.bin/playwright" install --with-deps chromium
   exit 0
 fi
@@ -58,10 +60,7 @@ cd "$GITHUB_WORKSPACE"
 case $stage in
   sync) rsync -a "$source_dir/scripts/ci/" scripts/ci/; rsync -a "$source_dir/pkg/historyexport/" pkg/historyexport/ ;;
   build)
-    (cd third_party/komari-web; npm ci --no-audit; npm run build:system)
-    cp -a third_party/komari-web/dist/. web/public/systemUI/dist/
-    (cd third_party/komari-web; npm run build)
-    cp -a third_party/komari-web/dist/. web/public/bundledThemes/default/dist/
+    node scripts/build-frontend.cjs --install
     bash scripts/ci/e2e/build.sh
     chown -R "$KOMARI_E2E_USER:$(id -gn "$KOMARI_E2E_USER")" "$E2E_ROOT"
     ;;

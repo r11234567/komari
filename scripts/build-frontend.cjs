@@ -18,7 +18,9 @@ const runNpm = (args, options) => process.platform === "win32"
   : spawnSync("npm", args, { cwd: web, ...options });
 const git = (cwd, ...args) => execFileSync("git", ["-c", `safe.directory=${cwd.split(sep).join("/")}`, ...args], { cwd, encoding: "utf8" }).trim();
 const argvs = process.argv.slice(2);
-if (argvs.some((arg) => arg !== "--install" && arg !== "--check-only")) throw new Error("Usage: node scripts/build-frontend.cjs [--install|--check-only]");
+if (argvs.length > 1 || argvs.some((arg) => !["--install", "--check-only", "--check-built"].includes(arg))) {
+  throw new Error("Usage: node scripts/build-frontend.cjs [--install|--check-only|--check-built]");
+}
 
 const protocol = git(join(root, "third_party", "komari-proto"), "rev-parse", "HEAD");
 const webSHA = git(web, "rev-parse", "HEAD");
@@ -62,8 +64,24 @@ for (const [file, actual] of [[".node-version", process.versions.node], [".npm-v
   if (expected !== actual) throw new Error(`Expected ${expected} from ${file}, found ${actual}`);
 }
 if (argvs.includes("--check-only")) process.exit(0);
-if (argvs.includes("--install")) npmRun("ci", "--no-audit");
 const targets = [join(publicDir, "systemUI"), join(publicDir, "bundledThemes", "default")];
+const provenance = {
+  web: webSHA, protocol, node: process.versions.node, npm: npmRelease,
+  lockSha256: digest(readFileSync(join(web, "package-lock.json"))),
+};
+if (argvs.includes("--check-built")) {
+  try {
+    const source = JSON.parse(readFileSync(join(targets[0], "dist", "source.json"), "utf8"));
+    if (Object.entries(provenance).every(([key, value]) => source[key] === value) &&
+        targets.every((dir) => existsSync(join(dir, "dist", "index.html"))) &&
+        existsSync(join(targets[1], "komari-theme.json"))) process.exit(0);
+  } catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+  }
+  console.error("Embedded frontend is missing or does not match the current Web build inputs.");
+  process.exit(1);
+}
+if (argvs.includes("--install")) npmRun("ci", "--no-audit");
 const stage = mkdtempSync(join(publicDir, ".frontend-"));
 const installed = [];
 const backups = new Map();
@@ -74,8 +92,7 @@ try {
   npmRun("run", "build");
   const theme = copyBundle(join(stage, "theme"), "/assets/", join(web, "komari-theme.json"));
   const source = {
-    web: webSHA, protocol, node: process.versions.node, npm: npmRelease,
-    lockSha256: digest(readFileSync(join(web, "package-lock.json"))),
+    ...provenance,
     systemSha256: bundleHash(system), themeSha256: bundleHash(theme),
   };
   writeFileSync(join(system, "dist", "source.json"), JSON.stringify(source, null, 2) + "\n");

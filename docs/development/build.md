@@ -10,4 +10,4 @@ node scripts/build-frontend.cjs --install
 go build .
 ```
 
-Windows 也可以运行 `scripts\dev.cmd -Mode build`；未设置 `CC` 时，此入口默认使用 `zig cc`。前端脚本分别构建两套产物，成功后整体替换旧目录，避免残留旧 chunk。管理界面的 index 指向 `/system-assets/`，默认主题的 index 指向 `/assets/`。两套目录均被 Go embed 使用；已跟踪的产物仍支持直接构建 Go，验证对应提交时请先重建。
+Windows 也可以运行 `scripts\dev.cmd -Mode build`；未设置 `CC` 时，此入口默认使用 `zig cc`。前端脚本分别构建两套产物，成功后整体替换旧目录，避免残留旧 chunk。管理界面的 index 指向 `/system-assets/`，默认主题的 index 指向 `/assets/`。两套目录均被 Go embed 使用；产物由构建生成。从干净检出运行 Go 构建或全量测试前，须先构建两套 Web 包。复用工作目录时，切换 Web 固定提交后也要重建。
