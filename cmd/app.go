@@ -1119,23 +1119,6 @@ func cleanupScheduledData() {
 	}
 }
 
-func compactMetricStore(ctx context.Context) {
-	compactCtx, cancel := context.WithTimeout(ctx, metricstore.MaintenanceTimeout(time.Now().UTC()))
-	defer cancel()
-
-	result, err := metricstore.RunMaintenance(compactCtx, time.Now().UTC())
-	if errors.Is(err, metricstore.ErrCompactInProgress) {
-		return
-	}
-	if err != nil {
-		logger.Errorf("server", "Metric store maintenance deferred after writing %d rollup buckets: %v", result.Written, err)
-		return
-	}
-	if result.Written > 0 {
-		logger.Infof("server", "Metric store compacted %d rollup buckets", result.Written)
-	}
-}
-
 // metricCompactCycleState is retained for compatibility with callers and
 // tests that aggregate the legacy one-step API. Production scheduling uses the
 // deduplicating queue in database/metricstore instead.

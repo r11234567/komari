@@ -16,7 +16,10 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/internal/passkeycredential"
 	"github.com/komari-monitor/komari/internal/plugin"
+	"github.com/komari-monitor/komari/pkg/migrations"
 	"github.com/komari-monitor/komari/web/backup"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func createConfigSnapshotFixture(t *testing.T) string {
@@ -298,6 +301,17 @@ func TestFullBackupIncludesPluginsAndRestoresPasskeyCredentials(t *testing.T) {
 		t.Fatalf("copy full persistent files: %v", err)
 	}
 	realDB := createConfigSnapshotFixture(t)
+	legacy, err := openSnapshotDatabase(realDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`INSERT INTO configs (key, value) VALUES
+		('auto_discovery_key', '"obsolete"'), ('nezha_compat_enabled', 'true'),
+		('nezha_compat_listen', '":5555"'), ('sitename', '"Restored Komari"')`)
+	closeErr := legacy.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("seed legacy settings: %v; close: %v", err, closeErr)
+	}
 	if err := copyFile(realDB, filepath.Join(fullContent, "komari.db"), 0o600); err != nil {
 		t.Fatalf("stage real komari.db: %v", err)
 	}
@@ -323,6 +337,27 @@ func TestFullBackupIncludesPluginsAndRestoresPasskeyCredentials(t *testing.T) {
 	t.Cleanup(func() { dbcore.SetCurrentSecurityEpoch(1) })
 	if err := dbcore.RestoreStagedBackup(restoredData); err != nil {
 		t.Fatalf("real startup restore failed: %v", err)
+	}
+	restoredDB, err := gorm.Open(sqlite.Open(filepath.Join(restoredData, "komari.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := restoredDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := migrations.Run(migrations.Context{DB: restoredDB}); err != nil {
+		t.Fatalf("migrate restored database: %v", err)
+	}
+	var retiredCount int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM configs WHERE key IN
+		('auto_discovery_key','nezha_compat_enabled','nezha_compat_listen')`).Scan(&retiredCount); err != nil || retiredCount != 0 {
+		t.Fatalf("restored retired setting count = %d, err = %v", retiredCount, err)
+	}
+	var sitename string
+	if err := sqlDB.QueryRow("SELECT value FROM configs WHERE key = ?", "sitename").Scan(&sitename); err != nil || sitename != `"Restored Komari"` {
+		t.Fatalf("restored active setting = %q, err = %v", sitename, err)
 	}
 
 	restoredPasskeyPath := filepath.Join(restoredData, "plugin-data", "komari-passkey", "passkeys.json")

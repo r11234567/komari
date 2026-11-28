@@ -67,3 +67,45 @@ func TestSetDbRetiresLegacyAdminKeyAndExcludesFromReadsAndWrites(t *testing.T) {
 		t.Fatalf("GetAll exposed retired api_key: %+v", all)
 	}
 }
+
+func TestRetiredCompatibilitySettingsCannotReappear(t *testing.T) {
+	prevDB := db
+	t.Cleanup(func() { db = prevDB })
+	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "compat.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	SetDb(gdb)
+	if _, err := GetManyAs[Settings](); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen"}
+	for _, key := range keys {
+		if err := Set(key, "retired"); err == nil {
+			t.Fatalf("Set accepted %s", key)
+		}
+		if err := SetMany(map[string]any{key: "retired", SitenameKey: "must not write"}); err == nil {
+			t.Fatalf("SetMany accepted %s", key)
+		}
+		if _, err := GetAs[string](key, "retired"); err == nil {
+			t.Fatalf("GetAs default accepted %s", key)
+		}
+		items, err := GetMany(map[string]any{key: "retired"})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("GetMany returned %s: %v, %v", key, items, err)
+		}
+	}
+	cfg, err := GetAll()
+	if err != nil || cfg[SitenameKey] != "Komari Monitor" {
+		t.Fatalf("ordinary setting changed: %v, %v", cfg[SitenameKey], err)
+	}
+	var count int64
+	if err := gdb.Model(&ConfigItem{}).Where("key IN ?", keys).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("retired settings reappeared: count=%d err=%v", count, err)
+	}
+}

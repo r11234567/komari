@@ -139,12 +139,12 @@ func TestRunRemovesDeprecatedMetricRetentionConfig(t *testing.T) {
 	}
 }
 
-func TestRunPreservesCompatibilityConfig(t *testing.T) {
+func TestRunRemovesRetiredCompatibilityConfig(t *testing.T) {
 	db := openTestDB(t, "migrations_remove_compatibility_config")
 	if err := db.AutoMigrate(&appconfig.ConfigItem{}); err != nil {
 		t.Fatalf("migrate config item table: %v", err)
 	}
-	for _, key := range []string{"nezha_compat_enabled", "nezha_compat_listen"} {
+	for _, key := range []string{"nezha_compat_enabled", "nezha_compat_listen", "auto_discovery_key"} {
 		if err := db.Create(&appconfig.ConfigItem{Key: key, Value: "true"}).Error; err != nil {
 			t.Fatalf("seed removed config %q: %v", key, err)
 		}
@@ -153,19 +153,22 @@ func TestRunPreservesCompatibilityConfig(t *testing.T) {
 		t.Fatalf("seed retained config: %v", err)
 	}
 
-	if err := Run(Context{DB: db}); err != nil {
-		t.Fatalf("run migrations: %v", err)
+	for range 2 {
+		if err := Run(Context{DB: db}); err != nil {
+			t.Fatalf("run migrations: %v", err)
+		}
 	}
 
 	var count int64
 	if err := db.Model(&appconfig.ConfigItem{}).Where("key IN ?", []string{
 		"nezha_compat_enabled",
 		"nezha_compat_listen",
+		"auto_discovery_key",
 	}).Count(&count).Error; err != nil {
 		t.Fatalf("count removed config: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("compatibility config count = %d; want 2", count)
+	if count != 0 {
+		t.Fatalf("retired compatibility config count = %d; want 0", count)
 	}
 	if err := db.First(&appconfig.ConfigItem{}, "key = ?", "sitename").Error; err != nil {
 		t.Fatalf("unrelated config was removed: %v", err)
@@ -255,6 +258,7 @@ func TestRunMigratesLegacyConfigTableToConfigItems(t *testing.T) {
 	}
 	legacy := legacyModelConfig{
 		Sitename:                   "Old Komari",
+		AutoDiscoveryKey:           "legacy-registration-fixture",
 		Description:                "legacy description",
 		Theme:                      "classic",
 		GeoIpEnabled:               true,
@@ -282,6 +286,10 @@ func TestRunMigratesLegacyConfigTableToConfigItems(t *testing.T) {
 	}
 	if sitename.Value != `"Old Komari"` {
 		t.Fatalf("unexpected sitename value: %s", sitename.Value)
+	}
+	var retired int64
+	if err := db.Model(&appconfig.ConfigItem{}).Where("key = ?", "auto_discovery_key").Count(&retired).Error; err != nil || retired != 0 {
+		t.Fatalf("retired legacy key imported: count=%d err=%v", retired, err)
 	}
 
 	var corsOriginCheck appconfig.ConfigItem

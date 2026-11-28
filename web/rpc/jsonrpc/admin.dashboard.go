@@ -221,51 +221,6 @@ func buildDashboard(ctx context.Context, now time.Time, sections dashboardSummar
 	return result, nil
 }
 
-func buildDashboardCharts(ctx context.Context, now time.Time, sections dashboardChartSections, rankingLimit int) dashboardChartsResponse {
-	result := dashboardChartsResponse{GeneratedAt: now}
-	if sections == 0 {
-		return result
-	}
-	clientList, err := clients.GetAllClientBasicInfo()
-	if err != nil {
-		message := fmt.Sprintf("list dashboard clients: %v", err)
-		if sections&dashboardChartTraffic != 0 {
-			result.Traffic.Error = message
-		}
-		if sections&dashboardChartLatency != 0 {
-			result.Latency.Error = message
-		}
-		if sections&dashboardChartLatencyJitter != 0 {
-			result.Latency.JitterError = message
-		}
-		if sections&dashboardChartPacketLoss != 0 {
-			result.PacketLoss.Error = message
-		}
-		return result
-	}
-	if sections&dashboardChartTraffic != 0 {
-		if result.Traffic, err = loadDashboardTraffic(ctx, clientList, now, rankingLimit); err != nil {
-			result.Traffic = dashboardTrafficSummary{Error: err.Error()}
-		}
-	}
-	if sections&dashboardChartLatency != 0 {
-		if result.Latency, err = loadDashboardLatency(ctx, clientList, now, rankingLimit); err != nil {
-			result.Latency.Error = err.Error()
-		}
-	}
-	if sections&dashboardChartLatencyJitter != 0 {
-		if result.Latency.JitterRanking, err = loadDashboardLatencyJitter(ctx, clientList, now, rankingLimit); err != nil {
-			result.Latency.JitterError = err.Error()
-		}
-	}
-	if sections&dashboardChartPacketLoss != 0 {
-		if result.PacketLoss, err = loadDashboardPacketLoss(ctx, clientList, now, rankingLimit); err != nil {
-			result.PacketLoss.Error = err.Error()
-		}
-	}
-	return result
-}
-
 func parseDashboardSummaryRequest(req *rpc.JsonRpcRequest) (dashboardSummarySections, int) {
 	rawSections, _ := rpc.GetParamAs[string](req, "sections")
 	sections := dashboardSummarySections(0)

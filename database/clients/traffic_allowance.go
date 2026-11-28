@@ -13,8 +13,6 @@ import (
 	"gorm.io/gorm"
 )
 
-var trafficCycleLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
-
 func normalizeTrafficType(value string) (string, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	switch value {
@@ -23,17 +21,6 @@ func normalizeTrafficType(value string) (string, error) {
 	default:
 		return "", fmt.Errorf("traffic type must be one of sum, max, min, up, or down")
 	}
-}
-
-func daysInMonth(year int, month time.Month) int {
-	return time.Date(year, month+1, 0, 0, 0, 0, 0, trafficCycleLocation).Day()
-}
-
-func cycleBoundary(year int, month time.Month, resetDay int) time.Time {
-	if last := daysInMonth(year, month); resetDay > last {
-		resetDay = last
-	}
-	return time.Date(year, month, resetDay, 0, 0, 0, 0, trafficCycleLocation)
 }
 
 func currentTrafficCycle(resetDay *int, now time.Time) string {

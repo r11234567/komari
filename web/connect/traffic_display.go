@@ -1,15 +1,14 @@
 package connectapi
 
 import (
-	"context"
-	"github.com/komari-monitor/komari/database/dbcore"
+	"time"
+
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/trafficreset"
 	legacyv1 "github.com/komari-monitor/komari/protocol/v1"
 	browserv1 "github.com/r11234567/komari-proto/gen/go/komari/browser/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"time"
 )
 
 func browserTrafficAccounting(client models.Client, report *legacyv1.Report, values map[string]trafficledger.Usage, now time.Time) *browserv1.TrafficAccounting {
@@ -36,14 +35,6 @@ func browserTrafficAccounting(client models.Client, report *legacyv1.Report, val
 	result.UsedDownBytes = uint64(max(usage.Down, 0))
 	result.BillableBytes = uint64(max(trafficledger.BillableUsage(result.CountingType, usage.Up, usage.Down), 0))
 	return result
-}
-
-func trafficDisplayReport(ctx context.Context, id string, report *legacyv1.Report) *legacyv1.Report {
-	values, err := trafficledger.CurrentCalibratedCycleUsages(ctx, dbcore.GetDBInstance(), time.Now().UTC())
-	if err != nil {
-		return report
-	}
-	return reportWithTrafficUsage(report, values, id)
 }
 
 func reportWithTrafficUsage(report *legacyv1.Report, values map[string]trafficledger.Usage, id string) *legacyv1.Report {

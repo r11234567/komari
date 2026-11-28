@@ -59,7 +59,6 @@ type legacyConfig struct {
 	Theme       string `json:"theme"`
 	PrivateSite bool   `json:"private_site"`
 
-	AutoDiscoveryKey           string    `json:"auto_discovery_key"`
 	ScriptDomain               string    `json:"script_domain"`
 	SendIpAddrToGuest          bool      `json:"send_ip_addr_to_guest"`
 	EulaAccepted               bool      `json:"eula_accepted"`
@@ -131,6 +130,11 @@ func Run(ctx Context) error {
 	}
 	if err := migrateDeprecatedMetricRetentionConfig(db); err != nil {
 		return err
+	}
+	if db.Migrator().HasColumn(&appconfig.ConfigItem{}, "key") {
+		if err := appconfig.PurgeRetiredSettings(db); err != nil {
+			return fmt.Errorf("purge retired settings: %w", err)
+		}
 	}
 	if err := markTimestampMigrationDone(db); err != nil {
 		return fmt.Errorf("mark UTC timestamp migration done: %w", err)
