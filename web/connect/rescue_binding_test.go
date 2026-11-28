@@ -129,12 +129,16 @@ func TestRescueSpecValidationIdempotencyAndBinding(t *testing.T) {
 	status.SshAccess = &rescuev1.TemporarySSHAccess{
 		Port: 2222, Granted: true, SourceIp: source, GrantId: grantID,
 		GrantedAt: timestamppb.New(start), ExpiresAt: timestamppb.New(start.Add(15 * time.Minute)),
-		ExpiryMechanism: rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_NFTABLES_TIMEOUT,
+		ExpiryMechanism: rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_HELPER_RECONCILE,
 	}
+	require.ErrorContains(t, rescueapp.ReportStatus(id, status), "does not match its authorization")
+	status.SshAccess.ExpiryMechanism = rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_NFTABLES_TIMEOUT
 	require.NoError(t, rescueapp.ReportStatus(id, status))
 	granted, err := rescueapp.GetSession(grantID)
 	require.NoError(t, err)
 	require.Equal(t, commonv1.OperationState_OPERATION_STATE_SUCCEEDED, granted.State)
+	status.SshAccess.ExpiryMechanism = rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_IPSET_TIMEOUT
+	require.NoError(t, rescueapp.ReportStatus(id, status))
 	// An exact revocation can be queued while the helper is disconnected.
 	require.NoError(t, db.Model(&models.ClientRescueHelper{}).Where("client = ?", id).
 		UpdateColumn("updated_at", start.Add(-time.Hour)).Error)
@@ -153,6 +157,7 @@ func TestRescueSpecValidationIdempotencyAndBinding(t *testing.T) {
 	require.False(t, offline.GetHelperRunning())
 	require.True(t, offline.GetSshRevokePending())
 	require.Equal(t, grantID, offline.GetSshAccess().GetGrantId())
+	require.Equal(t, rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_IPSET_TIMEOUT, offline.GetSshAccess().GetExpiryMechanism())
 	require.NoError(t, rescueapp.ReportStatus(id, status))
 	assignment, err = rescueapp.NextAssignment(id, status.HelperInstanceId, grantID)
 	require.NoError(t, err)

@@ -156,7 +156,8 @@ func recordSSHWindowStatus(tx *gorm.DB, agentID string, status *rescuev1.RescueH
 	}
 	source, sourceErr := netip.ParseAddr(grant.SSHSourceIP)
 	if grant.SSHEnrollmentKey != key || grant.SSHPort != access.GetPort() || sourceErr != nil || source.String() != access.GetSourceIp() ||
-		access.GetExpiryMechanism() != rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_NFTABLES_TIMEOUT ||
+		(access.GetExpiryMechanism() != rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_NFTABLES_TIMEOUT &&
+			access.GetExpiryMechanism() != rescuev1.ExpiryMechanism_EXPIRY_MECHANISM_IPSET_TIMEOUT) ||
 		!access.GetExpiresAt().AsTime().After(access.GetGrantedAt().AsTime()) ||
 		access.GetExpiresAt().AsTime().Sub(access.GetGrantedAt().AsTime()) > sshWindowLifetime {
 		return errors.New("temporary SSH receipt does not match its authorization")
