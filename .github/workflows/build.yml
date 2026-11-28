@@ -64,6 +64,8 @@ jobs:
             printf 'Files requiring gofmt:\n%s\n' "${unformatted}" >&2
             exit 1
           fi
+      - name: Restore the generated frontend
+        uses: ./.github/actions/restore-frontend
       - name: Run backend tests
         run: bash scripts/ci/run-go-tests.sh ./...
       - name: Retain backend logs including failures
@@ -152,8 +154,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Restore the generated frontend
-        uses: ./.github/actions/restore-frontend
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
