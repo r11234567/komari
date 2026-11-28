@@ -12,6 +12,8 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+	metrics "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -19,12 +21,24 @@ const (
 	IncidentRetention = 72 * time.Hour
 	Hour              = "hour"
 	Incident          = "incident"
+	MaxHourDays       = 30
+	MaxIncidentHours  = 720
+	IncidentLimit     = 2880
 )
+
+type Retention struct{ HourDays, IncidentHours uint32 }
+
+func (r Retention) Valid() bool {
+	return r.HourDays >= 1 && r.HourDays <= MaxHourDays && r.IncidentHours >= 1 && r.IncidentHours <= MaxIncidentHours
+}
 
 var active atomic.Pointer[Store]
 
 type Store struct {
-	db *sql.DB
+	db            *sql.DB
+	path          string
+	lastCleanup   atomic.Int64
+	cleanupFailed atomic.Bool
 }
 
 func Current() *Store { return active.Load() }
@@ -87,7 +101,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	store := &Store{db: db}
+	store := &Store{db: db, path: path}
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS evidence (
 			agent_id TEXT NOT NULL, kind TEXT NOT NULL, record_id TEXT NOT NULL,
@@ -97,7 +111,23 @@ func Open(path string) (*Store, error) {
 		);
 		CREATE INDEX IF NOT EXISTS evidence_by_agent ON evidence (agent_id, kind, revision DESC, record_id);
 		CREATE INDEX IF NOT EXISTS evidence_expiry ON evidence (expires_at);
+		CREATE INDEX IF NOT EXISTS evidence_kind_agent ON evidence (kind, agent_id);
+		CREATE TABLE IF NOT EXISTS retention (
+			id INTEGER PRIMARY KEY CHECK (id=1), hour_days INTEGER NOT NULL, incident_hours INTEGER NOT NULL
+		);
+		INSERT OR IGNORE INTO retention VALUES (1, 7, 72);
+		CREATE TABLE IF NOT EXISTS retention_cutoff (
+			kind TEXT PRIMARY KEY, captured_through INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS evidence_read (
+			reader TEXT NOT NULL, agent_id TEXT NOT NULL, record_id TEXT NOT NULL,
+			PRIMARY KEY (reader, agent_id, record_id)
+		);
 	`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := store.migrate(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -110,35 +140,207 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Put(ctx context.Context, agent, kind, id string, revision, expires time.Time, summary, detail []byte, finalized bool) error {
+func (s *Store) migrate() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var current int
+	if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('evidence') WHERE name='captured_at'").Scan(&current); err != nil {
+		return err
+	}
+	if current == 0 {
+		if _, err := tx.Exec(`
+			ALTER TABLE evidence ADD COLUMN captured_at INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE evidence ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE evidence ADD COLUMN triggered_at INTEGER NOT NULL DEFAULT 0;
+			UPDATE evidence SET captured_at=CASE WHEN kind='hour' THEN expires_at-? ELSE revision END;
+		`, HourRetention.Nanoseconds()); err != nil {
+			return err
+		}
+		rows, err := tx.Query("SELECT agent_id, record_id, summary FROM evidence WHERE kind='incident'")
+		if err != nil {
+			return err
+		}
+		type trigger struct {
+			agent, id string
+			stamp     int64
+		}
+		var triggers []trigger
+		for rows.Next() {
+			var row trigger
+			var raw []byte
+			if err := rows.Scan(&row.agent, &row.id, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			var incident metrics.TrafficEvidenceIncident
+			if proto.Unmarshal(raw, &incident) == nil && incident.TriggeredAt != nil {
+				row.stamp = incident.TriggeredAt.AsTime().UnixNano()
+				triggers = append(triggers, row)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, row := range triggers {
+			if _, err := tx.Exec("UPDATE evidence SET triggered_at=? WHERE agent_id=? AND kind='incident' AND record_id=?", row.stamp, row.agent, row.id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS evidence_triggers ON evidence (kind, triggered_at, agent_id)"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Retention(ctx context.Context) (Retention, error) {
+	var r Retention
+	err := s.db.QueryRowContext(ctx, "SELECT hour_days, incident_hours FROM retention WHERE id=1").Scan(&r.HourDays, &r.IncidentHours)
+	return r, err
+}
+
+var ErrRetentionChanged = errors.New("traffic retention changed")
+
+func (s *Store) SetRetention(ctx context.Context, r, expected Retention, now time.Time) error {
+	if !r.Valid() {
+		return errors.New("invalid traffic retention")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `
-		INSERT INTO evidence (agent_id, kind, record_id, revision, expires_at, summary, detail, finalized)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(agent_id, kind, record_id) DO UPDATE SET
-			revision=excluded.revision, expires_at=excluded.expires_at, summary=excluded.summary,
-			detail=excluded.detail, finalized=excluded.finalized
-		WHERE evidence.finalized=0 AND evidence.revision < excluded.revision
-	`, agent, kind, id, revision.UnixNano(), expires.UnixNano(), summary, detail, finalized); err != nil {
+	// Expired evidence cannot be revived by increasing retention between cleanups.
+	if err := prune(ctx, tx, now); err != nil {
 		return err
 	}
-	limit := 168
-	if kind == Incident {
-		limit = 288
+	var oldDays, oldHours time.Duration
+	if err := tx.QueryRowContext(ctx, "SELECT hour_days, incident_hours FROM retention WHERE id=1").Scan(&oldDays, &oldHours); err != nil {
+		return err
 	}
-	if _, err = tx.ExecContext(ctx, `
+	if (Retention{uint32(oldDays), uint32(oldHours)}) != expected {
+		return ErrRetentionChanged
+	}
+	if r == expected {
+		return nil
+	}
+	for _, item := range []struct {
+		kind string
+		ttl  time.Duration
+	}{
+		{Hour, min(oldDays, time.Duration(r.HourDays)) * 24 * time.Hour},
+		{Incident, min(oldHours, time.Duration(r.IncidentHours)) * time.Hour},
+	} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO retention_cutoff VALUES(?, ?)
+			ON CONFLICT(kind) DO UPDATE SET captured_through=max(captured_through,excluded.captured_through)`,
+			item.kind, now.Add(-item.ttl).UnixNano()); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE retention SET hour_days=?, incident_hours=? WHERE id=1", r.HourDays, r.IncidentHours); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE evidence SET expires_at=captured_at+CASE WHEN kind='hour' THEN ? ELSE ? END",
+		(time.Duration(r.HourDays) * 24 * time.Hour).Nanoseconds(), (time.Duration(r.IncidentHours) * time.Hour).Nanoseconds()); err != nil {
+		return err
+	}
+	if err := prune(ctx, tx, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.lastCleanup.Store(now.UnixNano())
+	s.cleanupFailed.Store(false)
+	return nil
+}
+
+func (s *Store) Put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var days, hours time.Duration
+	if err := tx.QueryRowContext(ctx, "SELECT hour_days, incident_hours FROM retention WHERE id=1").Scan(&days, &hours); err != nil {
+		return err
+	}
+	ttl := days * 24 * time.Hour
+	if kind == Incident {
+		ttl = hours * time.Hour
+	}
+	expires := captured.Add(ttl)
+	if !expires.After(received) {
+		return nil
+	}
+	var tooOld bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM retention_cutoff WHERE kind=? AND captured_through>=?)", kind, captured.UnixNano()).Scan(&tooOld); err != nil {
+		return err
+	}
+	if tooOld {
+		return nil
+	}
+	if kind == Hour {
+		var previous []byte
+		var stamp int64
+		err := tx.QueryRowContext(ctx, "SELECT revision, summary FROM evidence WHERE agent_id=? AND kind='hour' AND record_id=?", agent, id).Scan(&stamp, &previous)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		case stamp >= revision.UnixNano() || !cumulativeHour(previous, summary):
+			return nil
+		}
+	}
+	var triggeredAt int64
+	if !triggered.IsZero() {
+		triggeredAt = triggered.UnixNano()
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO evidence (agent_id, kind, record_id, revision, expires_at, summary, detail, finalized, captured_at, received_at, triggered_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(agent_id, kind, record_id) DO UPDATE SET
+			revision=excluded.revision, expires_at=excluded.expires_at, summary=excluded.summary,
+			detail=excluded.detail, finalized=excluded.finalized, captured_at=excluded.captured_at, received_at=excluded.received_at
+		WHERE evidence.finalized=0 AND evidence.revision < excluded.revision
+	`, agent, kind, id, revision.UnixNano(), expires.UnixNano(), summary, detail, finalized, captured.UnixNano(), received.UnixNano(), triggeredAt)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if kind == Incident && n != 0 {
+		if _, err = tx.ExecContext(ctx, `
 		DELETE FROM evidence WHERE agent_id=? AND kind=? AND record_id IN (
 			SELECT record_id FROM evidence WHERE agent_id=? AND kind=?
 			ORDER BY revision DESC, record_id LIMIT -1 OFFSET ?
 		)
-	`, agent, kind, agent, kind, limit); err != nil {
-		return err
+	`, agent, kind, agent, kind, IncidentLimit); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+func cumulativeHour(previous, next []byte) bool {
+	var a, b metrics.TrafficEvidenceHour
+	if proto.Unmarshal(previous, &a) != nil || proto.Unmarshal(next, &b) != nil {
+		return true // Store is also used by tests and legacy opaque records.
+	}
+	if b.Observed.GetRxBytes() < a.Observed.GetRxBytes() || b.Observed.GetTxBytes() < a.Observed.GetTxBytes() {
+		return false
+	}
+	if a.Coverage == nil {
+		return true
+	}
+	return b.Coverage != nil && proto.Equal(a.Coverage.ObservedSince, b.Coverage.ObservedSince) &&
+		b.Coverage.CoveredSeconds >= a.Coverage.CoveredSeconds
 }
 
 func (s *Store) List(ctx context.Context, agent, kind string, now time.Time) ([][]byte, error) {
@@ -170,6 +372,31 @@ func (s *Store) Detail(ctx context.Context, agent, id string, now time.Time) ([]
 }
 
 func (s *Store) Prune(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM evidence WHERE expires_at <= ?", now.UnixNano())
+	err := s.prune(ctx, now)
+	s.cleanupFailed.Store(err != nil)
+	if err == nil {
+		s.lastCleanup.Store(now.UnixNano())
+	}
+	return err
+}
+
+func (s *Store) prune(ctx context.Context, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := prune(ctx, tx, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func prune(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM evidence WHERE expires_at <= ?", now.UnixNano()); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM evidence_read WHERE NOT EXISTS
+		(SELECT 1 FROM evidence e WHERE e.agent_id=evidence_read.agent_id AND e.record_id=evidence_read.record_id AND e.kind='incident')`)
 	return err
 }

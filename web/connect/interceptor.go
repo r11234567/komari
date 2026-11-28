@@ -57,7 +57,7 @@ func newPolicyInterceptor() *policyInterceptor {
 	add(dashboard, rpc.RoleAdmin, 30*time.Second, "GetDashboardSummary", "GetDashboardCharts", "ListDashboardAlertItems")
 	add(maintenance, rpc.RoleAdmin, 30*time.Second, "ListSessions", "DeleteSession", "DeleteAllSessions", "ListAuditLogs",
 		"ListClipboardEntries", "GetClipboardEntry", "CreateClipboardEntry", "UpdateClipboardEntry", "DeleteClipboardEntries",
-		"ClearRecords", "GetDatabaseStatus")
+		"ClearRecords", "GetDatabaseStatus", "UpdateTrafficMonitoringRetention")
 	// Reclaiming storage rewrites whole tables and routinely outlives a normal
 	// admin request on large SQLite deployments.
 	add(maintenance, rpc.RoleAdmin, 30*time.Minute, "VacuumDatabase")
@@ -86,7 +86,7 @@ func newPolicyInterceptor() *policyInterceptor {
 	add(report, rpc.RoleClient, 15*time.Second, "SubmitReport")
 	add(metrics, rpc.RoleClient, 30*time.Second, "SubmitMetrics", "SubmitTrafficSamples")
 	add(metrics, rpc.RoleClient, 5*time.Second, "SubmitTrafficEvidence")
-	add(metrics, rpc.RoleAdmin, 5*time.Second, "ListTrafficEvidence", "GetTrafficEvidenceIncident")
+	add(metrics, rpc.RoleAdmin, 5*time.Second, "ListTrafficEvidence", "GetTrafficEvidenceIncident", "GetTrafficEvidenceOverview", "MarkTrafficEvidenceRead")
 	add(metrics, rpc.RoleClient, 5*time.Minute, "UploadMetrics")
 	add(metrics, rpc.RoleClient, 30*time.Minute, "StreamMetrics")
 	add(metrics, rpc.RoleGuest, 30*time.Second, "QueryMetrics", "ListMetricDefinitions", "ListPingTasks", "GetPingStats")

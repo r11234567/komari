@@ -3,7 +3,11 @@ source "$(dirname "$0")/guard.sh"
 mkdir -p "$E2E_ARTIFACTS"
 backend_proto=$(git -C third_party/komari-proto rev-parse HEAD)
 for tree in third_party/komari-web e2e-agent; do
-  test "$(git -C "$tree/third_party/komari-proto" rev-parse HEAD)" = "$backend_proto"
+  tree_proto=$(git -C "$tree/third_party/komari-proto" rev-parse HEAD)
+  if [[ "$tree_proto" != "$backend_proto" ]]; then
+    printf '%s uses protocol %s; the panel uses %s\n' "$tree" "$tree_proto" "$backend_proto" >&2
+    exit 1
+  fi
 done
 {
   git rev-parse HEAD

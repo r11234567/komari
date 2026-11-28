@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: r11234567/komari-agent
-          ref: 9c4a254a3fb87258765d26701c24b0e149d4b667
+          ref: b372e21da32a34a07f1e08150b8d0ed46c8def8c
           path: e2e-agent
           submodules: recursive
           persist-credentials: false

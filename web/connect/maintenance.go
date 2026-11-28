@@ -8,12 +8,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
+	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 	adminv1 "github.com/r11234567/komari-proto/gen/go/komari/admin/v1"
@@ -135,7 +137,67 @@ func (s *maintenanceService) ClearRecords(ctx context.Context, req *connect.Requ
 }
 
 func (s *maintenanceService) GetDatabaseStatus(ctx context.Context, _ *connect.Request[adminv1.GetDatabaseStatusRequest]) (*connect.Response[adminv1.GetDatabaseStatusResponse], error) {
-	return connect.NewResponse(&adminv1.GetDatabaseStatusResponse{Status: databaseToProto(jsonRpc.DatabaseStatus(ctx))}), nil
+	result := &adminv1.GetDatabaseStatusResponse{Status: databaseToProto(jsonRpc.DatabaseStatus(ctx))}
+	if store := trafficevidence.Current(); store != nil {
+		retention, err := store.Retention(ctx)
+		if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+		status, err := store.Storage(ctx, time.Now())
+		if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+		result.TrafficMonitoringRetention = &adminv1.TrafficMonitoringRetention{HourDays: retention.HourDays, IncidentHours: retention.IncidentHours}
+		result.TrafficMonitoringStorage = &adminv1.TrafficMonitoringStorage{
+			Path: "./data/traffic-evidence/store.db", Bytes: status.Bytes, CleanupFailed: status.CleanupFailed,
+		}
+		if !status.OldestHour.IsZero() {
+			result.TrafficMonitoringStorage.OldestHour = timestamppb.New(status.OldestHour)
+		}
+		if !status.LastCleanup.IsZero() {
+			result.TrafficMonitoringStorage.LastCleanupAt = timestamppb.New(status.LastCleanup)
+		}
+	}
+	return connect.NewResponse(result), nil
+}
+
+func (s *maintenanceService) UpdateTrafficMonitoringRetention(ctx context.Context, req *connect.Request[adminv1.UpdateTrafficMonitoringRetentionRequest]) (*connect.Response[adminv1.UpdateTrafficMonitoringRetentionResponse], error) {
+	if evidenceReaderID(ctx) == "" {
+		return nil, connectError(connect.CodePermissionDenied, nil)
+	}
+	store := trafficevidence.Current()
+	if store == nil {
+		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	desired, expected := req.Msg.Retention, req.Msg.Expected
+	policy := trafficevidence.Retention{HourDays: desired.GetHourDays(), IncidentHours: desired.GetIncidentHours()}
+	base := trafficevidence.Retention{HourDays: expected.GetHourDays(), IncidentHours: expected.GetIncidentHours()}
+	if !policy.Valid() || !base.Valid() {
+		return nil, connectError(connect.CodeInvalidArgument, errors.New("hours must be kept for 1–30 days and incidents for 1–720 hours"))
+	}
+	now := time.Now().UTC()
+	out := &adminv1.UpdateTrafficMonitoringRetentionResponse{Retention: &adminv1.TrafficMonitoringRetention{HourDays: policy.HourDays, IncidentHours: policy.IncidentHours}}
+	if req.Msg.Preview {
+		current, err := store.Retention(ctx)
+		if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+		if current != base {
+			return nil, connectError(connect.CodeAborted, trafficevidence.ErrRetentionChanged)
+		}
+		out.HoursToDelete, out.IncidentsToDelete, err = store.RetentionImpact(ctx, policy, now)
+		if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+	} else {
+		if err := store.SetRetention(ctx, policy, base, now); errors.Is(err, trafficevidence.ErrRetentionChanged) {
+			return nil, connectError(connect.CodeAborted, err)
+		} else if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+		auditMaintenance(ctx, "updated traffic monitoring retention", "warn")
+	}
+	return connect.NewResponse(out), nil
 }
 
 func (s *maintenanceService) VacuumDatabase(ctx context.Context, req *connect.Request[adminv1.VacuumDatabaseRequest]) (*connect.Response[adminv1.VacuumDatabaseResponse], error) {
