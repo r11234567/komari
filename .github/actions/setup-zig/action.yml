@@ -1,31 +1,17 @@
 name: Setup Zig
-description: Restore or install the Zig toolchain used for CGO cross-compilation.
-
-inputs:
-  zig-version:
-    description: Zig version to install.
-    default: 0.14.1
+description: Verify and install the pinned Zig toolchain used for CGO cross-compilation.
 
 runs:
   using: composite
   steps:
-    - name: Restore Zig cache
-      id: zig-cache
+    - name: Restore Zig archive cache
       uses: actions/cache@v4
       with:
-        path: ~/.cache/komari-zig/zig-x86_64-linux-${{ inputs.zig-version }}
-        key: zig-${{ runner.os }}-x86_64-${{ inputs.zig-version }}
+        path: ~/.cache/komari-zig/*.tar.xz
+        key: zig-archive-${{ runner.os }}-x86_64-${{ hashFiles('scripts/ci/setup-zig.sh') }}
 
-    - name: Download Zig
-      if: ${{ steps.zig-cache.outputs.cache-hit != 'true' }}
+    - name: Verify and extract Zig
       shell: bash
       run: |
-        set -euxo pipefail
-        mkdir -p "$HOME/.cache/komari-zig"
-        curl -fsSL "https://ziglang.org/download/${{ inputs.zig-version }}/zig-x86_64-linux-${{ inputs.zig-version }}.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
-        tar -C "$HOME/.cache/komari-zig" -Jxf "$RUNNER_TEMP/zig.tar.xz"
-
-    - name: Add Zig to PATH
-      shell: bash
-      run: |
-        echo "$HOME/.cache/komari-zig/zig-x86_64-linux-${{ inputs.zig-version }}" >> "$GITHUB_PATH"
+        set -euo pipefail
+        bash scripts/ci/setup-zig.sh "$HOME/.cache/komari-zig" >> "$GITHUB_PATH"

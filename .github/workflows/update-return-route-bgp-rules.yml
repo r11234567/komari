@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
       - name: Test BGP signature rule generator
         run: python -m unittest tools/test_update_return_route_bgp_rules.py
       - name: Generate filtered BGP signature rules
