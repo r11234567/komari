@@ -7,6 +7,7 @@ on:
       - '.github/actions/build-frontend/**'
       - 'cmd/app.go'
       - 'database/trafficevidence/**'
+      - 'scripts/build-frontend.cjs'
       - 'scripts/ci/e2e/**'
       - 'web/connect/**'
       - 'third_party/komari-proto'
