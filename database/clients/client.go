@@ -16,6 +16,7 @@ import (
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/tasks"
+	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/expiry"
 	"github.com/komari-monitor/komari/pkg/trafficreset"
@@ -44,6 +45,11 @@ func DeleteClient(clientUuid string) error {
 		return err
 	}
 	deleted = true
+	if store := trafficevidence.Current(); store != nil {
+		if err := store.DeleteAgent(context.Background(), clientUuid); err != nil {
+			return fmt.Errorf("purge traffic evidence: %w", err)
+		}
+	}
 	trafficledger.InvalidateCalibratedCycleCache()
 	if pingTasksChanged {
 		if err := tasks.ReloadPingSchedule(); err != nil {

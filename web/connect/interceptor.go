@@ -55,6 +55,7 @@ func newPolicyInterceptor() *policyInterceptor {
 	add("/komari.credential.v1.PasskeyManagementService/", rpc.RoleAdmin, 30*time.Second, "ListPasskeys", "BeginPasskeyRegistration", "CompletePasskeyRegistration", "DeletePasskey")
 	add("/komari.credential.v1.PasswordLoginService/", rpc.RoleGuest, 30*time.Second, "BeginPasswordLogin", "BeginLoginVerification", "CompletePasswordLogin", "CancelPasswordLogin")
 	add(dashboard, rpc.RoleAdmin, 30*time.Second, "GetDashboardSummary", "GetDashboardCharts", "ListDashboardAlertItems")
+	add(dashboard, rpc.RoleAdmin, 5*time.Second, "GetDashboardTrafficToday")
 	add(maintenance, rpc.RoleAdmin, 30*time.Second, "ListSessions", "DeleteSession", "DeleteAllSessions", "ListAuditLogs",
 		"ListClipboardEntries", "GetClipboardEntry", "CreateClipboardEntry", "UpdateClipboardEntry", "DeleteClipboardEntries",
 		"ClearRecords", "GetDatabaseStatus", "UpdateTrafficMonitoringRetention")

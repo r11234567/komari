@@ -434,26 +434,37 @@ func loadDashboardTraffic(ctx context.Context, clientList []models.Client, now t
 
 type dashboardTrendLoader func(context.Context, []string, time.Time, time.Duration, time.Duration) (*dashboardapp.TrafficTrendResult, error)
 
-func loadDashboardTrafficFrom(ctx context.Context, db *gorm.DB, clientList []models.Client, now time.Time, rankingLimit int, telemetry bool, loadTrend dashboardTrendLoader) (dashboardTrafficSummary, error) {
-	today := trafficledger.BeijingDay(now)
-	start := today.AddDate(0, 0, -(trafficledger.DashboardHistoryDays - 1))
-	var rows []models.TrafficDailyLedger
-	todayUsage := make(map[string]trafficledger.Usage, len(clientList))
-	adjustments := map[string]trafficledger.SignedUsage{}
-	var todayErr error
-	var through *time.Time
+func dashboardTrafficClientIDs(clientList []models.Client) []string {
 	clientIDs := make([]string, 0, len(clientList))
 	for _, client := range clientList {
 		clientIDs = append(clientIDs, client.UUID)
 	}
+	return clientIDs
+}
+
+type dashboardTrafficLedger struct {
+	history     []models.TrafficDailyLedger
+	todayUsage  map[string]trafficledger.Usage
+	adjustments map[string]trafficledger.SignedUsage
+	todayErr    error
+	through     *time.Time
+	nodeThrough map[string]time.Time
+}
+
+func readDashboardTrafficLedger(ctx context.Context, db *gorm.DB, clientIDs []string, now time.Time, historyDays int, telemetry bool) (dashboardTrafficLedger, error) {
+	today := trafficledger.BeijingDay(now)
+	start := today.AddDate(0, 0, -historyDays)
+	result := dashboardTrafficLedger{todayUsage: make(map[string]trafficledger.Usage, len(clientIDs))}
 	// Historical days, today's ledger and calibration share one business snapshot.
 	// Trend precision and availability never participate in billing success.
 	err := trafficledger.WithTelemetryReadSnapshot(ctx, db, func(tx *gorm.DB) error {
-		if err := tx.Select("client", "day", "up_bytes", "down_bytes").Where("day >= ? AND day < ?", start.Format(time.DateOnly), today.Format(time.DateOnly)).Find(&rows).Error; err != nil {
-			return fmt.Errorf("read dashboard traffic ledger: %w", err)
+		if historyDays > 0 {
+			if err := tx.Select("client", "day", "up_bytes", "down_bytes").Where("day >= ? AND day < ?", start.Format(time.DateOnly), today.Format(time.DateOnly)).Find(&result.history).Error; err != nil {
+				return fmt.Errorf("read dashboard traffic ledger: %w", err)
+			}
 		}
 		var err error
-		adjustments, err = trafficledger.DailyAdjustments(ctx, tx, start, today.AddDate(0, 0, 1))
+		result.adjustments, err = trafficledger.DailyAdjustments(ctx, tx, start, today.AddDate(0, 0, 1))
 		if err != nil {
 			return fmt.Errorf("read dashboard traffic calibration: %w", err)
 		}
@@ -461,13 +472,16 @@ func loadDashboardTrafficFrom(ctx context.Context, db *gorm.DB, clientList []mod
 			return nil
 		}
 		// A savepoint contains driver statement failures, retaining settled days.
-		todayErr = tx.Transaction(func(dayTx *gorm.DB) error {
+		if historyDays == 0 {
+			result.nodeThrough = make(map[string]time.Time, len(clientIDs))
+		}
+		result.todayErr = tx.Transaction(func(dayTx *gorm.DB) error {
 			var current []models.TrafficDailyLedger
 			if err := dayTx.Select("client, up_bytes, down_bytes").Where("day = ?", today.Format(time.DateOnly)).Find(&current).Error; err != nil {
 				return err
 			}
 			for _, row := range current {
-				todayUsage[row.Client] = trafficledger.Usage{Up: row.UpBytes, Down: row.DownBytes}
+				result.todayUsage[row.Client] = trafficledger.Usage{Up: row.UpBytes, Down: row.DownBytes}
 			}
 			for offset := 0; offset < len(clientIDs); offset += 128 {
 				ids := clientIDs[offset:min(offset+128, len(clientIDs))]
@@ -480,8 +494,11 @@ func loadDashboardTrafficFrom(ctx context.Context, db *gorm.DB, clientList []mod
 				}
 				for _, state := range states {
 					at := time.Unix(0, state.LastObserved).UTC()
-					if through == nil || at.Before(*through) {
-						through = &at
+					if result.nodeThrough != nil {
+						result.nodeThrough[state.Client] = at
+					}
+					if result.through == nil || at.Before(*result.through) {
+						result.through = &at
 					}
 				}
 			}
@@ -490,37 +507,39 @@ func loadDashboardTrafficFrom(ctx context.Context, db *gorm.DB, clientList []mod
 		return nil
 	})
 	if err != nil {
-		return dashboardTrafficSummary{}, err
+		return dashboardTrafficLedger{}, err
 	}
 	if !telemetry {
-		todayUsage, _, todayErr = trafficledger.MetricUsageByHourBatch(ctx, clientIDs, today.UTC(), now.UTC())
+		result.todayUsage, _, result.todayErr = trafficledger.MetricUsageByHourBatch(ctx, clientIDs, today.UTC(), now.UTC())
+	}
+	if result.todayErr != nil {
+		result.todayUsage, result.through, result.nodeThrough = nil, nil, nil
+	}
+	return result, nil
+}
+
+func loadDashboardTrafficFrom(ctx context.Context, db *gorm.DB, clientList []models.Client, now time.Time, rankingLimit int, telemetry bool, loadTrend dashboardTrendLoader) (dashboardTrafficSummary, error) {
+	clientIDs := dashboardTrafficClientIDs(clientList)
+	ledger, err := readDashboardTrafficLedger(ctx, db, clientIDs, now, trafficledger.DashboardHistoryDays-1, telemetry)
+	if err != nil {
+		return dashboardTrafficSummary{}, err
 	}
 	trend, trendErr := loadTrend(ctx, clientIDs, now, dashboardapp.DefaultTrafficTrendWindow, dashboardapp.DefaultTrafficTrendInterval)
 	var buckets []dashboardapp.TrafficTrendBucket
 	if trendErr == nil {
 		buckets = trend.Buckets
 	}
-	if todayErr != nil {
-		todayUsage = nil
-	}
-	summary := summarizeDashboardTraffic(clientList, rows, todayUsage, buckets, adjustments, now, rankingLimit)
-	summary.AccountingThrough = through
-	if todayErr != nil {
-		summary.TodayError = todayErr.Error()
-		summary.RankingError = todayErr.Error()
+	summary := summarizeDashboardTraffic(clientList, ledger.history, ledger.todayUsage, buckets, ledger.adjustments, now, rankingLimit)
+	summary.AccountingThrough = ledger.through
+	if ledger.todayErr != nil {
+		summary.TodayError = ledger.todayErr.Error()
+		summary.RankingError = ledger.todayErr.Error()
 		summary.TodayUp = 0
 		summary.TodayDown = 0
 		summary.TodayBillable = 0
 		summary.Ranking = nil
-		for i := range summary.Daily {
-			if summary.Daily[i].Day == today.Format(time.DateOnly) {
-				available := false
-				summary.Daily[i].Available = &available
-				summary.Daily[i].Up = 0
-				summary.Daily[i].Down = 0
-				summary.Daily[i].Billable = 0
-			}
-		}
+		available := false
+		summary.Daily[len(summary.Daily)-1] = dashboardTrafficDay{Day: trafficledger.BeijingDay(now).Format(time.DateOnly), Available: &available}
 	}
 	if trendErr != nil {
 		summary.TrendError = trendErr.Error()
@@ -579,29 +598,18 @@ func summarizeDashboardTraffic(clientList []models.Client, rows []models.Traffic
 		seen[row.Client+"\x00"+row.Day] = struct{}{}
 	}
 
-	todayKey := today.Format(time.DateOnly)
-	todayDay := daysByKey[todayKey]
+	todayTotals := summarizeDashboardTrafficToday(clientList, todayUsage, adjustments, today.Format(time.DateOnly))
+	*daysByKey[todayTotals.Day] = dashboardTrafficDay{Day: todayTotals.Day, Up: todayTotals.up, Down: todayTotals.down, Billable: todayTotals.FleetBillable}
+	summary.TodayUp, summary.TodayDown, summary.TodayBillable = todayTotals.up, todayTotals.down, todayTotals.FleetBillable
 	for _, client := range clientList {
-		adjustment := adjustments[client.UUID+"\x00"+todayKey]
-		usage := trafficledger.ApplyAdjustment(todayUsage[client.UUID], adjustment)
-		todayDay.Up += usage.Up
-		todayDay.Down += usage.Down
-		billable := int64(0)
-		if client.Price > 0 {
-			billable = trafficledger.BillableUsage(client.TrafficLimitType, usage.Up, usage.Down)
-		}
-		todayDay.Billable += billable
-		summary.TodayUp += usage.Up
-		summary.TodayDown += usage.Down
-		summary.TodayBillable += billable
+		node := todayTotals.nodes[client.UUID]
 		name := strings.TrimSpace(client.Name)
 		if name == "" {
 			name = client.UUID
 		}
-		rankingBillable := trafficledger.BillableUsage(client.TrafficLimitType, usage.Up, usage.Down)
-		if rankingBillable > 0 {
+		if node.ruleUsage > 0 {
 			summary.Ranking = dashboardTopTraffic(summary.Ranking, dashboardTrafficRankItem{
-				UUID: client.UUID, Name: name, Up: usage.Up, Down: usage.Down, Billable: rankingBillable,
+				UUID: client.UUID, Name: name, Up: node.usage.Up, Down: node.usage.Down, Billable: node.ruleUsage,
 			}, rankingLimit)
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 	adminv1 "github.com/r11234567/komari-proto/gen/go/komari/admin/v1"
@@ -84,7 +85,7 @@ func (s *dashboardService) getDashboardSummary(ctx context.Context, req *connect
 }
 
 func (s *dashboardService) GetDashboardCharts(ctx context.Context, req *connect.Request[adminv1.GetDashboardChartsRequest]) (*connect.Response[adminv1.GetDashboardChartsResponse], error) {
-	key := dashboardReadKey(ctx, req.Msg)
+	key := trafficledger.BeijingDay(time.Now()).Format(time.DateOnly) + ":" + dashboardReadKey(ctx, req.Msg)
 	message, err := cachedMetricRead(ctx, "charts:"+key, func() (proto.Message, error) {
 		response, err := s.getDashboardCharts(ctx, req)
 		if err != nil {
@@ -129,6 +130,37 @@ func (s *dashboardService) getDashboardCharts(ctx context.Context, req *connect.
 		series.PacketLoss = packetLossToProto(result.PacketLoss)
 	}
 	return connect.NewResponse(&adminv1.GetDashboardChartsResponse{Charts: series}), nil
+}
+
+func (s *dashboardService) GetDashboardTrafficToday(ctx context.Context, req *connect.Request[adminv1.GetDashboardTrafficTodayRequest]) (*connect.Response[adminv1.GetDashboardTrafficTodayResponse], error) {
+	ctx, cancel := context.WithTimeout(ctx, connectMetricReadTimeout)
+	defer cancel()
+	release, err := acquireMetricReadSlot(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	now := time.Now().UTC()
+	result, err := jsonRpc.DashboardTrafficTodayAggregate(ctx, now)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, connectMetricStoreError(ctx.Err())
+		}
+		return nil, connectError(connect.CodeUnavailable, errors.New("daily traffic accounting is unavailable"))
+	}
+	response := &adminv1.GetDashboardTrafficTodayResponse{
+		Day: result.Day, FleetBillableBytes: result.FleetBillable,
+		ReadAt: timestamppb.New(now), AccountingThrough: optionalTimestamp(result.AccountingThrough),
+	}
+	if node, ok := result.Node(req.Msg.AgentId); ok {
+		response.Node = &adminv1.DashboardTrafficNodeBilling{
+			Included: node.Included, BillableBytes: node.Billable, RawUploadBytes: node.Raw.Up, RawDownloadBytes: node.Raw.Down,
+		}
+		if !node.AccountingThrough.IsZero() {
+			response.Node.AccountingThrough = timestamppb.New(node.AccountingThrough)
+		}
+	}
+	return connect.NewResponse(response), nil
 }
 
 func dashboardReadKey(ctx context.Context, request proto.Message) string {

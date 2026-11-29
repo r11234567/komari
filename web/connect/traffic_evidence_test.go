@@ -16,6 +16,25 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestTrafficEvidenceScopeRejectsUsageAndWrongDirectionPeers(t *testing.T) {
+	now := time.Now().UTC()
+	from := timestamppb.New(now.Add(-2 * time.Minute))
+	e := &metrics.TrafficEvidenceIncident{
+		Id: uuid.NewString(), Reason: "usage_high", InterfaceName: "eth0", Sampler: "classic_tc",
+		Start: from, End: timestamppb.New(now), TriggerStart: from, TriggeredAt: timestamppb.New(now),
+		Observed:          &metrics.TrafficEvidenceBytes{RxBytes: 20, TxBytes: 20},
+		TriggerObserved:   &metrics.TrafficEvidenceBytes{RxBytes: 20, TxBytes: 20},
+		TriggerLimitBytes: 10, PeerScope: metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE,
+	}
+	require.True(t, validEvidenceIncident(e, now))
+	e.IngressSources = []*metrics.TrafficEvidencePeer{{Ip: "192.0.2.2", Bytes: 20}}
+	require.False(t, validEvidenceIncident(e, now))
+	e.Reason, e.PeerScope = "ingress_unexplained", metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_INGRESS
+	require.True(t, validEvidenceIncident(e, now))
+	e.EgressDestinations = []*metrics.TrafficEvidencePeer{{Ip: "192.0.2.3", Bytes: 20}}
+	require.False(t, validEvidenceIncident(e, now))
+}
+
 func TestTrafficEvidenceOnlyBoundAgentCanUpload(t *testing.T) {
 	ctx := t.Context()
 	closeEvidence, err := trafficevidence.Start(filepath.Join(t.TempDir(), "store.db"))
@@ -67,6 +86,49 @@ func TestTrafficEvidenceOnlyBoundAgentCanUpload(t *testing.T) {
 		AgentId: testClientUUID, IncidentId: event.Id,
 	}))
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+}
+
+func TestTrafficEvidenceSegmentHandoffThroughConnect(t *testing.T) {
+	ctx := t.Context()
+	closeEvidence, err := trafficevidence.Start(filepath.Join(t.TempDir(), "store.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeEvidence(context.Background())) })
+	agent := metricsconnect.NewMetricsServiceClient(newDPoPTestClient(testAccessToken, testAgentPrivKey), testServer.URL)
+	admin, _, _ := actionFixture(t)
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	segment := func(from, to time.Duration, rx uint64) *metrics.TrafficEvidenceHour {
+		return &metrics.TrafficEvidenceHour{
+			SegmentId: uuid.NewString(), HourUtc: timestamppb.New(hour), Through: timestamppb.New(hour.Add(to)),
+			Observed: &metrics.TrafficEvidenceBytes{RxBytes: rx},
+			Coverage: &metrics.TrafficEvidenceCoverage{Sampler: "classic_tc", InterfaceName: "eth0", ObservedSince: timestamppb.New(hour.Add(from)),
+				CoveredSeconds: uint32((to - from) / time.Second), ObservationScope: "interface_counters", WorkloadState: "healthy"},
+			Workloads: map[string]*metrics.TrafficEvidenceBytes{"gateway.service": {RxBytes: rx / 2}},
+		}
+	}
+	upload := func(h *metrics.TrafficEvidenceHour) *metrics.SubmitTrafficEvidenceResponse {
+		t.Helper()
+		r, err := agent.SubmitTrafficEvidence(ctx, connect.NewRequest(&metrics.SubmitTrafficEvidenceRequest{
+			AgentId: testClientUUID, Record: &metrics.SubmitTrafficEvidenceRequest_Segment{Segment: h},
+		}))
+		require.NoError(t, err)
+		return r.Msg
+	}
+	first := segment(0, time.Minute, 100)
+	require.True(t, upload(first).Accepted)
+	require.True(t, upload(first).Accepted)
+	altered := proto.CloneOf(first)
+	altered.Observed.RxBytes++
+	require.True(t, upload(altered).SegmentConflict)
+	require.True(t, upload(segment(30*time.Second, 2*time.Minute, 1000)).SegmentConflict)
+	require.True(t, upload(segment(2*time.Minute, 3*time.Minute, 80)).Accepted)
+	r, err := new(metricsService).ListTrafficEvidence(admin, connect.NewRequest(&metrics.ListTrafficEvidenceRequest{AgentId: testClientUUID, HourLimit: 24}))
+	require.NoError(t, err)
+	require.NotNil(t, r.Msg.ServerTime)
+	require.Len(t, r.Msg.Hours, 1)
+	merged := r.Msg.Hours[0]
+	require.EqualValues(t, 180, merged.GetObserved().GetRxBytes())
+	require.EqualValues(t, 90, merged.Workloads["gateway.service"].GetRxBytes())
+	require.EqualValues(t, 120, merged.GetCoverage().GetCoveredSeconds())
 }
 
 func TestTrafficEvidenceLiveRevisionsAndLegacyHours(t *testing.T) {

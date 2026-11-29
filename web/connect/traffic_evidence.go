@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/komari-monitor/komari/utils/messageSender"
 	"github.com/komari-monitor/komari/web/agent"
 	metrics "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 	"google.golang.org/protobuf/proto"
@@ -30,6 +32,7 @@ var (
 	errInvalidEvidence = errors.New("invalid traffic evidence record")
 	evidenceReason     = regexp.MustCompile(`^(fast|slow|sustained)_unexplained_(ingress|egress|bidirectional)$`)
 	evidenceLabel      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$`)
+	workloadLabel      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,95}$`)
 )
 
 func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect.Request[metrics.SubmitTrafficEvidenceRequest]) (*connect.Response[metrics.SubmitTrafficEvidenceResponse], error) {
@@ -49,27 +52,43 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	var finalized bool
 	var revision, captured, triggered time.Time
 	var summary, detail []byte
+	var incomingHour *metrics.TrafficEvidenceHour
+	var incomingEvent *metrics.TrafficEvidenceIncident
+	var segment bool
 	switch r := req.Msg.Record.(type) {
 	case *metrics.SubmitTrafficEvidenceRequest_Hour:
-		if !validEvidenceHour(r.Hour, now) {
+		incomingHour = r.Hour
+	case *metrics.SubmitTrafficEvidenceRequest_Segment:
+		incomingHour, segment = r.Segment, true
+	case *metrics.SubmitTrafficEvidenceRequest_Incident:
+		incomingEvent = r.Incident
+		if incomingEvent == nil {
 			return nil, connectError(connect.CodeInvalidArgument, errInvalidEvidence)
 		}
-		hour := r.Hour.HourUtc.AsTime()
+	default:
+		return nil, connectError(connect.CodeInvalidArgument, errInvalidEvidence)
+	}
+	if incomingEvent == nil {
+		h := incomingHour
+		if !validEvidenceHour(h, now) || segment != (h.SegmentId != "") {
+			return nil, connectError(connect.CodeInvalidArgument, errInvalidEvidence)
+		}
+		hour := h.HourUtc.AsTime()
 		kind, id = trafficevidence.Hour, hour.Format(time.RFC3339)
-		revision, captured = r.Hour.Through.AsTime(), hour
+		if segment {
+			id += "/" + h.SegmentId
+		}
+		revision, captured = h.Through.AsTime(), hour
 		finalized = revision.Equal(hour.Add(time.Hour))
 		// Build the stored record from known fields only.
-		services := make(map[string]*metrics.TrafficEvidenceBytes, len(r.Hour.Services))
-		for name, count := range r.Hour.Services {
-			services[name] = cleanEvidenceBytes(count)
-		}
 		summary, err = proto.Marshal(&metrics.TrafficEvidenceHour{
-			HourUtc: timestamppb.New(hour), Through: timestamppb.New(revision), Observed: cleanEvidenceBytes(r.Hour.Observed),
-			Services: services, Unexplained: cleanEvidenceBytes(r.Hour.Unexplained), Partial: r.Hour.Partial,
-			Coverage: cleanCoverage(r.Hour.Coverage), AttributedServices: cleanEvidenceMap(r.Hour.AttributedServices),
+			HourUtc: timestamppb.New(hour), Through: timestamppb.New(revision), Observed: cleanEvidenceBytes(h.Observed),
+			Services: cleanEvidenceMap(h.Services), Unexplained: cleanEvidenceBytes(h.Unexplained), Partial: h.Partial,
+			Coverage: cleanCoverage(h.Coverage), AttributedServices: cleanEvidenceMap(h.AttributedServices),
+			SegmentId: h.SegmentId, Workloads: cleanEvidenceMap(h.Workloads),
 		})
-	case *metrics.SubmitTrafficEvidenceRequest_Incident:
-		event := r.Incident
+	} else {
+		event := incomingEvent
 		if !validEvidenceIncident(event, now) {
 			return nil, connectError(connect.CodeInvalidArgument, errInvalidEvidence)
 		}
@@ -83,14 +102,26 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 			event.IngressSources, event.EgressDestinations = nil, nil
 			summary, err = proto.Marshal(event)
 		}
-	default:
-		return nil, connectError(connect.CodeInvalidArgument, errInvalidEvidence)
 	}
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, nil)
 	}
-	if err := store.Put(ctx, agent, kind, id, revision, captured, triggered, now, summary, detail, finalized); err != nil {
+	inserted, err := store.PutWithInsertResult(ctx, agent, kind, id, revision, captured, triggered, now, summary, detail, finalized)
+	if errors.Is(err, trafficevidence.ErrSegmentConflict) {
+		return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{SegmentConflict: true}), nil
+	}
+	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
+	}
+	if inserted && incomingEvent != nil && incomingEvent.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
+		var node models.Client
+		if dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", agent).Take(&node).Error == nil {
+			counts := incomingEvent.TriggerObserved
+			_ = messageSender.SendEvent(models.EventMessage{
+				Kind: messageSender.KindTraffic, Event: "Traffic", Clients: []models.Client{node}, Time: triggered, Emoji: "⚠️",
+				Message: fmt.Sprintf("%s · RX %d B · TX %d B", incomingEvent.Reason, counts.GetRxBytes(), counts.GetTxBytes()),
+			})
+		}
 	}
 	return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{Accepted: true}), nil
 }
@@ -164,11 +195,12 @@ func (s *metricsService) GetTrafficEvidenceOverview(ctx context.Context, _ *conn
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
-	snapshots, err := store.Overview(ctx, reader, time.Now().UTC())
+	now := time.Now().UTC()
+	snapshots, err := store.Overview(ctx, reader, now)
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
-	result := &metrics.GetTrafficEvidenceOverviewResponse{}
+	result := &metrics.GetTrafficEvidenceOverviewResponse{ServerTime: timestamppb.New(now)}
 	for id, enabled := range nodes {
 		item := snapshots[id]
 		node := &metrics.TrafficEvidenceNode{
@@ -214,6 +246,7 @@ func (s *metricsService) ListTrafficEvidence(ctx context.Context, req *connect.R
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
 	result := &metrics.ListTrafficEvidenceResponse{
+		ServerTime:        timestamppb.New(now),
 		Monitoring:        agent.GetConnectCapabilities(req.Msg.AgentId).GetTrafficMonitoring(),
 		AgentOnline:       agent.IsAgentOnline(req.Msg.AgentId),
 		HourRetentionDays: policy.HourDays, IncidentRetentionHours: policy.IncidentHours,
@@ -309,6 +342,15 @@ func validEvidenceHour(hour *metrics.TrafficEvidenceHour, now time.Time) bool {
 		return false
 	}
 	coverage := hour.Coverage
+	if len(hour.Workloads) > 64 || (hour.SegmentId == "" && len(hour.Workloads) != 0) ||
+		(hour.SegmentId != "" && (!validEvidenceID(hour.SegmentId) || coverage == nil)) {
+		return false
+	}
+	for label, count := range hour.Workloads {
+		if !workloadLabel.MatchString(label) || count == nil {
+			return false
+		}
+	}
 	if coverage == nil {
 		return len(hour.AttributedServices) == 0
 	}
@@ -318,8 +360,24 @@ func validEvidenceHour(hour *metrics.TrafficEvidenceHour, now time.Time) bool {
 		!evidenceLabel.MatchString(coverage.Sampler) || !evidenceLabel.MatchString(coverage.InterfaceName) {
 		return false
 	}
+	if hour.SegmentId != "" {
+		from := coverage.ObservedSince.AsTime()
+		if coverage.ObservationScope != "interface_counters" || !from.Equal(from.Truncate(30*time.Second)) ||
+			!end.Equal(end.Truncate(30*time.Second)) || time.Duration(coverage.CoveredSeconds)*time.Second != end.Sub(from) ||
+			len(hour.Services) != 0 || len(hour.AttributedServices) != 0 ||
+			hour.Unexplained.GetRxBytes() != 0 || hour.Unexplained.GetTxBytes() != 0 {
+			return false
+		}
+		switch coverage.WorkloadState {
+		case "healthy", "partial":
+		case "unavailable":
+			// Previous slices in the segment may still have workload data.
+		default:
+			return false
+		}
+	}
 	switch coverage.ObservationScope {
-	case "interface_ip", "host_addresses", "mixed":
+	case "interface_ip", "host_addresses", "mixed", "interface_counters":
 	default:
 		return false
 	}
@@ -348,7 +406,7 @@ func cleanCoverage(c *metrics.TrafficEvidenceCoverage) *metrics.TrafficEvidenceC
 		return nil
 	}
 	return &metrics.TrafficEvidenceCoverage{
-		Sampler: c.Sampler, InterfaceName: c.InterfaceName, ObservedSince: timestamppb.New(c.ObservedSince.AsTime()),
+		Sampler: c.Sampler, InterfaceName: c.InterfaceName, ObservedSince: timestamppb.New(c.ObservedSince.AsTime()), WorkloadState: c.WorkloadState,
 		CoveredSeconds: c.CoveredSeconds, AttributionSources: c.AttributionSources, Issues: c.Issues,
 		LatestIssues: c.LatestIssues, UnmatchedIpBytes: c.UnmatchedIpBytes, ObservationScope: c.ObservationScope, InvalidIpBytes: c.InvalidIpBytes,
 	}
@@ -363,7 +421,7 @@ func cleanEvidenceMap(values map[string]*metrics.TrafficEvidenceBytes) map[strin
 }
 
 func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time) bool {
-	if event == nil || !validEvidenceID(event.Id) || !evidenceReason.MatchString(event.Reason) ||
+	if event == nil || !validEvidenceID(event.Id) ||
 		!evidenceLabel.MatchString(event.InterfaceName) || !evidenceLabel.MatchString(event.Sampler) ||
 		!validEvidenceTime(event.Start, now) || !validEvidenceTime(event.End, now) || !validEvidenceTime(event.TriggeredAt, now) {
 		return false
@@ -379,8 +437,39 @@ func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time
 		event.LastPacketAt.AsTime().Before(event.FirstPacketAt.AsTime())) {
 		return false
 	}
-	return validEvidencePeers(event.IngressSources, event.Other.GetRxBytes(), event.Observed.GetRxBytes()) &&
-		validEvidencePeers(event.EgressDestinations, event.Other.GetTxBytes(), event.Observed.GetTxBytes())
+	if event.PeerScope == metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
+		return evidenceReason.MatchString(event.Reason) &&
+			validEvidencePeers(event.IngressSources, event.Other.GetRxBytes(), event.Observed.GetRxBytes()) &&
+			validEvidencePeers(event.EgressDestinations, event.Other.GetTxBytes(), event.Observed.GetTxBytes())
+	}
+	if !validEvidenceTime(event.TriggerStart, now) || event.TriggerStart.AsTime().Before(start) ||
+		!event.TriggerStart.AsTime().Before(triggered) || event.TriggerObserved == nil || event.TriggerLimitBytes == 0 {
+		return false
+	}
+	type scope = metrics.TrafficEvidencePeerScope
+	const ingress = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_INGRESS
+	const egress = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_EGRESS
+	const both = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_BOTH
+	const none = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE
+	expected := map[string]scope{"usage_high": none, "ingress_unexplained": ingress, "egress_unexplained": egress,
+		"bidirectional_unexplained": both, "ingress_firewall_drop": ingress, "ingress_delivery_suspected": ingress}
+	if expected[event.Reason] != event.PeerScope {
+		return false
+	}
+	if event.PeerScope == none || event.PeerScope == egress {
+		if len(event.IngressSources) != 0 || event.Other.GetRxBytes() != 0 {
+			return false
+		}
+	} else if !validEvidencePeers(event.IngressSources, event.Other.GetRxBytes(), event.Observed.GetRxBytes()) {
+		return false
+	}
+	if event.PeerScope == none && (event.FirstPacketAt != nil || event.LastPacketAt != nil) {
+		return false
+	}
+	if event.PeerScope == none || event.PeerScope == ingress {
+		return len(event.EgressDestinations) == 0 && event.Other.GetTxBytes() == 0
+	}
+	return validEvidencePeers(event.EgressDestinations, event.Other.GetTxBytes(), event.Observed.GetTxBytes())
 }
 
 func validEvidencePeers(peers []*metrics.TrafficEvidencePeer, other, total uint64) bool {
@@ -434,6 +523,12 @@ func cleanEvidenceIncident(e *metrics.TrafficEvidenceIncident) *metrics.TrafficE
 	if e.FirstPacketAt != nil {
 		result.FirstPacketAt = timestamppb.New(e.FirstPacketAt.AsTime())
 		result.LastPacketAt = timestamppb.New(e.LastPacketAt.AsTime())
+	}
+	if e.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
+		result.PeerScope = e.PeerScope
+		result.TriggerStart = timestamppb.New(e.TriggerStart.AsTime())
+		result.TriggerObserved = cleanEvidenceBytes(e.TriggerObserved)
+		result.TriggerLimitBytes = e.TriggerLimitBytes
 	}
 	return result
 }
