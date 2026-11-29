@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/netip"
 	"regexp"
 	"time"
@@ -116,11 +115,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	if inserted && incomingEvent != nil && incomingEvent.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
 		var node models.Client
 		if dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", agent).Take(&node).Error == nil {
-			counts := incomingEvent.TriggerObserved
-			_ = messageSender.SendEvent(models.EventMessage{
-				Kind: messageSender.KindTraffic, Event: "Traffic", Clients: []models.Client{node}, Time: triggered, Emoji: "⚠️",
-				Message: fmt.Sprintf("%s · RX %d B · TX %d B", incomingEvent.Reason, counts.GetRxBytes(), counts.GetTxBytes()),
-			})
+			_ = messageSender.SendEvent(trafficIncidentNotification(node, incomingEvent))
 		}
 	}
 	return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{Accepted: true}), nil
