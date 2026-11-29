@@ -33,6 +33,7 @@ const (
 	KindOnline               = "online"
 	KindLoad                 = "load"
 	KindTraffic              = "traffic"
+	KindTrafficUsage         = "traffic_usage"
 	KindExpire               = "expire"
 	KindRenew                = "renew"
 	KindLogin                = "login"
@@ -51,6 +52,7 @@ var Kinds = []string{
 	KindOnline,
 	KindLoad,
 	KindTraffic,
+	KindTrafficUsage,
 	KindExpire,
 	KindRenew,
 	KindLogin,
@@ -73,6 +75,10 @@ func SeedRoutes(method string) map[string][]string {
 		channels = []string{method}
 	}
 	for _, kind := range Kinds {
+		if kind == KindTrafficUsage {
+			routes[kind] = nil // A high-usage reminder is opt-in.
+			continue
+		}
 		copied := append([]string(nil), channels...)
 		routes[kind] = copied
 	}
