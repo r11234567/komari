@@ -62,7 +62,7 @@ type NodeSnapshot struct {
 func (s *Store) HourWindow(ctx context.Context, agent string, now time.Time, buckets int) ([]CurrentHour, error) {
 	from := now.Truncate(time.Hour).Add(-time.Duration(buckets-1) * time.Hour)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT summary,received_at FROM evidence WHERE agent_id=? AND kind='hour' AND expires_at>? AND revision>? ORDER BY revision DESC, record_id
+		SELECT summary,received_at FROM evidence WHERE agent_id=? AND kind='hour' AND expires_at>? AND revision>? ORDER BY captured_at DESC, revision DESC, record_id
 	`, agent, now.UnixNano(), from.UnixNano())
 	if err != nil {
 		return nil, err
@@ -80,7 +80,10 @@ func (s *Store) HourWindow(ctx context.Context, agent string, now time.Time, buc
 		}
 		result = append(result, row)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return combineHourRows(result)
 }
 
 func (s *Store) Incidents(ctx context.Context, agent, reader string, now time.Time) ([]IncidentRow, Counts, error) {
