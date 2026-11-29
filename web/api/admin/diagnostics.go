@@ -60,3 +60,28 @@ func diagnosticsHandler(c *gin.Context) {
 		"workspace":    workspace.Default.DiagnosticCounts(), "verification": credentialgateway.Default.DiagnosticCounts(),
 	})
 }
+
+// Serve the last audit snapshot, never scan the archive on the HTTP path.
+func storageDiagnosticsHandler(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ctx := c.Request.Context()
+	primary, err := dbcore.AutoVacuumMode(ctx)
+	if err != nil {
+		api.RespondError(c, 500, "Unable to read primary SQLite maintenance status")
+		return
+	}
+	result := gin.H{"primary_auto_vacuum": primary}
+	if store, release, err := metricstore.AcquireStore(ctx); err == nil {
+		defer release()
+		mode, err := store.AutoVacuumMode(ctx)
+		if err != nil {
+			api.RespondError(c, 500, "Unable to read monitoring SQLite maintenance status")
+			return
+		}
+		result["monitoring_auto_vacuum"] = mode
+		if engine := store.Telemetry(); engine != nil {
+			result["archive"] = engine.ArchiveAuditStatus()
+		}
+	}
+	api.RespondSuccess(c, result)
+}

@@ -31,7 +31,15 @@ func ensureTelemetrySchedule(ctx context.Context, t *metric.Telemetry, now time.
 	for _, name := range []string{"traffic", "summary", "seal", "archive", "delete", "tiers", "summaries", "expire", "receipts", "erased", "checkpoint", "catalog", "ledger", "gaps"} {
 		tasks = append(tasks, metric.ScheduleTask{Name: name, Due: now})
 	}
+	for _, name := range []string{"archive-audit", "sqlite-reclaim"} {
+		tasks = append(tasks, metric.ScheduleTask{Name: name, Due: now.Add(5 * time.Minute)})
+	}
 	if err := t.EnsureSchedule(ctx, tasks); err != nil {
+		return err
+	}
+	// The last result is process-local. Populate it soon after opening a
+	// store even if the previous process left tomorrow's deadline in SQL.
+	if err := t.ExpediteSchedule(ctx, []string{"archive-audit"}, now.Add(5*time.Minute)); err != nil {
 		return err
 	}
 	telemetryScheduleState.engine = t
@@ -306,6 +314,26 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 						out.Progress = 1
 					}
 				}
+			}
+		case "archive-audit":
+			var done bool
+			done, err = t.AuditArchiveStep(work)
+			out.Delay = time.Second
+			if done {
+				out.Delay = 24 * time.Hour
+			}
+		case "sqlite-reclaim":
+			out.Delay = 30 * time.Minute
+			// Defer optional I/O while the writer is overloaded. Each store
+			// also skips a saturated pool or a competing SQLite write lock.
+			if q := ReportQueueDiagnostics(); q.Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15 {
+				out.Delay = 5 * time.Minute
+				break
+			}
+			var recovered int64
+			recovered, err = s.IncrementalReclaim(work)
+			if recovered > 0 {
+				out.Delay = 5 * time.Minute
 			}
 		default:
 			err = fmt.Errorf("unknown telemetry maintenance task %q", task.Name)

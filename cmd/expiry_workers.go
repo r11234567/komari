@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/enrollment"
 	logger "github.com/komari-monitor/komari/utils/log"
 	connectapi "github.com/komari-monitor/komari/web/connect"
@@ -42,6 +43,11 @@ func (a *App) startExpiryWorkers() {
 	start(time.Minute, true, func(ctx context.Context, _ time.Time) {
 		if err := enrollment.CleanupLifecycle(ctx); err != nil && ctx.Err() == nil {
 			logger.Warnf("server", "credential recovery cleanup failed: %v", err)
+		}
+	})
+	start(30*time.Minute, false, func(ctx context.Context, _ time.Time) {
+		if _, err := dbcore.IncrementalReclaim(ctx); err != nil && ctx.Err() == nil {
+			logger.Warnf("server", "primary SQLite incremental reclaim deferred: %v", err)
 		}
 	})
 

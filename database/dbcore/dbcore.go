@@ -266,6 +266,9 @@ func doInitialize() error {
 		//   - _journal_mode=WAL / _synchronous=NORMAL：与下方 PRAGMA 保持一致，
 		//     在 DSN 层为所有连接预设。
 		dsn := buildSQLiteDSN(resolveDatabaseFile())
+		if !dbFileExistedAtStartup {
+			dsn += "&_auto_vacuum=incremental"
+		}
 		instance, err = gorm.Open(sqlite.Open(dsn), logConfig)
 		if err != nil {
 			return fmt.Errorf("failed to connect to SQLite3 database: %w", err)
