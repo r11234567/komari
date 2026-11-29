@@ -2,7 +2,7 @@
 
 [English](temporary-ssh.md)
 
-临时 SSH 允许一个 IPv4 或 IPv6 来源地址连接节点上固定的 SSH 端口，有效期 15 分钟。节点需要新版 Agent、已授权的救援助手和可用的 nftables 接入点。网页 WebSSH 可独立使用。
+临时 SSH 允许一个 IPv4 或 IPv6 来源地址连接节点上固定的 SSH 端口，最长 15 分钟。节点需要新版 Agent、已授权的救援助手，以及启用的 UFW（需安装 `ipset`）或原生 nftables 接入点。网页 WebSSH 可独立使用。
 
 ## 配置节点
 
@@ -14,9 +14,15 @@
 sudo komari-host setup-rescue-ssh --manifest /etc/komari/services/komari-agent.json
 ```
 
-命令会确认 SSH 监听端口、默认网卡和原生 nftables 入站链，并把空超时集合和规则写入持久配置。准备救援组件时，安装器可同时传入 `--install-rescue --install-setup-rescue-ssh`。若提示多个候选，可用 `--port`、`--interface`、`--table` 和 `--chain` 指定。若用自定义方式加载防火墙，可用 `--nft-config` 指向重启时实际加载的配置入口。UFW、firewalld 和 legacy iptables 会显示所检测到的防火墙，并提示使用原生 nftables 接入点或 WebSSH。
+想先看会识别到什么，可以加 `--check`。它会检查监听端口、网卡和防火墙入口，不写配置、集合或规则。若有多个候选，可用 `--port` 或 `--interface` 指定。准备救援组件时，安装器可同时传入 `--install-rescue --install-setup-rescue-ssh`。
+
+- **UFW：** 先更新面板，再更新节点的 Agent 和救援助手，让面板能够识别 ipset 回执。Debian / Ubuntu 缺依赖时，先运行 `sudo apt install ipset`，再执行上面的设置命令。Komari 把临时规则放在现有 UFW 用户规则和 `after.rules` 之后，不改写 UFW 配置、不重载防火墙。IPv6 要在 UFW 中启用。UFW 重载或重启后，旧授权不会恢复；下次申请会自动准备空接入点，无需重跑设置。
+- **原生 nftables：** 设置会把空集合和规则写入持久配置。可用 `--table`、`--chain` 指定入口，用 `--nft-config` 指定自定义加载文件。
+- **firewalld 或直接管理的 iptables：** 当前没有对应接入方式。Agent 在线时可用 WebSSH，否则可用服务商控制台。
 
 ### 手动配置
+
+下面的手动配置仅用于原生 nftables。
 
 在 **要开放 SSH 的节点** 上用 `sudo nft list tables` 和 `sudo nft -a list chain inet <表> <链>` 确认现用的入站过滤链。下面以 `public_edge_guard/input`、公网接口 `eth0`、TCP `8658` 为例。表名、链名、接口和端口以本机为准。
 
@@ -51,7 +57,7 @@ iifname "eth0" ip saddr @komari_rescue_ssh_v4 tcp dport 8658 accept
 iifname "eth0" ip6 saddr @komari_rescue_ssh_v6 tcp dport 8658 accept
 ```
 
-按本机流程检查和加载防火墙配置，再查看生效的链和集合。持久配置只保存空集合，重新加载并重建集合会结束当前授权。后续 `ip`、`ip6` 的入站链、CrowdSec、云防火墙和 SSH 认证仍按各自策略处理。Komari 只管理这两个集合。目前支持单一 IP，UFW、firewalld 与 legacy iptables 没有专用接入方式。
+按本机流程检查和加载防火墙配置，再查看生效的链和集合。持久配置只保存空集合，重新加载并重建集合会结束当前授权。后续 `ip`、`ip6` 的入站链、CrowdSec、云防火墙和 SSH 认证仍按各自策略处理。Komari 只管理这两个集合，授权只接受单一 IP。
 
 ## 申请并验证
 
@@ -73,11 +79,27 @@ Windows PowerShell 使用 `curl.exe -4 -fsS https://api.ipify.org`。查 IPv4 �
 
 ### SSH_CONFIG_MISSING
 
-节点没有找到临时 SSH 配置文件。先确认终端连的是面板里所选的目标节点，再按[配置节点](#配置节点)运行自动配置。
+节点没有找到 Komari 的临时 SSH 配置文件。这不是 `sshd_config` 缺失。先确认终端连的是面板里所选的目标节点，再按[配置节点](#配置节点)运行设置；也可以先加 `--check` 查看详情。
 
 ### SSH_CONFIG_INVALID
 
-配置文件无法读取或校验。根据输出检查路径、`root:root`、`0600` 和 JSON 四个字段。文件及其上级目录要满足 Helper 的信任检查，不能用符号链接或由非 root 用户控制。
+配置文件无法读取或校验。根据输出检查路径、`root:root`、`0600` 和 JSON 内容。文件及其上级目录要满足 Helper 的信任检查，不能用符号链接或由非 root 用户控制。
+
+### SSH_FIREWALL_UNSUPPORTED
+
+未找到支持的入口，或检测到 firewalld。带 `--check` 运行设置命令，查看正在使用哪种防火墙；可通过 WebSSH 或服务商控制台继续排查。
+
+### SSH_FIREWALL_CHECK_FAILED
+
+助手无法读取防火墙状态。用 `sudo` 运行设置命令并加 `--check`，根据输出检查命令错误和内核支持。
+
+### SSH_UFW_IPSET_MISSING
+
+UFW 已启用，但节点没有 `ipset` 命令。安装 `ipset` 后重跑设置。
+
+### SSH_UFW_CHECK_FAILED
+
+UFW 接入点、匹配规则或超时集合校验失败。先运行 `sudo ufw status`，再用带 `--check` 的设置命令检查详细原因。若现有规则引用了 Komari 的专用集合，请核对该引用的位置和用途。
 
 ### SSH_NFT_READ_FAILED
 

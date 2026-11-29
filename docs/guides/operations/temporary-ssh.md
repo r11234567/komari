@@ -2,11 +2,11 @@
 
 [简体中文](temporary-ssh.zh-CN.md)
 
-Temporary SSH admits one source IPv4 or IPv6 address to a fixed SSH port for 15 minutes. The node needs an updated Agent, an authorized rescue helper and an available nftables entry point. Browser WebSSH remains a separate option.
+Temporary SSH admits one source IPv4 or IPv6 address to a fixed SSH port for up to 15 minutes. The node needs an updated Agent, an authorized rescue helper and either active UFW with `ipset` or a native nftables entry point. Browser WebSSH remains a separate option.
 
 ## Configure the node
 
-The first rescue helper installation confirmed by `komari-host apply` automatically prepares the entry point on compatible nftables hosts using the same local PAM confirmation. Each subsequent grant is requested from the panel with two-factor verification.
+The first rescue helper installation confirmed by `komari-host apply` automatically prepares the entry point on compatible hosts using the same local PAM confirmation. Each subsequent grant is requested from the panel with two-factor verification.
 
 For an existing rescue helper without an entry point, or if setup asks you to select an interface or port, run the following command from an SSH session you opened directly. The command keeps a working configuration already on the node.
 
@@ -14,9 +14,15 @@ For an existing rescue helper without an entry point, or if setup asks you to se
 sudo komari-host setup-rescue-ssh --manifest /etc/komari/services/komari-agent.json
 ```
 
-The command verifies the SSH listener, default interface and native nftables input hook, then persists the empty timeout sets and rules. When preparing Rescue with the Agent installer, pass `--install-rescue --install-setup-rescue-ssh` to run this step. If several candidates exist, use `--port`, `--interface`, `--table` and `--chain` to identify the intended entry point. With a custom firewall loader, `--nft-config` can identify the persistent entry file loaded on boot. For UFW, firewalld and legacy iptables, setup identifies the active firewall and directs the administrator to a native nftables entry point or WebSSH.
+Add `--check` to inspect the listener, ingress interface and firewall without writing settings, sets or rules. If several candidates exist, use `--port` or `--interface`. When preparing Rescue with the Agent installer, pass `--install-rescue --install-setup-rescue-ssh` to run this step.
+
+- **UFW:** Update the panel before updating the Agent and rescue helper so the panel can verify ipset receipts. On Debian or Ubuntu, run `sudo apt install ipset` if the dependency is missing. Komari adds runtime rules after the existing UFW user rules and `after.rules`, without changing UFW configuration or reloading the firewall. IPv6 must be enabled in UFW to accept IPv6 grants. UFW reloads and system reboots close existing grants. A new request prepares an empty entry point automatically.
+- **Native nftables:** Setup persists the empty sets and rules. Use `--table` and `--chain` to select a hook, or `--nft-config` to identify a custom firewall loader's entry file.
+- **firewalld and direct iptables:** There is no dedicated backend. Use WebSSH if the Agent is reachable, or the hosting provider's console.
 
 ### Manual configuration
+
+These manual steps apply to native nftables only.
 
 Create the root-owned file `/etc/komari/services/komari-agent.temporary-ssh.json` with mode `0600`. Replace `komari-agent` in the filename when the Agent runs under a custom service name. This example uses the public interface `eth0` and an SSH listener on TCP `8658`.
 
@@ -51,11 +57,11 @@ iifname "eth0" ip6 saddr @komari_rescue_ssh_v6 tcp dport 8658 accept
 
 Validate and apply the persistent rules through the host's normal firewall configuration workflow. Keep the dedicated sets empty in the persistent configuration. A reload that recreates them starts empty, and the helper never reconstructs an old grant. Inspect the loaded rules with `sudo nft -a list chain inet public_edge_guard input`. CrowdSec, later `ip` and `ip6` input chains, upstream firewalls and the SSH authentication policy still apply. A later base chain can drop a packet after this chain accepts it.
 
-Komari manages only these two sets. Direct UFW, firewalld and legacy iptables integration and source CIDR ranges are outside this implementation. A host can keep other firewall tooling if its normal policy allows the connection through and its reloads preserve the empty entry point.
+Komari manages only these two sets. Grants are for a single source IP address.
 
 ## Request and confirm access
 
-Open the node's Rescue panel and select Temporary SSH. The panel fills in the administrator's source IP as seen by the panel. Adjust it if SSH uses a different egress address, then complete two-factor verification. The port comes from the node. The helper first checks for a local SSH listener in the requested address family, then writes the source address and kernel timeout atomically. Two-factor approval binds the source, port, enrollment and any grant being replaced.
+Open the node's Rescue panel and select Temporary SSH. The panel fills in the administrator's source IP as seen by the panel. Adjust it if SSH uses a different egress address, then complete two-factor verification. The port comes from the node. The helper first checks for a local SSH listener in the requested address family, then installs the single source address with a kernel timeout. Two-factor approval binds the source, port, enrollment and any grant being replaced.
 
 Behind NAT, enter the public egress address of the device that will run SSH. On that device, using the same network or VPN, run:
 
@@ -77,11 +83,27 @@ The Rescue Helper output shows the code and local error details. Fix the cause, 
 
 ### SSH_CONFIG_MISSING
 
-The helper could not find the configuration file on this node. Run the automatic setup in [Configure the node](#configure-the-node) on the destination SSH node.
+The helper could not find Komari's temporary SSH settings. This does not refer to the SSH daemon's configuration. Run the setup in [Configure the node](#configure-the-node) on the destination node, or add `--check` first to see what was detected.
 
 ### SSH_CONFIG_INVALID
 
-The helper could not read or validate the JSON. Check the reported path, root ownership, mode `0600`, and that the file and parent directories are trusted and contain no symlinks. Verify the four keys and the configured TCP port.
+The helper could not read or validate the JSON. Check the reported path, root ownership, mode `0600`, and that the file and parent directories are trusted and contain no symlinks. Verify the JSON and the configured TCP port.
+
+### SSH_FIREWALL_UNSUPPORTED
+
+The node has no supported firewall entry point, or firewalld is active. Run setup with `--check` to see which firewall was detected. Use WebSSH or the hosting provider's console if needed.
+
+### SSH_FIREWALL_CHECK_FAILED
+
+The helper could not read the firewall status. Run setup with `sudo` and `--check`, then check the command error and kernel support.
+
+### SSH_UFW_IPSET_MISSING
+
+UFW is active but the node has no `ipset` command. Install the package and run setup again.
+
+### SSH_UFW_CHECK_FAILED
+
+The helper could not verify UFW's input chains, the matching rules, or the timeout sets. Run `sudo ufw status` and use setup with `--check` for details. Check any other rules referencing Komari's dedicated sets.
 
 ### SSH_NFT_READ_FAILED
 
