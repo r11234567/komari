@@ -56,7 +56,6 @@ type streamTransfer struct {
 var (
 	streamTransfersMu sync.Mutex
 	streamTransfers   = make(map[string]*streamTransfer)
-	streamCleanupOnce sync.Once
 	streamBufferPool  = sync.Pool{New: func() any { return make([]byte, streamBufferSize) }}
 	streamSlots       = make(chan struct{}, maxStreamTransfers)
 )
@@ -67,7 +66,6 @@ type streamCopyResult struct {
 }
 
 func newStreamTransfer(ctx context.Context, clientUUID string, direction streamTransferDirection, size int64) (*streamTransfer, error) {
-	streamCleanupOnce.Do(startStreamTransferCleanup)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -94,28 +92,22 @@ func newStreamTransfer(ctx context.Context, clientUUID string, direction streamT
 	return transfer, nil
 }
 
-func startStreamTransferCleanup() {
-	go func() {
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for now := range ticker.C {
-			var expired []*streamTransfer
-			streamTransfersMu.Lock()
-			for id, transfer := range streamTransfers {
-				transfer.mu.Lock()
-				connected := transfer.connected
-				transfer.mu.Unlock()
-				if !connected && now.After(transfer.expiresAt) {
-					delete(streamTransfers, id)
-					expired = append(expired, transfer)
-				}
-			}
-			streamTransfersMu.Unlock()
-			for _, transfer := range expired {
-				transfer.close(errors.New("file transfer expired"))
-			}
+func SweepStreamTransfers(now time.Time) {
+	var expired []*streamTransfer
+	streamTransfersMu.Lock()
+	for id, transfer := range streamTransfers {
+		transfer.mu.Lock()
+		connected := transfer.connected
+		transfer.mu.Unlock()
+		if !connected && now.After(transfer.expiresAt) {
+			delete(streamTransfers, id)
+			expired = append(expired, transfer)
 		}
-	}()
+	}
+	streamTransfersMu.Unlock()
+	for _, transfer := range expired {
+		transfer.close(errors.New("file transfer expired"))
+	}
 }
 
 func (transfer *streamTransfer) markConnected() error {

@@ -63,7 +63,6 @@ type Store struct {
 	MaxSize     int64
 	sessions    map[string]ownedSession
 	initialized bool
-	cleanupOnce sync.Once
 	now         func() time.Time
 }
 
@@ -73,17 +72,6 @@ func NewStore(root string) *Store {
 
 var DefaultStore = NewStore(filepath.Join(".", "data", ".uploading"))
 
-func (s *Store) StartCleanup() {
-	s.cleanupOnce.Do(func() {
-		go func() {
-			ticker := time.NewTicker(time.Minute)
-			defer ticker.Stop()
-			for range ticker.C {
-				s.Sweep()
-			}
-		}()
-	})
-}
 func (s *Store) Sweep() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

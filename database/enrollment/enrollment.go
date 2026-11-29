@@ -189,22 +189,13 @@ type cachedPollResult struct {
 	expiresAt time.Time
 }
 
-func init() {
-	go func() {
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			now := time.Now().UTC()
-			pollGraceCache.Range(func(key, value any) bool {
-				if entry, ok := value.(*cachedPollResult); ok {
-					if now.After(entry.expiresAt) {
-						pollGraceCache.Delete(key)
-					}
-				}
-				return true
-			})
+func CleanupPollGrace(now time.Time) {
+	pollGraceCache.Range(func(key, value any) bool {
+		if entry, ok := value.(*cachedPollResult); ok && now.After(entry.expiresAt) {
+			pollGraceCache.CompareAndDelete(key, entry)
 		}
-	}()
+		return true
+	})
 }
 
 // Poll advances an attempt for the Agent that owns the device code.

@@ -128,15 +128,10 @@ var (
 	dpopNonceKey     [32]byte
 )
 
-func init() {
-	go func() {
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			dpopReplayCache.Cleanup()
-			refreshReplayCache.Cleanup()
-		}
-	}()
+// CleanupDPoPReplay expires replay entries without resetting active proofs.
+func CleanupDPoPReplay() {
+	dpopReplayCache.Cleanup()
+	refreshReplayCache.Cleanup()
 }
 
 func dpopHMACSecret() []byte {

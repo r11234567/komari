@@ -102,6 +102,7 @@ type App struct {
 	shutdownOnce sync.Once
 	shutdownDone chan struct{}
 	shutdownErr  error
+	expiryOnce   sync.Once
 
 	cleanups []cleanupFunc
 }
@@ -627,32 +628,7 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 
 // StartBackground 启动后台工作：定时任务。
 func (a *App) StartBackground() error {
-	credentialCtx, cancelCredentialCleanup := context.WithCancel(context.Background())
-	credentialDone := make(chan struct{})
-	go func() {
-		defer close(credentialDone)
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for {
-			if err := enrollment.CleanupLifecycle(credentialCtx); err != nil && credentialCtx.Err() == nil {
-				logger.Warnf("server", "credential recovery cleanup failed: %v", err)
-			}
-			select {
-			case <-credentialCtx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	a.addCleanup("credential-lifecycle", func(ctx context.Context) error {
-		cancelCredentialCleanup()
-		select {
-		case <-credentialDone:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
+	a.expiryOnce.Do(a.startExpiryWorkers)
 
 	stopReturnRouteRules := tasks.StartReturnRouteRuleWatcher()
 	a.addCleanup("return-route-rules", func(context.Context) error {

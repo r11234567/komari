@@ -72,16 +72,6 @@ type Session struct {
 
 const BrowserDisconnectGrace = time.Minute
 
-func init() {
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for now := range ticker.C {
-			SweepBrowserConsumers(now)
-		}
-	}()
-}
-
 // RetainBrowser tracks actual authenticated WatchSession consumers. Output,
 // agent heartbeats and acknowledgments do not renew an unattended browser.
 func (s *Session) RetainBrowser() func() {
