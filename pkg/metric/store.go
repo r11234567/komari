@@ -187,7 +187,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 
 	if cfg.Driver == DriverSQLite {
-		if err := s.configureSQLitePool(ctx, s.db, 1, cfg.SQLite.CacheSizeKB); err != nil {
+		if err := s.configureSQLiteWriter(ctx); err != nil {
 			if s.ownedDB {
 				_ = s.db.Close()
 			}
@@ -352,21 +352,8 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 		if err := ensureSQLiteDir(cfg.DSN); err != nil {
 			return cfg, err
 		}
-		// Initialize the mode only for a new file. In particular, do not
-		// silently switch existing FULL databases on every pool connection.
 		if !isMemoryDSN(cfg.DSN) {
-			path := sqliteFilePath(cfg.DSN)
-			if strings.HasPrefix(cfg.DSN, "file:") {
-				var err error
-				path, err = url.PathUnescape(path)
-				if err != nil {
-					return cfg, fmt.Errorf("metric: decode SQLite database path: %w", err)
-				}
-			}
-			info, err := os.Stat(path)
-			if errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
-				cfg.DSN = setSQLiteDSNParam(cfg.DSN, "_auto_vacuum", "incremental")
-			}
+			cfg.DSN = deferSQLiteWAL(cfg.DSN)
 		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
 		if cfg.SQLite.PerformanceProfile == SQLiteProfileDurable {
@@ -375,6 +362,33 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// The driver can enable WAL while opening a connection, creating the first
+// page before we can initialize auto-vacuum. The store enables WAL itself
+// after initializing a new database.
+func deferSQLiteWAL(dsn string) string {
+	base, raw, ok := strings.Cut(dsn, "?")
+	if !ok {
+		return dsn
+	}
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return dsn // Let the driver report the malformed query.
+	}
+	key := "_journal_mode"
+	if query.Has("_journal") {
+		key = "_journal"
+	}
+	if !strings.EqualFold(query.Get(key), "wal") {
+		return dsn
+	}
+	query.Del("_journal_mode")
+	query.Del("_journal")
+	if len(query) == 0 {
+		return base
+	}
+	return base + "?" + query.Encode()
 }
 
 // ensureSQLiteDir creates the directory for a file-backed SQLite DSN.
@@ -434,11 +448,14 @@ func isMemoryDSN(dsn string) bool {
 	return sqliteFilePath(dsn) == ":memory:"
 }
 
-// configureSQLite applies SQLite PRAGMA settings.
-//
-// configureSQLite 对 SQLite 连接执行 WAL、busy_timeout、cache 等 PRAGMA。
-func (s *Store) configureSQLite(ctx context.Context, db *sql.DB) error {
-	return s.configureSQLitePool(ctx, db, 1, s.cfg.SQLite.CacheSizeKB)
+func (s *Store) configureSQLiteWriter(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	initializeVacuum := s.ownedDB && !isMemoryDSN(s.cfg.DSN)
+	return s.configureSQLiteConnection(ctx, conn, s.cfg.SQLite.CacheSizeKB, initializeVacuum)
 }
 
 // configureSQLitePool eagerly opens every pooled connection while earlier
@@ -461,21 +478,31 @@ func (s *Store) configureSQLitePool(ctx context.Context, db *sql.DB, size, cache
 			return err
 		}
 		connections = append(connections, connection)
-		if err := s.configureSQLiteConnection(ctx, connection, cacheSizeKB); err != nil {
+		if err := s.configureSQLiteConnection(ctx, connection, cacheSizeKB, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-type sqlitePragmaExecer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func (s *Store) configureSQLiteConnection(ctx context.Context, db sqlitePragmaExecer, cacheSizeKB int) error {
+func (s *Store) configureSQLiteConnection(ctx context.Context, db *sql.Conn, cacheSizeKB int, initializeVacuum bool) error {
 	if s.cfg.SQLite.PageSize > 0 {
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize)); err != nil {
 			return err
+		}
+	}
+
+	if initializeVacuum {
+		// Inspect the database on the same connection that enables WAL. Only
+		// initialize before the first page; existing databases keep their mode.
+		var pages int64
+		if err := db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pages); err != nil {
+			return fmt.Errorf("metric: inspect SQLite page count: %w", err)
+		}
+		if pages == 0 {
+			if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+				return fmt.Errorf("metric: initialize SQLite incremental auto-vacuum: %w", err)
+			}
 		}
 	}
 
