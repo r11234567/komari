@@ -14,6 +14,12 @@ var maintenancePressureState struct {
 	lastAt    time.Time
 	lastTotal uint64
 	lastSteal uint64
+	ratio     float64
+}
+
+// OptionalMaintenanceBusy reports whether background database I/O should yield.
+func OptionalMaintenanceBusy(now time.Time) bool {
+	return ReportQueueDiagnostics().Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15
 }
 
 // MaintenanceTimeout returns a bounded wall-clock budget for one maintenance
@@ -24,27 +30,28 @@ func MaintenanceTimeout(now time.Time) time.Duration {
 }
 
 func maintenanceStealRatio(now time.Time) float64 {
+	maintenancePressureState.Lock()
+	defer maintenancePressureState.Unlock()
+	if !maintenancePressureState.lastAt.IsZero() && now.Sub(maintenancePressureState.lastAt) < time.Second {
+		return maintenancePressureState.ratio
+	}
 	total, steal, ok := readCPUJiffies()
 	if !ok {
 		return 0
 	}
-	maintenancePressureState.Lock()
-	defer maintenancePressureState.Unlock()
-	if maintenancePressureState.lastAt.IsZero() || total <= maintenancePressureState.lastTotal || steal < maintenancePressureState.lastSteal {
-		maintenancePressureState.lastAt = now
-		maintenancePressureState.lastTotal = total
-		maintenancePressureState.lastSteal = steal
-		return 0
+	var ratio float64
+	if !maintenancePressureState.lastAt.IsZero() && total > maintenancePressureState.lastTotal && steal >= maintenancePressureState.lastSteal {
+		dTotal := total - maintenancePressureState.lastTotal
+		dSteal := steal - maintenancePressureState.lastSteal
+		if dSteal <= dTotal {
+			ratio = float64(dSteal) / float64(dTotal)
+		}
 	}
-	dTotal := total - maintenancePressureState.lastTotal
-	dSteal := steal - maintenancePressureState.lastSteal
 	maintenancePressureState.lastAt = now
 	maintenancePressureState.lastTotal = total
 	maintenancePressureState.lastSteal = steal
-	if dTotal == 0 || dSteal > dTotal {
-		return 0
-	}
-	return float64(dSteal) / float64(dTotal)
+	maintenancePressureState.ratio = ratio
+	return ratio
 }
 
 func readCPUJiffies() (uint64, uint64, bool) {

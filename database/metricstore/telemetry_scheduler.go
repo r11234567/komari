@@ -326,7 +326,7 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 			out.Delay = 30 * time.Minute
 			// Defer optional I/O while the writer is overloaded. Each store
 			// also skips a saturated pool or a competing SQLite write lock.
-			if q := ReportQueueDiagnostics(); q.Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15 {
+			if OptionalMaintenanceBusy(now) {
 				out.Delay = 5 * time.Minute
 				break
 			}

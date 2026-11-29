@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	_ "github.com/mattn/go-sqlite3"
 	metrics "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 	"google.golang.org/protobuf/proto"
@@ -39,6 +40,7 @@ type Store struct {
 	path          string
 	lastCleanup   atomic.Int64
 	cleanupFailed atomic.Bool
+	maintenance   sqliteupkeep.Maintenance
 }
 
 func Current() *Store { return active.Load() }
@@ -91,11 +93,15 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := file.Close(); err != nil {
+	info, statErr := file.Stat()
+	if err := errors.Join(statErr, file.Close()); err != nil {
 		return nil, err
 	}
 	dsn := "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath() +
 		"?mode=rw&_busy_timeout=2000&_secure_delete=on"
+	if info.Size() == 0 {
+		dsn += "&_auto_vacuum=incremental"
+	}
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
@@ -144,6 +150,14 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) IncrementalReclaim(ctx context.Context) (int64, error) {
+	return s.maintenance.Reclaim(ctx, s.db)
+}
+
+func (s *Store) SQLiteMaintenanceStatus(ctx context.Context) (*sqliteupkeep.Status, error) {
+	return s.maintenance.Status(ctx, s.db)
+}
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()

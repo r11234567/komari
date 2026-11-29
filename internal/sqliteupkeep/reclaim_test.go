@@ -42,12 +42,17 @@ func TestIncrementalReclaimOnlyEligibleFiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n, err := Reclaim(ctx, db)
+			var maintenance Maintenance
+			n, err := maintenance.Reclaim(ctx, db)
 			_ = conn.Close()
 			if n != 0 || err != nil {
 				t.Fatalf("busy reclaim: %d, %v", n, err)
 			}
-			n, err = Reclaim(ctx, db)
+			initial, err := maintenance.Status(ctx, db)
+			if err != nil || initial.LastBatch != nil || initial.FreeBytes <= minFreeBytes {
+				t.Fatalf("initial status: %+v, %v", initial, err)
+			}
+			n, err = maintenance.Reclaim(ctx, db)
 			var size int64
 			if e := db.QueryRow("PRAGMA page_size").Scan(&size); e != nil {
 				t.Fatal(e)
@@ -55,6 +60,17 @@ func TestIncrementalReclaimOnlyEligibleFiles(t *testing.T) {
 			// The pointer map pages also disappear as the file shrinks.
 			if err != nil || mode == "incremental" && (n < size*MaxPages || n > size*(MaxPages+2)) || mode == "none" && n != 0 {
 				t.Fatalf("%s: reclaimed %d bytes at page size %d, err %v", mode, n, size, err)
+			}
+			status, err := maintenance.Status(ctx, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "incremental" {
+				if status.AutoVacuum != 2 || status.FreeBytes >= initial.FreeBytes || status.LastBatch == nil || status.LastBatch.ReclaimedBytes != n || status.LastBatch.Failed {
+					t.Fatalf("status after reclaim: %+v", status)
+				}
+			} else if status.AutoVacuum != 0 || status.FreeBytes != initial.FreeBytes || status.LastBatch != nil {
+				t.Fatalf("legacy store falsely reported progress: %+v", status)
 			}
 			after, err := os.Stat(path)
 			if err != nil {

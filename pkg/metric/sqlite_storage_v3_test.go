@@ -23,6 +23,61 @@ func TestSQLiteStorageV3UsedForNewDatabase(t *testing.T) {
 	}
 }
 
+func TestSQLiteAutoVacuumWithWALDSN(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+		want int
+	}{
+		{name: "new", want: 2},
+		{name: "empty file", want: 2},
+		{name: "existing none", mode: "NONE", want: 0},
+		{name: "existing full", mode: "FULL", want: 1},
+		{name: "existing incremental", mode: "INCREMENTAL", want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "metrics#local.db")
+			dsn := strings.ReplaceAll(sqliteFileDSN(path), "#", "%23")
+			if tc.name == "empty file" {
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.mode != "" {
+				db, err := sql.Open("sqlite3", dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.ExecContext(ctx, "PRAGMA auto_vacuum="+tc.mode+"; CREATE TABLE kept (v TEXT); INSERT INTO kept VALUES ('present')")
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("create existing SQLite database: %v, close: %v", err, closeErr)
+				}
+			}
+
+			store, err := Open(ctx, SQLite(dsn+"&_journal=WAL", WithSQLiteReadPool(2), WithRetiredLegacyStorage()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if mode := sqlitePragmaInt(t, ctx, store.reader(), "auto_vacuum"); mode != tc.want {
+				t.Fatalf("auto_vacuum = %d, want %d", mode, tc.want)
+			}
+			var journal string
+			if err := store.reader().QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
+				t.Fatalf("journal_mode = %q, want wal: %v", journal, err)
+			}
+			if tc.mode != "" {
+				var kept string
+				if err := store.reader().QueryRowContext(ctx, "SELECT v FROM kept").Scan(&kept); err != nil || kept != "present" {
+					t.Fatalf("existing data = %q, want present: %v", kept, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSQLiteStorageV3SupportsCustomTablePrefix(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(ctx, SQLite(

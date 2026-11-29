@@ -19,13 +19,17 @@ func (s *Store) IncrementalReclaim(ctx context.Context) (int64, error) {
 	if s.cfg.Driver != DriverSQLite {
 		return 0, nil
 	}
-	return sqliteupkeep.Reclaim(ctx, s.db)
+	return s.sqliteMaintenance.Reclaim(ctx, s.db)
 }
 
-func (s *Store) AutoVacuumMode(ctx context.Context) (*int, error) {
+func (s *Store) SQLiteMaintenanceStatus(ctx context.Context) (*sqliteupkeep.Status, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
 	if s.cfg.Driver != DriverSQLite {
 		return nil, nil
 	}
-	mode, err := sqliteupkeep.Mode(ctx, s.reader())
-	return &mode, err
+	return s.sqliteMaintenance.Status(ctx, s.reader())
 }
