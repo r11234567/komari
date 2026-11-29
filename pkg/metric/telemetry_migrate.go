@@ -74,6 +74,14 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 		return err
 	}
 	var globalStart sql.NullInt64
+	window := 3 * time.Hour
+	if upstream, err := s.hasUpstreamRollupSource(ctx); err != nil {
+		return err
+	} else if upstream {
+		// Upstream 1.6.2 retains daily buckets, which would cross eight of
+		// the ordinary migration windows and hide overlapping finer tiers.
+		window = 24 * time.Hour
+	}
 	tables := []struct{ table, column string }{{s.tables.points, "ts_nano"}, {s.tables.rollups, "bucket_nano"}}
 	if s.sqliteStorageV4 {
 		tables = []struct{ table, column string }{{s.tables.pointValues, "ts_nano"}, {s.tables.pointBlocks, "start_nano"}, {s.tables.rollupValues, "bucket_nano"}, {s.tables.rollupBlocks, "start_nano"}}
@@ -109,8 +117,8 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 				if def.RetentionDays <= 0 || def.Name == sqliteVirtualPingLossMetric {
 					continue
 				}
-				from := now.Add(-time.Duration(def.RetentionDays) * 24 * time.Hour).Truncate(3 * time.Hour)
-				until := now.Truncate(3 * time.Hour).Add(3*time.Hour - time.Nanosecond)
+				from := now.Add(-time.Duration(def.RetentionDays) * 24 * time.Hour).Truncate(window)
+				until := now.Truncate(window).Add(window - time.Nanosecond)
 				rows, e := s.reader().QueryContext(ctx, t.bind(statement), def.Name, from.UnixNano(), until.UnixNano())
 				if e != nil {
 					return e
@@ -120,7 +128,7 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 					if e = rows.Scan(&n); e != nil {
 						break
 					}
-					if n <= 0 || 3*int64(time.Hour)%n != 0 {
+					if n <= 0 || int64(window)%n != 0 {
 						e = fmt.Errorf("unsupported legacy interval %d; preserve source and request a migration adapter", n)
 						break
 					}
@@ -153,16 +161,20 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 			if def.RetentionDays <= 0 || def.Name == sqliteVirtualPingLossMetric {
 				continue
 			}
-			start := maxTelemetryTime(time.Unix(0, globalStart.Int64).UTC(), now.Add(-time.Duration(def.RetentionDays)*24*time.Hour)).Truncate(3 * time.Hour)
+			start := maxTelemetryTime(time.Unix(0, globalStart.Int64).UTC(), now.Add(-time.Duration(def.RetentionDays)*24*time.Hour)).Truncate(window)
 			wide := Query{MetricName: def.Name, Start: start, End: now.Add(5 * time.Minute)}
 			entities, e := s.EntityIDs(ctx, wide)
 			if e != nil {
 				return e
 			}
 			for _, entity := range entities {
-				for from := start; !from.After(now); from = from.Add(3 * time.Hour) {
-					end := from.Add(3*time.Hour - time.Nanosecond)
-					key := "m/" + telemetryMigrationKey(def.Name + "\x00" + entity + "\x00" + from.Format(time.RFC3339Nano))[:60]
+				for from := start; !from.After(now); from = from.Add(window) {
+					end := from.Add(window - time.Nanosecond)
+					identity := def.Name + "\x00" + entity + "\x00" + from.Format(time.RFC3339Nano)
+					if window != 3*time.Hour {
+						identity += "\x00" + window.String()
+					}
+					key := "m/" + telemetryMigrationKey(identity)[:60]
 					if done, e := t.progress(ctx, s.db, key); e == nil && done == 1 {
 						continue
 					} else if e != nil && !errors.Is(e, sql.ErrNoRows) {

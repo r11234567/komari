@@ -20,10 +20,7 @@ import (
 	jsonrpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 )
 
-const (
-	PagePath = "/admin/update/storage-v4"
-	APIPath  = "/api/admin/update/storage-v4"
-)
+const APIPath = "/api/admin/update/storage-v4"
 
 type Status struct {
 	State     string                        `json:"state"`

@@ -50,11 +50,16 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 		}
 		return user.UUID, true
 	}
-	legacy := legacyPasswordHash(passwd)
-	if subtle.ConstantTimeCompare([]byte(legacy), []byte(user.Passwd)) != 1 {
+	valid := false
+	if strings.HasPrefix(user.Passwd, "$argon2id$") {
+		valid = verifyLitePassword(passwd, user.Passwd)
+	} else {
+		valid = subtle.ConstantTimeCompare([]byte(legacyPasswordHash(passwd)), []byte(user.Passwd)) == 1
+	}
+	if !valid {
 		return "", false
 	}
-	// Upgrade old fixed-salt SHA-256 credentials after a successful login.
+	// Rehash compatible imported credentials after a successful login.
 	if upgraded, err := hashPassword(passwd); err == nil {
 		_ = db.Model(&models.User{}).Where("uuid = ? AND passwd = ?", user.UUID, user.Passwd).Update("passwd", upgraded).Error
 	}

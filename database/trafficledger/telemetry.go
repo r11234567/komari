@@ -107,11 +107,11 @@ func ApplyTelemetry(ctx context.Context, db *gorm.DB, event metric.TelemetryTraf
 			// diagnostic instead of manufacturing a second transfer interval.
 			return tx.Model(&state).UpdateColumn("late_reports", gorm.Expr("late_reports + 1")).Error
 		}
-		if found {
+		if found && !state.BaselinePending {
 			elapsed := event.Observed.Sub(time.Unix(0, state.LastObserved))
 			delta.Up = metricstore.ReportTrafficCounterDelta(event.Traffic.TotalUp, state.TotalUp, event.Traffic.Up, elapsed)
 			delta.Down = metricstore.ReportTrafficCounterDelta(event.Traffic.TotalDown, state.TotalDown, event.Traffic.Down, elapsed)
-		} else {
+		} else if !found {
 			state = models.TelemetryTrafficState{Client: event.Source, FirstObserved: ns}
 		}
 		if event.Traffic.HasDelta {
@@ -122,7 +122,7 @@ func ApplyTelemetry(ctx context.Context, db *gorm.DB, event metric.TelemetryTraf
 		}
 		if state.MinuteSince == 0 {
 			state.MinuteSince = ns
-			if found {
+			if found && !state.BaselinePending {
 				// All earlier accepted events are represented only by old hourly
 				// rows. Do not advertise minute precision for that history.
 				state.MinuteSince = state.LastObserved + 1
@@ -164,6 +164,7 @@ func ApplyTelemetry(ctx context.Context, db *gorm.DB, event metric.TelemetryTraf
 			}
 		}
 		state.LastObserved = ns
+		state.BaselinePending = false
 		state.Dedicated = state.Dedicated || event.Traffic.Dedicated
 		state.TotalUp = event.Traffic.TotalUp
 		state.TotalDown = event.Traffic.TotalDown
@@ -250,6 +251,13 @@ func telemetryHourlyUsageBatch(ctx context.Context, db *gorm.DB, clients []strin
 	totals := map[string]Usage{}
 	hourly := map[string][]HourlyUsage{}
 	for _, client := range clients {
+		var gap models.TelemetryTrafficGap
+		if err := db.WithContext(ctx).Where("client = ? AND kind = ? AND start <= ? AND end BETWEEN ? AND ?", client, legacyRollupGap, end.UnixNano(), start.UnixNano(), end.Add(24*time.Hour).UnixNano()).Limit(1).Find(&gap).Error; err != nil {
+			return nil, nil, err
+		}
+		if gap.Kind != "" {
+			return nil, nil, fmt.Errorf("%w: imported traffic rollup spans more than one ledger slice", metric.ErrTelemetryCoverage)
+		}
 		var state models.TelemetryTrafficState
 		if err := db.WithContext(ctx).Where("client = ?", client).Take(&state).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 			totals[client] = Usage{}

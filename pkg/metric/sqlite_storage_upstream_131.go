@@ -5,9 +5,20 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const upstream131CopyBatchSize = 500
+
+const upstreamDigestLimit = 64 << 20
+
+var upstreamDigestDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(upstreamDigestLimit), zstd.WithDecoderMaxWindow(upstreamDigestLimit))
+})
 
 var upstream131DefinitionColumns = []string{
 	"name", "type", "unit", "description", "retention_days", "metadata",
@@ -27,13 +38,17 @@ var upstream131RollupColumns = []string{
 // SQLite layout shipped by upstream 1.3.1. It checks every required table and
 // column so an unrelated partial schema is never selected for conversion.
 func inspectSQLiteUpstream131Schema(ctx context.Context, db *sql.DB, t tables) (bool, error) {
+	labelTable, err := upstreamLabelTable(ctx, db, t.labels)
+	if err != nil {
+		return false, err
+	}
 	required := []struct {
 		name    string
 		columns []string
 	}{
 		{t.definitions, upstream131DefinitionColumns},
 		{t.series, upstream131SeriesColumns},
-		{t.labels, upstream131LabelColumns},
+		{labelTable, upstream131LabelColumns},
 		{t.resolutions, upstream131ResolutionColumns},
 		{t.rollups, upstream131RollupColumns},
 	}
@@ -56,6 +71,16 @@ func inspectSQLiteUpstream131Schema(ctx context.Context, db *sql.DB, t tables) (
 		}
 	}
 	return true, nil
+}
+
+// Recent upstream releases call the normalized label dictionary label_sets.
+// Prefer the original name when present, so older backups still validate.
+func upstreamLabelTable(ctx context.Context, db *sql.DB, labels string) (string, error) {
+	kind, err := sqliteObjectTypeDB(ctx, db, labels)
+	if err != nil || kind != "" {
+		return labels, err
+	}
+	return strings.TrimSuffix(labels, "labels") + "label_sets", nil
 }
 
 type upstream131SourceTables struct {
@@ -88,6 +113,10 @@ func (s *Store) migrateSQLiteUpstream131Storage(ctx context.Context) error {
 	if !matched {
 		return fmt.Errorf("metric: SQLite database is not a complete upstream 1.3.1 metric store")
 	}
+	labelTable, err := upstreamLabelTable(ctx, s.db, s.tables.labels)
+	if err != nil {
+		return err
+	}
 
 	source := s.upstream131SourceTables()
 	for _, name := range []string{source.definitions, source.series, source.labels, source.resolutions, source.rollups} {
@@ -109,7 +138,7 @@ func (s *Store) migrateSQLiteUpstream131Storage(ctx context.Context) error {
 	renames := [][2]string{
 		{s.tables.rollups, source.rollups},
 		{s.tables.series, source.series},
-		{s.tables.labels, source.labels},
+		{labelTable, source.labels},
 		{s.tables.resolutions, source.resolutions},
 		{s.tables.definitions, source.definitions},
 	}
@@ -165,10 +194,22 @@ func (s *Store) migrateSQLiteUpstream131Storage(ctx context.Context) error {
 	if err := s.createSQLiteV3CompatibilityObjects(ctx, tx); err != nil {
 		return err
 	}
+	// Persist the source format across a restart between normalization and
+	// ledger settlement. These files contain rollups but no durable raw data.
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE "+s.upstreamRollupMarker()+" (version INTEGER NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO "+s.upstreamRollupMarker()+" VALUES (1)"); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("metric: commit upstream 1.3.1 SQLite migration: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) upstreamRollupMarker() string {
+	return tableName(s.cfg.TablePrefix, "upstream_rollup_source")
 }
 
 func (s *Store) copyUpstream131DefinitionsTx(ctx context.Context, tx *sql.Tx, source string) error {
@@ -425,8 +466,30 @@ func upstream131MillisToNanos(value int64) (int64, error) {
 }
 
 func decodeUpstream131Digest(item upstream131RollupRow) (*TDigest, error) {
-	if len(item.digest) > 0 {
-		return DecodeTDigest(item.digest)
+	if raw := item.digest; len(raw) > 0 {
+		// Upstream stores plain TD, or wraps TD in a versioned TU/TZ
+		// envelope. The V9 block reader separately handles Lite's flate TZ.
+		if len(raw) >= 3 && raw[0] == 'T' && (raw[1] == 'U' || raw[1] == 'Z') {
+			if raw[2] != 1 {
+				return nil, fmt.Errorf("unsupported upstream t-digest envelope version %d", raw[2])
+			}
+			kind := raw[1]
+			raw = raw[3:]
+			if kind == 'Z' {
+				decoder, err := upstreamDigestDecoder()
+				if err != nil {
+					return nil, err
+				}
+				raw, err = decoder.DecodeAll(raw, nil)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(raw) < 3 || len(raw) > upstreamDigestLimit || raw[0] != 'T' || raw[1] != 'D' {
+				return nil, fmt.Errorf("invalid upstream t-digest envelope payload")
+			}
+		}
+		return DecodeTDigest(raw)
 	}
 	digest := NewTDigest(defaultTDigestCompression)
 	if item.min == item.max {

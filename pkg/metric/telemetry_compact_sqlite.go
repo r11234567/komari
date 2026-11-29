@@ -181,7 +181,7 @@ func (t *Telemetry) CompactSQLite(ctx context.Context, destination, backupDirect
 	if retire {
 		// Restrict removal to the known legacy schema. Definitions, unrelated
 		// application tables and all telemetry/traffic state are preserved.
-		for _, suffix := range []string{"points", "rollups", "point_values", "rollup_values", "point_blocks", "rollup_blocks", "point_axes", "rollup_axes", "labels", "resolutions", "series", "compaction_watermarks"} {
+		for _, suffix := range []string{"points", "rollups", "point_values", "rollup_values", "point_blocks", "rollup_blocks", "point_axes", "rollup_axes", "labels", "resolutions", "series", "compaction_watermarks", "upstream_rollup_source"} {
 			name := tableName(t.s.cfg.TablePrefix, suffix)
 			var kind string
 			err = tx.QueryRowContext(ctx, "SELECT type FROM sqlite_master WHERE name=? AND type IN ('table','view')", name).Scan(&kind)

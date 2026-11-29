@@ -17,6 +17,7 @@ type TelemetryTrafficState struct {
 	LastObserved        int64  `gorm:"not null"`
 	TotalUp             int64  `gorm:"not null"`
 	TotalDown           int64  `gorm:"not null"`
+	BaselinePending     bool   `gorm:"not null;default:false"`
 	AccountedUp         int64  `gorm:"not null"`
 	AccountedDown       int64  `gorm:"not null"`
 	Dedicated           bool   `gorm:"not null;default:false"`

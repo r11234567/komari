@@ -46,6 +46,7 @@ async function run(){
  page.on('response',r=>{const url=new URL(r.url());if(url.pathname.startsWith('/api')||url.pathname.startsWith('/komari.'))responses.push({path:url.pathname,status:r.status()});});
  await expect.poll(async()=>{try{return(await context.request.get('/api/admin/update/storage-v4/auth')).status()}catch{return 0}},{timeout:30000}).toBe(200);
  await page.goto('/admin/update/storage-v4');
+ await expect(page).toHaveURL(`${base}/admin/database-migration`);
  await expect(page.getByRole('heading',{name:'Telemetry storage upgrade',exact:true,includeHidden:true})).toBeVisible();
  // An unauthenticated visitor can see the maintenance explanation, but not
  // counts, source paths, errors or control endpoints.
@@ -81,8 +82,9 @@ async function run(){
  // No operational request is used to repair/consume history. Startup must
  // finish its own conversion and hand the port back to the ordinary router.
  await expect.poll(async()=>{try{return(await context.request.get('/api/public')).status()}catch{return 0}},{timeout:180000}).toBe(200);
- // storage_update.tsx hands off to /admin; routes.ts then replaces that
- // intermediate URL with /admin/dashboard. Wait for the completed route.
+ await expect(page.getByText('Migration complete. The control panel is ready.',{exact:true})).toBeVisible();
+ await expect(page).toHaveURL(`${base}/admin/database-migration`);
+ await page.getByRole('link',{name:'Open control panel',exact:true}).click();
  await expect(page).toHaveURL(`${base}/admin/dashboard`,{timeout:20000});
  const checks=JSON.parse(execFileSync('python3',['-c',`import sqlite3,json,sys\nc=sqlite3.connect(sys.argv[1])\np=dict(c.execute("SELECT task,value FROM metric_telemetry_progress WHERE task IN ('legacy_migration_complete','legacy_ledger_complete')"))\nprint(json.dumps({'progress':p,'source_rows':c.execute('SELECT COUNT(*) FROM metric_points').fetchone()[0],'summary_rows':c.execute('SELECT COUNT(*) FROM metric_telemetry_rollup').fetchone()[0]}))`,source],{encoding:'utf8'}));
  const fixtureManifest=JSON.parse(fs.readFileSync(path.join(root,'migration-manifest.json')));
