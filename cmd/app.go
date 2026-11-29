@@ -49,6 +49,7 @@ import (
 	"github.com/komari-monitor/komari/web/backup"
 	"github.com/komari-monitor/komari/web/connection"
 	installweb "github.com/komari-monitor/komari/web/install"
+	migrationweb "github.com/komari-monitor/komari/web/migration"
 	"github.com/komari-monitor/komari/web/oauth"
 	frontendpublic "github.com/komari-monitor/komari/web/public"
 	"github.com/komari-monitor/komari/web/router"
@@ -365,6 +366,8 @@ func firstRunInstallRedirect() gin.HandlerFunc {
 		if c.Request.Method == http.MethodGet &&
 			!strings.HasPrefix(requestPath, "/api") &&
 			requestPath != installweb.PagePath &&
+			requestPath != migrationweb.PagePath &&
+			requestPath != migrationweb.PagePath+"/" &&
 			filepath.Ext(requestPath) == "" {
 			c.Redirect(http.StatusTemporaryRedirect, installweb.PagePath)
 			c.Abort()
@@ -403,6 +406,7 @@ func (a *App) RunInstallGuide() (bool, error) {
 	})
 	r.Use(firstRunInstallRedirect())
 	controller.Register(r)
+	migrationweb.RegisterMode(r, migrationweb.Import)
 	mountRestrictedStatic(r, func(handlers ...gin.HandlerFunc) {
 		r.NoRoute(func(c *gin.Context) {
 			requestPath := c.Request.URL.Path
@@ -483,6 +487,8 @@ func (a *App) RunLegacyUpgrade(summary migrations.LegacyMonitoringSummary) (bool
 	})
 
 	controller.Register(r)
+	migrationweb.RegisterMode(r, migrationweb.LegacyHistory)
+	migrationweb.RedirectOldPages(r)
 	mountRestrictedStatic(r, func(handlers ...gin.HandlerFunc) {
 		r.NoRoute(func(c *gin.Context) {
 			requestPath := c.Request.URL.Path
@@ -490,8 +496,8 @@ func (a *App) RunLegacyUpgrade(summary migrations.LegacyMonitoringSummary) (bool
 				api.RespondError(c, http.StatusNotFound, "Not found in upgrade mode")
 				return
 			}
-			if c.Request.Method == http.MethodGet && requestPath != upgradeweb.PagePath && filepath.Ext(requestPath) == "" {
-				c.Redirect(http.StatusTemporaryRedirect, upgradeweb.PagePath)
+			if c.Request.Method == http.MethodGet && requestPath != migrationweb.PagePath && filepath.Ext(requestPath) == "" {
+				c.Redirect(http.StatusTemporaryRedirect, migrationweb.PagePath)
 				return
 			}
 			for _, handler := range handlers {
@@ -562,6 +568,8 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 	})
 
 	controller.Register(r)
+	migrationweb.RegisterMode(r, migrationweb.TelemetryStorage)
+	migrationweb.RedirectOldPages(r)
 	mountRestrictedStatic(r, func(handlers ...gin.HandlerFunc) {
 		r.NoRoute(func(c *gin.Context) {
 			requestPath := c.Request.URL.Path
@@ -571,8 +579,8 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 				api.RespondError(c, http.StatusServiceUnavailable, "Telemetry storage migration in progress; retry after completion")
 				return
 			}
-			if c.Request.Method == http.MethodGet && requestPath != storageupdateweb.PagePath && filepath.Ext(requestPath) == "" {
-				c.Redirect(http.StatusTemporaryRedirect, storageupdateweb.PagePath)
+			if c.Request.Method == http.MethodGet && requestPath != migrationweb.PagePath && filepath.Ext(requestPath) == "" {
+				c.Redirect(http.StatusTemporaryRedirect, migrationweb.PagePath)
 				return
 			}
 			for _, handler := range handlers {

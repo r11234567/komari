@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func peripheralStats(t *testing.T, e *Telemetry) map[string]string {
@@ -265,11 +267,28 @@ func TestTelemetryRollbackReupgradeDropsEveryTelemetryObject(t *testing.T) {
 }
 
 func TestTelemetryProductionUpstream131OpenMigrateReopen(t *testing.T) {
+	for _, current := range []bool{false, true} {
+		name := "1.3.1"
+		if current {
+			name = "1.6.2"
+		}
+		t.Run(name, func(t *testing.T) { assertTelemetryUpstreamOpenMigrateReopen(t, current) })
+	}
+}
+
+func assertTelemetryUpstreamOpenMigrateReopen(t *testing.T, current bool) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dsn := sqliteFileDSN(filepath.Join(dir, "metrics.db"))
 	at := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Minute)
 	seedUpstream131SQLiteStore(t, dsn, at, false)
+	if current {
+		adaptFixtureToUpstream162(t, dsn)
+	}
+	if info, err := InspectSQLiteMigration(ctx, SQLite(dsn, WithRetiredLegacyStorage())); err != nil || !info.Required {
+		t.Fatalf("pending upstream history was not detected: %+v, %v", info, err)
+	}
 	cfg := TelemetryConfig{ArchiveDirectory: filepath.Join(dir, "archive")}
 	for i := 0; i < 2; i++ {
 		s, err := Open(ctx, SQLite(dsn, WithRetiredLegacyStorage(), WithSQLiteProfile(SQLiteProfileDurable)))
@@ -292,6 +311,11 @@ func TestTelemetryProductionUpstream131OpenMigrateReopen(t *testing.T) {
 		if err != nil || len(r.Points) != 1 || r.Points[0].Count != 2 || r.Points[0].Value != 30 {
 			t.Fatal(r, err)
 		}
+		q.Aggregation = AggMax
+		r, err = s.Telemetry().Chart(ctx, q, time.Now().UTC())
+		if err != nil || len(r.Points) != 1 || r.Points[0].Value != 20 {
+			t.Fatalf("migrated upstream maximum: %+v, %v", r, err)
+		}
 		for _, table := range []string{s.tables.pointBlocks, s.tables.rollupBlocks} {
 			var n int
 			if err = s.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil || n != 0 {
@@ -299,6 +323,37 @@ func TestTelemetryProductionUpstream131OpenMigrateReopen(t *testing.T) {
 			}
 		}
 		s.Close()
+	}
+}
+
+// 1.6.2 uses label_sets and writes both TU and TZ t-digest envelopes.
+func adaptFixtureToUpstream162(t *testing.T, dsn string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("ALTER TABLE metric_labels RENAME TO metric_label_sets"); err != nil {
+		t.Fatal(err)
+	}
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	for _, id := range []int{31, 32} {
+		var raw []byte
+		if err := db.QueryRow("SELECT digest FROM metric_rollups WHERE label_id = ?", id).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		blob := append([]byte{'T', 'U', 1}, raw...)
+		if id == 32 {
+			blob = encoder.EncodeAll(raw, []byte{'T', 'Z', 1})
+		}
+		if _, err := db.Exec("UPDATE metric_rollups SET digest = ? WHERE label_id = ?", blob, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

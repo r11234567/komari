@@ -15,12 +15,18 @@ type Entry struct {
 	Path string
 }
 
+const LiteMarkupName = "lite-backup-markup"
+const LiteInstanceKey = "lite-instance.key"
+
 // RestoreEntries validates paths before any extraction. Old complete backups
 // may include files outside the application layout; those are not restored.
+// Lite uses different names for the main SQLite database and backup marker.
 func (r *Reader) RestoreEntries(requireMarkup bool) ([]Entry, error) {
 	var selected []Entry
 	seen := make(map[string]struct{}, len(r.File))
 	hasMarkup, hasDatabase := false, false
+	hasLiteMarkup, hasLiteDatabase := false, false
+	hasKomariNames, hasLiteNames := false, false
 	for _, file := range r.File {
 		raw := strings.TrimSuffix(file.Name, "/")
 		name := path.Clean(raw)
@@ -47,9 +53,43 @@ func (r *Reader) RestoreEntries(requireMarkup bool) ([]Entry, error) {
 		if name == "komari.db" && file.Mode().IsRegular() {
 			hasDatabase = true
 		}
+		// Reject case variants of layout names instead of accidentally
+		// ignoring a conflicting database or WAL on a case-insensitive host.
+		switch key {
+		case MarkupName, LiteMarkupName, LiteInstanceKey, "komari.db", "komari.db-wal", "komari.db-shm",
+			"lite.db", "lite.db-wal", "lite.db-shm", "metrics.db", "metrics.db-wal", "metrics.db-shm":
+			if name != key || !file.Mode().IsRegular() {
+				return nil, fmt.Errorf("invalid backup database entry %q", file.Name)
+			}
+		}
+		switch name {
+		case MarkupName, "komari.db", "komari.db-wal", "komari.db-shm":
+			hasKomariNames = true
+		case LiteMarkupName:
+			hasLiteNames, hasLiteMarkup = true, file.Mode().IsRegular()
+		case LiteInstanceKey:
+			hasLiteNames = true
+		case "lite.db", "lite.db-wal", "lite.db-shm":
+			hasLiteNames = true
+			if name == "lite.db" {
+				hasLiteDatabase = file.Mode().IsRegular()
+			}
+			name = "komari.db" + strings.TrimPrefix(name, "lite.db")
+		}
 		if restorable(name, file.Mode().IsDir()) {
 			selected = append(selected, Entry{File: file, Path: name})
 		}
+	}
+	if hasLiteNames {
+		// Never combine databases, WAL companions or markers from different
+		// sources, even when one of the expected files is absent.
+		if hasKomariNames {
+			return nil, errors.New("invalid backup file: mixed Komari and Lite database layouts")
+		}
+		if !hasLiteMarkup || !hasLiteDatabase {
+			return nil, errors.New("invalid Lite backup file: lite.db and lite-backup-markup are required")
+		}
+		return selected, nil
 	}
 	if requireMarkup && !hasMarkup {
 		return nil, errors.New("invalid backup file: missing komari-backup-markup file")
@@ -63,9 +103,9 @@ func (r *Reader) RestoreEntries(requireMarkup bool) ([]Entry, error) {
 func restorable(name string, dir bool) bool {
 	top, tail, nested := strings.Cut(name, "/")
 	switch top {
-	case MarkupName, "komari.db", "komari.db-wal", "komari.db-shm",
+	case MarkupName, LiteMarkupName, LiteInstanceKey, "komari.db", "komari.db-wal", "komari.db-shm",
 		"metrics.db", "metrics.db-wal", "metrics.db-shm", "secret.key",
-		"GeoLite2-Country.mmdb", "favicon.ico", "return-route-signatures.json", "return-route-bgp-prefixes.json":
+		"GeoLite2-Country.mmdb", "favicon.ico", "font.ttf", "return-route-signatures.json", "return-route-bgp-prefixes.json":
 		return !nested && !dir
 	case "theme", "telemetry", "plugin-data", "tls", "exports-v2", "external-database", "notification":
 		return nested || dir

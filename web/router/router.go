@@ -16,6 +16,7 @@ import (
 	connectapi "github.com/komari-monitor/komari/web/connect"
 	"github.com/komari-monitor/komari/web/filemanager"
 	installweb "github.com/komari-monitor/komari/web/install"
+	migrationweb "github.com/komari-monitor/komari/web/migration"
 	"github.com/komari-monitor/komari/web/public"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 	"github.com/komari-monitor/komari/web/security"
@@ -118,6 +119,8 @@ func registerPublicReadRoutes(r *gin.Engine) {
 // install/upgrade completion markers, and bounded-use file preview downloads.
 func registerPanelAuthAndSystemRoutes(r *gin.Engine) {
 	installweb.RegisterCompleted(r)
+	migrationweb.RegisterMode(r, migrationweb.Ready)
+	migrationweb.RedirectOldPages(r)
 	storageupdate.RegisterCompleted(r)
 
 	r.POST("/api/login", public_api.Login)

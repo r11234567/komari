@@ -43,6 +43,7 @@ c.commit();c.close()
  const page=await context.newPage();
  await expect.poll(async()=>{try{return(await context.request.get('/api/admin/update/1.2.7/auth')).status()}catch{return 0}},{timeout:30000}).toBe(200);
  await page.goto('/admin/update/1.2.7');
+ await expect(page).toHaveURL(`${base}/admin/database-migration`);
  await expect(page.getByRole('heading',{name:'Monitoring database upgrade',exact:true,includeHidden:true})).toBeVisible();
  const credentials=JSON.parse(fs.readFileSync(path.join(root,'migration-credentials.json')));
  await page.locator('#restricted-login-username').fill(credentials.username);
@@ -54,6 +55,8 @@ c.commit();c.close()
  for(const box of await dialog.getByRole('checkbox').all())await box.check();
  await dialog.getByRole('button',{name:'Confirm and start',exact:true}).click();
  await expect.poll(async()=>{try{return(await context.request.get('/api/public')).status()}catch{return 0}},{timeout:180000}).toBe(200);
+ await expect(page.getByText('Migration complete. The control panel is ready.',{exact:true})).toBeVisible();
+ await expect(page).toHaveURL(`${base}/admin/database-migration`);
  expect((await context.request.get('/api/admin/update/storage-v4/status')).status()).not.toBe(200);
  const proof=JSON.parse(execFileSync('python3',['-c',`
 import sys,sqlite3,json,pathlib

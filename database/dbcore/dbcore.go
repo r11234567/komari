@@ -303,7 +303,7 @@ func restoreFilePerm(cleanPath string, mode os.FileMode) os.FileMode {
 		perm = 0o644
 	}
 	slashed := filepath.ToSlash(cleanPath)
-	if slashed == "secret.key" || strings.HasPrefix(slashed, "plugin-data/") || strings.HasPrefix(slashed, "tls/") {
+	if slashed == "secret.key" || slashed == restorearchive.LiteInstanceKey || strings.HasPrefix(slashed, "plugin-data/") || strings.HasPrefix(slashed, "tls/") {
 		return 0o600
 	}
 	// Ensure restored runtime and SQLite files remain owner-writable even if an
@@ -398,6 +398,9 @@ func prepareStagedGeneration(backupZipPath, stageDir, publishDir string, reconci
 	}
 	if err := validateRestoredSQLite(filepath.Join(stageDir, "komari.db"), "komari.db"); err != nil {
 		return 0, err
+	}
+	if err := prepareLiteCredentials(stageDir); err != nil {
+		return 0, fmt.Errorf("prepare Lite credentials: %w", err)
 	}
 	if err := clearRestoredPluginApprovals(stageDir); err != nil {
 		return 0, fmt.Errorf("clear restored plugin approvals: %w", err)

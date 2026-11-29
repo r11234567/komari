@@ -23,10 +23,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const (
-	PagePath = "/admin/update/1.2.7"
-	APIPath  = "/api/admin/update/1.2.7"
-)
+const APIPath = "/api/admin/update/1.2.7"
 
 const largeDatasetThreshold int64 = 300_000
 
