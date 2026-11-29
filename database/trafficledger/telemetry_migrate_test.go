@@ -83,6 +83,128 @@ func TestTelemetryOfflineLedgerAndFirstOnlineDelta(t *testing.T) {
 	require.Equal(t, got, again)
 }
 
+type upstreamTrafficFixture struct {
+	buckets  map[string][]metric.UpstreamByteRollup
+	baseline time.Time
+}
+
+func TestOfflineLegacyDeltasRemainQueryableWithoutCounters(t *testing.T) {
+	ctx := context.Background()
+	db := openLedgerTestDB(t, "legacy-deltas-no-counters")
+	require.NoError(t, db.AutoMigrate(TelemetryModels()...))
+	config.SetDb(db)
+	s, err := metric.Open(ctx, metric.SQLite(filepath.Join(t.TempDir(), "metrics.db"), metric.WithRetiredLegacyStorage()))
+	require.NoError(t, err)
+	defer s.Close()
+	restore := metricstore.SwapStoreForTest(s)
+	defer restore()
+	require.NoError(t, metricstore.EnsureBuiltinMetricDefinitions(ctx, s))
+	now := time.Now().UTC().Truncate(time.Minute)
+	at := now.Add(-time.Minute + time.Second)
+	require.NoError(t, s.WriteBatch(ctx, []metric.Point{
+		{MetricName: metricstore.MetricTrafficUp, EntityID: "client-a", Timestamp: at, Value: 73},
+		{MetricName: metricstore.MetricTrafficDown, EntityID: "client-a", Timestamp: at, Value: 91},
+	}))
+	require.NoError(t, MigrateTelemetryLedger(ctx, db, now))
+	var state models.TelemetryTrafficState
+	require.NoError(t, db.Where("client = ?", "client-a").Take(&state).Error)
+	require.True(t, state.BaselinePending)
+	start := at.Truncate(time.Hour)
+	totals, _, err := TelemetryUsageBatch(ctx, db, []string{"client-a"}, start, now, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, Usage{Up: 73, Down: 91}, totals["client-a"])
+}
+
+func (f upstreamTrafficFixture) ByteRollups(_ context.Context, name, _ string, day time.Time) ([]metric.UpstreamByteRollup, error) {
+	var buckets []metric.UpstreamByteRollup
+	for _, bucket := range f.buckets[name] {
+		if bucket.First.Truncate(24 * time.Hour).Equal(day) {
+			buckets = append(buckets, bucket)
+		}
+	}
+	return buckets, nil
+}
+
+func (f upstreamTrafficFixture) LastCounter(_ context.Context, name, _ string, _ time.Time) (int64, time.Time, bool, error) {
+	if f.baseline.IsZero() {
+		return 0, time.Time{}, false, nil
+	}
+	if name == metricstore.MetricNetTotalUp {
+		return 10000, f.baseline, true, nil
+	}
+	return 20000, f.baseline, true, nil
+}
+
+func TestOfflineUpstreamRollupsKeepDailyTotalAndExposeHourlyGaps(t *testing.T) {
+	for _, withBaseline := range []bool{false, true} {
+		t.Run(fmt.Sprint(withBaseline), func(t *testing.T) {
+			ctx := context.Background()
+			db := openLedgerTestDB(t, fmt.Sprintf("upstream-rollups-%v", withBaseline))
+			require.NoError(t, db.AutoMigrate(TelemetryModels()...))
+			day := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+			now := day.Add(14*time.Hour + 5*time.Minute)
+			observed := day.Add(13*time.Hour + 2*time.Minute + 19*time.Second)
+			beijingMidnight := BeijingDay(now)
+			crossing := metric.UpstreamByteRollup{First: beijingMidnight.Add(-15 * time.Minute), Last: beijingMidnight.Add(15 * time.Minute), Bytes: 1234}
+			wide := metric.UpstreamByteRollup{First: day.Add(time.Hour), Last: day.Add(4 * time.Hour), Bytes: 900}
+			narrow := metric.UpstreamByteRollup{First: observed.Add(-10 * time.Second), Last: observed, Bytes: 70}
+			f := upstreamTrafficFixture{buckets: map[string][]metric.UpstreamByteRollup{
+				metricstore.MetricTrafficUp: {crossing, wide, narrow}, metricstore.MetricTrafficDown: {crossing, wide, narrow},
+			}}
+			if withBaseline {
+				f.baseline = observed
+			}
+			source := upstreamTrafficSource(f)
+			var seeded int
+			source.seed = func(_ context.Context, client string, at time.Time, up, down int64) error {
+				require.Equal(t, "client-a", client)
+				require.Equal(t, observed, at)
+				require.Equal(t, int64(10000), up)
+				require.Equal(t, int64(20000), down)
+				seeded++
+				return nil
+			}
+			require.NoError(t, db.Create(&models.TrafficDailyLedger{Client: "client-a", Day: dayKey(now), UpBytes: 1500}).Error)
+			for i := 0; i < 2; i++ {
+				require.NoError(t, migrateTelemetryLedger(ctx, db, now, source))
+			}
+			if withBaseline {
+				require.Equal(t, 2, seeded)
+			} else {
+				require.Zero(t, seeded)
+			}
+			var stored models.TrafficDailyLedger
+			require.NoError(t, db.Where("client = ? AND day = ?", "client-a", dayKey(now)).Take(&stored).Error)
+			require.Equal(t, Usage{Up: 1500, Down: 970}, Usage{Up: stored.UpBytes, Down: stored.DownBytes})
+			var gaps []models.TelemetryTrafficGap
+			require.NoError(t, db.Where("client = ?", "client-a").Order("end").Find(&gaps).Error)
+			require.Len(t, gaps, 2)
+			require.Equal(t, int64(1234), gaps[0].UpBytes)
+			require.Equal(t, int64(900), gaps[1].UpBytes)
+			_, _, err := TelemetryUsageBatch(ctx, db, []string{"client-a"}, day, now, time.Hour)
+			require.ErrorIs(t, err, metric.ErrTelemetryCoverage)
+			start := observed.Truncate(time.Hour)
+			totals, _, err := TelemetryUsageBatch(ctx, db, []string{"client-a"}, start, now, time.Hour)
+			require.NoError(t, err)
+			require.Equal(t, Usage{Up: 70, Down: 70}, totals["client-a"])
+			at := now.Add(time.Second)
+			event := metric.TelemetryTrafficEvent{StoreID: "test", IngestID: 1, Source: "client-a", Observed: at, Received: at,
+				Traffic: metric.TelemetryTraffic{TotalUp: 10007, TotalDown: 20011}}
+			require.NoError(t, ApplyTelemetry(ctx, db, event))
+			var state models.TelemetryTrafficState
+			require.NoError(t, db.Where("client = ?", "client-a").Take(&state).Error)
+			require.False(t, state.BaselinePending)
+			want := Usage{Up: 70, Down: 70}
+			if withBaseline {
+				want = Usage{Up: 77, Down: 81}
+			}
+			totals, _, err = TelemetryUsageBatch(ctx, db, []string{"client-a"}, start, at, time.Hour)
+			require.NoError(t, err)
+			require.Equal(t, want, totals["client-a"])
+		})
+	}
+}
+
 func TestOfflineMinuteRefinementReconcilesAndKeepsPartialHistoryCoarse(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		t.Run(fmt.Sprint(partial), func(t *testing.T) {

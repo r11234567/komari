@@ -194,10 +194,22 @@ func (s *Store) migrateSQLiteUpstream131Storage(ctx context.Context) error {
 	if err := s.createSQLiteV3CompatibilityObjects(ctx, tx); err != nil {
 		return err
 	}
+	// Persist the source format across a restart between normalization and
+	// ledger settlement. These files contain rollups but no durable raw data.
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE "+s.upstreamRollupMarker()+" (version INTEGER NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO "+s.upstreamRollupMarker()+" VALUES (1)"); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("metric: commit upstream 1.3.1 SQLite migration: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) upstreamRollupMarker() string {
+	return tableName(s.cfg.TablePrefix, "upstream_rollup_source")
 }
 
 func (s *Store) copyUpstream131DefinitionsTx(ctx context.Context, tx *sql.Tx, source string) error {

@@ -285,6 +285,7 @@ func assertTelemetryUpstreamOpenMigrateReopen(t *testing.T, current bool) {
 	seedUpstream131SQLiteStore(t, dsn, at, false)
 	if current {
 		adaptFixtureToUpstream162(t, dsn)
+		appendUpstreamDailyRollups(t, dsn, at)
 	}
 	if info, err := InspectSQLiteMigration(ctx, SQLite(dsn, WithRetiredLegacyStorage())); err != nil || !info.Required {
 		t.Fatalf("pending upstream history was not detected: %+v, %v", info, err)
@@ -300,6 +301,24 @@ func assertTelemetryUpstreamOpenMigrateReopen(t *testing.T, current bool) {
 				t.Fatal("unconverted history was hidden")
 			}
 		}
+		if current {
+			reader, err := s.UpstreamRollupReader(ctx)
+			if err != nil || reader == nil {
+				t.Fatalf("reopen lost the upstream source marker: %v", err)
+			}
+			buckets, err := reader.ByteRollups(ctx, "compat.131", "upstream-node", at)
+			if err != nil || len(buckets) != 1 || buckets[0].Bytes != 30 {
+				t.Fatalf("overlap counted twice or lost the finer combined population: %v, %v", buckets, err)
+			}
+			buckets, err = reader.ByteRollups(ctx, "compat.131", "upstream-node", at.AddDate(0, 0, -1))
+			if err != nil || len(buckets) != 1 || buckets[0].Bytes != 90 || buckets[0].Last.Sub(buckets[0].First) != 3*time.Hour {
+				t.Fatalf("daily-only population: %v, %v", buckets, err)
+			}
+			value, last, found, err := reader.LastCounter(ctx, "compat.131", "upstream-node", at.Add(time.Minute))
+			if err != nil || !found || value != 20 || !last.Equal(at.Add(20*time.Second)) {
+				t.Fatalf("observed last value: %d, %v, %t, %v", value, last, found, err)
+			}
+		}
 		if err = s.MigrateLegacy(ctx, cfg, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -310,6 +329,16 @@ func assertTelemetryUpstreamOpenMigrateReopen(t *testing.T, current bool) {
 		r, err := s.Telemetry().Chart(ctx, q, time.Now().UTC())
 		if err != nil || len(r.Points) != 1 || r.Points[0].Count != 2 || r.Points[0].Value != 30 {
 			t.Fatal(r, err)
+		}
+		if current {
+			daily := q
+			daily.Start = at.Truncate(24 * time.Hour).Add(-24 * time.Hour)
+			daily.End = daily.Start.Add(24*time.Hour - time.Nanosecond)
+			daily.Interval = 24 * time.Hour
+			r, err = s.Telemetry().Chart(ctx, daily, time.Now().UTC())
+			if err != nil || len(r.Points) != 1 || r.Points[0].Count != 2 || r.Points[0].Value != 90 {
+				t.Fatalf("daily history was not preserved: %+v, %v", r, err)
+			}
 		}
 		q.Aggregation = AggMax
 		r, err = s.Telemetry().Chart(ctx, q, time.Now().UTC())
@@ -323,6 +352,30 @@ func assertTelemetryUpstreamOpenMigrateReopen(t *testing.T, current bool) {
 			}
 		}
 		s.Close()
+	}
+}
+
+func appendUpstreamDailyRollups(t *testing.T, dsn string, at time.Time) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("INSERT INTO metric_resolutions (id, resolution_milli) VALUES (22, ?)", (24 * time.Hour).Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	day := at.Truncate(24 * time.Hour)
+	if _, err = db.Exec(`INSERT INTO metric_rollups SELECT series_id, 22, label_id, ?, count, sum, sum_sq,
+		min_val, max_val, first_val, first_ts_milli, last_val, last_ts_milli, digest, created_at_milli
+		FROM metric_rollups WHERE resolution_id = 21`, day.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	previous := day.Add(-24 * time.Hour)
+	if _, err = db.Exec(`INSERT INTO metric_rollups VALUES
+		(11, 22, 31, ?, 2, 90, 4050, 45, 45, 45, ?, 45, ?, NULL, ?)`,
+		previous.UnixMilli(), previous.Add(time.Hour).UnixMilli(), previous.Add(4*time.Hour).UnixMilli(), day.UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
 }
 
