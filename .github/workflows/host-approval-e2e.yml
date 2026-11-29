@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/host-approval-e2e.yml'
+      - 'scripts/ci/e2e/agent-revision.txt'
       - 'scripts/ci/e2e/host-approval-*'
       - 'database/privilegeddelivery/**'
       - 'web/connect/privileged*.go'
