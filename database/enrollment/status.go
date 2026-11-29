@@ -45,13 +45,14 @@ func CredentialStatuses(ctx context.Context, page int) ([]CredentialStatus, int6
 	if err != nil {
 		return nil, 0, err
 	}
+	visible := db.Model(&models.AgentCredential{}).Where("revoked_at IS NULL")
 	var count int64
-	if err = db.Model(&models.AgentCredential{}).Count(&count).Error; err != nil {
+	if err = visible.Count(&count).Error; err != nil {
 		return nil, 0, err
 	}
 	var rows []models.AgentCredential
 	fields := []string{"client", "generation", "refresh_protocol", "agent_public_key", "access_expires_at", "refresh_expires_at", "enrollment_expires_at", "last_refresh_at", "migration_grace_until", "refresh_recovery_until", "last_approved_at", "revoked_at"}
-	if err = db.Select(fields).Order("client").Offset((page - 1) * 100).Limit(100).Find(&rows).Error; err != nil {
+	if err = visible.Select(fields).Order("client").Offset((page - 1) * 100).Limit(100).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	ids := make([]string, 0, len(rows))

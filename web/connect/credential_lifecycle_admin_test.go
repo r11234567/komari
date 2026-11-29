@@ -2,7 +2,9 @@ package connectapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -102,4 +104,26 @@ func TestCredentialLifecycleExpiredAuthorizationRejectsAccessToken(t *testing.T)
 	var current models.AgentCredential
 	require.NoError(t, dbcore.GetDBInstance().First(&current, "client = ?", record.Client).Error)
 	require.Nil(t, current.RevokedAt, "ordinary expiry is not compromise revocation")
+}
+
+func TestCredentialLifecycleListOmitsRevokedBeforePagination(t *testing.T) {
+	ctx := context.Background()
+	_, previousTotal, err := enrollment.CredentialStatuses(ctx, 1)
+	require.NoError(t, err)
+	db := dbcore.GetDBInstance()
+	t.Cleanup(func() { db.Where("client LIKE ?", "!list-fixture-%").Delete(&models.AgentCredential{}) })
+	now := time.Now().UTC()
+	rows := make([]models.AgentCredential, 101)
+	for i := range rows {
+		rows[i] = models.AgentCredential{Client: fmt.Sprintf("!list-fixture-%03d", i), RefreshExpiresAt: now.Add(-time.Hour), RevokedAt: &now}
+	}
+	rows[100].RevokedAt = nil
+	require.NoError(t, db.CreateInBatches(&rows, 20).Error)
+	listed, total, err := enrollment.CredentialStatuses(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, previousTotal+1, total)
+	require.NotEmpty(t, listed)
+	require.Equal(t, rows[100].Client, listed[0].AgentID)
+	require.Equal(t, "expired", listed[0].Status)
+	require.True(t, listed[0].CanReapprove)
 }
