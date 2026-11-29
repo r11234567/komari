@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -64,7 +65,7 @@ type Store struct {
 	mu           sync.Mutex
 	grants       map[[32]byte]*Grant
 	now          func() time.Time
-	sessionValid func(Binding) bool
+	sessionValid func(context.Context, Binding) bool
 }
 
 // DiagnosticCounts does not validate sessions, sweep grants, or read a database.
@@ -78,34 +79,29 @@ func (s *Store) DiagnosticCounts() map[string]int {
 }
 
 func NewStore(now func() time.Time, valid func(Binding) bool) *Store {
+	return newStore(now, func(_ context.Context, b Binding) bool { return valid(b) })
+}
+
+func newStore(now func() time.Time, valid func(context.Context, Binding) bool) *Store {
 	return &Store{grants: make(map[[32]byte]*Grant), now: now, sessionValid: valid}
 }
 
-var Default = NewStore(time.Now, func(b Binding) bool {
-	id, _, err := accounts.GetSessionIdentity(b.Session)
+var Default = newStore(time.Now, func(ctx context.Context, b Binding) bool {
+	id, _, err := accounts.GetSessionIdentityContext(ctx, b.Session)
 	if err != nil || id != b.UserID {
 		return false
 	}
-	allowed, err := clients.PrivilegedCapabilityAllowed(b.AgentID, "webssh")
+	db := dbcore.GetDBInstance().WithContext(ctx)
+	allowed, err := clients.PrivilegedCapabilityAllowedWithDB(db, b.AgentID, "webssh")
 	if err == nil && allowed && b.SystemUser == "root" {
-		allowed, err = clients.PrivilegedCapabilityAllowed(b.AgentID, "root")
+		allowed, err = clients.PrivilegedCapabilityAllowedWithDB(db, b.AgentID, "root")
 	}
 	return err == nil && allowed
 })
 
-func init() {
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			Default.Sweep()
-		}
-	}()
-}
-
 // Create is called only after the Connect boundary consumes fresh 2FA.
 func (s *Store) Create(b Binding) (string, Snapshot, error) {
-	if b.UserID == "" || b.Session == "" || strings.TrimSpace(b.AgentID) == "" || b.SystemUser == "" || b.SystemUser != strings.TrimSpace(b.SystemUser) || len(b.SystemUser) > 128 || strings.ContainsAny(b.SystemUser, "\x00\r\n") || !s.sessionValid(b) {
+	if b.UserID == "" || b.Session == "" || strings.TrimSpace(b.AgentID) == "" || b.SystemUser == "" || b.SystemUser != strings.TrimSpace(b.SystemUser) || len(b.SystemUser) > 128 || strings.ContainsAny(b.SystemUser, "\x00\r\n") || !s.sessionValid(context.Background(), b) {
 		return "", Snapshot{}, ErrLocked
 	}
 	var secret [32]byte
@@ -163,7 +159,7 @@ func (s *Store) LookupSession(user, session, agent string) (string, Snapshot, er
 	binding := found.Binding
 	s.mu.Unlock()
 
-	valid := s.sessionValid(binding)
+	valid := s.sessionValid(context.Background(), binding)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !valid || s.grants[found.tokenKey] != found || !s.validLocked(found) || found.rawToken == "" {
@@ -187,7 +183,7 @@ func (s *Store) Check(token, user, session, agent string, touch bool) (Snapshot,
 	}
 	s.mu.Unlock()
 	// Database-backed validation must never hold the cross-machine state mutex.
-	valid := s.sessionValid(g.Binding)
+	valid := s.sessionValid(context.Background(), g.Binding)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !valid || s.grants[g.tokenKey] != g || !s.validLocked(g) {
@@ -216,7 +212,9 @@ func (s *Store) Lock(token, user, session string) error {
 	s.removeLocked(g)
 	return nil
 }
-func (s *Store) Sweep() {
+func (s *Store) Sweep() { s.SweepContext(context.Background()) }
+
+func (s *Store) SweepContext(ctx context.Context) {
 	s.mu.Lock()
 	s.sweepLocked()
 	candidates := make([]*Grant, 0, len(s.grants))
@@ -225,7 +223,10 @@ func (s *Store) Sweep() {
 	}
 	s.mu.Unlock()
 	for _, g := range candidates {
-		_ = g.Alive()
+		if ctx.Err() != nil {
+			return
+		}
+		_ = g.alive(ctx)
 	}
 }
 func (s *Store) sweepLocked() {
@@ -276,11 +277,16 @@ func (g *Grant) Active() bool {
 	}
 	return true
 }
-func (g *Grant) Alive() bool {
+func (g *Grant) Alive() bool { return g.alive(context.Background()) }
+
+func (g *Grant) alive(ctx context.Context) bool {
 	if !g.Active() {
 		return false
 	}
-	valid := g.store.sessionValid(g.Binding)
+	valid := g.store.sessionValid(ctx, g.Binding)
+	if ctx.Err() != nil {
+		return false
+	}
 	g.store.mu.Lock()
 	defer g.store.mu.Unlock()
 	if !valid || g.store.grants[g.tokenKey] != g || !g.store.validLocked(g) {

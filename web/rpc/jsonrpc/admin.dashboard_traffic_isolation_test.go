@@ -57,6 +57,18 @@ func TestDashboardTrafficFailuresAreIndependent(t *testing.T) {
 			require.Equal(t, int64(9), yesterday.Up)
 			require.Equal(t, int64(18), yesterday.Down)
 			require.Equal(t, int64(27), yesterday.Billable)
+			daily, dailyErr := loadDashboardTrafficTodayFrom(t.Context(), db, []models.Client{client}, now, true)
+			if fail == "today" {
+				require.Error(t, dailyErr)
+			} else {
+				require.NoError(t, dailyErr)
+				require.Equal(t, result.TodayBillable, daily.FleetBillable)
+				require.Equal(t, today.Format(time.DateOnly), daily.Day)
+				node, ok := daily.Node(client.UUID)
+				require.True(t, ok)
+				require.Equal(t, trafficledger.Usage{Up: 20, Down: 40}, node.Raw)
+				require.True(t, node.AccountingThrough.Equal(today.Add(time.Minute)))
+			}
 			if fail == "trend" {
 				require.NotEmpty(t, result.TrendError)
 				require.Empty(t, result.TodayError)
@@ -80,4 +92,32 @@ func TestDashboardTrafficFailuresAreIndependent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDashboardBillingTodayUsesPerNodeRulesAndCalibration(t *testing.T) {
+	now := time.Date(2026, 11, 27, 16, 1, 0, 0, time.UTC)
+	nodes := []models.Client{
+		{UUID: "max", Price: 1, TrafficLimitType: "max"},
+		{UUID: "min", Price: 1, TrafficLimitType: "min"},
+		{UUID: "up", Price: 1, TrafficLimitType: "up"},
+		{UUID: "free", TrafficLimitType: "sum"},
+	}
+	usage := map[string]trafficledger.Usage{
+		"max": {Up: 100, Down: 90}, "min": {Up: 5, Down: 200},
+		"up": {Up: 30, Down: 300}, "free": {Up: 9_000, Down: 9_000},
+	}
+	adjustments := map[string]trafficledger.SignedUsage{"max\x002026-11-28": {Down: 50}, "up\x002026-11-27": {Up: 60}}
+	daily := summarizeDashboardTrafficToday(nodes, usage, adjustments, "2026-11-28")
+	summary := summarizeDashboardTraffic(nodes, nil, usage, nil, adjustments, now, 5)
+	require.Equal(t, int64(175), daily.FleetBillable)
+	require.Equal(t, daily.FleetBillable, summary.TodayBillable)
+	require.Equal(t, daily.FleetBillable, summary.Daily[len(summary.Daily)-1].Billable)
+	maxNode, _ := daily.Node("max")
+	require.Equal(t, int64(140), maxNode.Billable)
+	require.Equal(t, trafficledger.Usage{Up: 100, Down: 90}, maxNode.Raw)
+	free, _ := daily.Node("free")
+	require.False(t, free.Included)
+	require.Equal(t, int64(0), free.Billable)
+	_, found := daily.Node("absent")
+	require.False(t, found)
 }

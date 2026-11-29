@@ -13,7 +13,6 @@ import (
 )
 
 func NewArchiveUploadHandler() *upload.Handler {
-	upload.DefaultStore.StartCleanup()
 	return upload.NewHandler(upload.DefaultStore, map[upload.Purpose]upload.Finalizer{
 		upload.PurposeBackup: finalizeBackupUpload,
 		upload.PurposePlugin: finalizePluginUpload,

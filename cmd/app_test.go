@@ -180,6 +180,7 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 		_ = app.Shutdown()
 		t.Fatalf("BuildRouter: %v", err)
 	}
+	app.expiryOnce.Do(app.startExpiryWorkers)
 
 	for _, check := range []struct {
 		origin string
@@ -235,7 +236,7 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	for _, path := range []string{"/admin", "/api/admin/settings/"} {
+	for _, path := range []string{"/admin", "/api/admin/settings/", "/api/admin/diagnostics/storage"} {
 		resp, err = client.Get("http://" + pubAddr + path)
 		if err != nil || resp.StatusCode != http.StatusNotFound {
 			_ = app.Shutdown()

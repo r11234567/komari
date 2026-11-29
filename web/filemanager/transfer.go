@@ -77,7 +77,6 @@ var (
 	uploadMu           sync.Mutex
 	uploadSessions     = make(map[string]*uploadSession)
 	uploadSlots        = make(chan struct{}, maxConcurrentUploads)
-	cleanupOnce        sync.Once
 	previewTokenMu     sync.Mutex
 	previewTokens      = make(map[string]previewToken)
 	downloadChunkMu    sync.RWMutex
@@ -1093,20 +1092,8 @@ func removeUploadSessionState(id string) {
 	_ = os.Remove(path)
 }
 
-func StartUploadCleanup() {
-	cleanupOnce.Do(func() {
-		go func() {
-			ticker := time.NewTicker(time.Minute)
-			defer ticker.Stop()
-			cursor := ""
-			for now := range ticker.C {
-				cursor = sweepExpiredUploads(now, cursor)
-			}
-		}()
-	})
-}
-
-func sweepExpiredUploads(now time.Time, cursor string) string {
+// SweepExpiredUploads retains the cursor between app-owned runs.
+func SweepExpiredUploads(ctx context.Context, now time.Time, cursor string) string {
 	uploadMu.Lock()
 	sessions := make([]*uploadSession, 0, len(uploadSessions))
 	for _, session := range uploadSessions {
@@ -1130,6 +1117,10 @@ func sweepExpiredUploads(now time.Time, cursor string) string {
 	first := sort.Search(len(entries), func(i int) bool { return entries[i].Name() > cursor })
 	attempts := 0
 	for _, entry := range entries[first:] {
+		if ctx.Err() != nil {
+			return cursor
+		}
+		cursor = entry.Name()
 		name, prefixed := strings.CutPrefix(entry.Name(), ".komari-upload-")
 		id, suffixed := strings.CutSuffix(name, ".json")
 		if !prefixed || !suffixed || !entry.Type().IsRegular() {
@@ -1139,9 +1130,9 @@ func sweepExpiredUploads(now time.Time, cursor string) string {
 		if err != nil || now.Before(session.ExpiresAt) || session.SystemUser == "" {
 			continue
 		}
-		if err := cancelAgentUpload(session); err == nil {
+		if err := cancelAgentUpload(ctx, session); err == nil {
 			removeUploadSessionState(id)
-		} else if !errors.Is(err, ErrOffline) {
+		} else if ctx.Err() == nil && !errors.Is(err, ErrOffline) {
 			logger.Warnf("file-transfer", "retrying expired upload cleanup client=%s upload_id=%s: %v", session.UUID, id, err)
 		}
 		attempts++
@@ -1176,11 +1167,11 @@ func restoreUploadSession(id string) *uploadSession {
 	}
 }
 
-func cancelAgentUpload(session *persistedUploadSession) error {
+func cancelAgentUpload(ctx context.Context, session *persistedUploadSession) error {
 	if session == nil || session.UUID == "" || session.ID == "" || session.WorkspaceID == "" || session.SystemUser == "" || session.Path == "" {
 		return ErrUnknownToken
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err := callScoped(ctx, session.UUID, session.WorkspaceID, session.SystemUser, "upload_cancel", map[string]any{
 		"upload_id": session.ID,

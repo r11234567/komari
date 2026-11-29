@@ -10,9 +10,39 @@ import (
 	"sync"
 
 	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 )
 
 var maintenanceMu sync.Mutex
+
+func IncrementalReclaim(ctx context.Context) (int64, error) {
+	if !flags.IsSQLite() || !maintenanceMu.TryLock() {
+		return 0, nil
+	}
+	defer maintenanceMu.Unlock()
+	instance := TryGetDBInstance()
+	if instance == nil {
+		return 0, nil
+	}
+	db, err := instance.DB()
+	if err != nil {
+		return 0, err
+	}
+	return sqliteupkeep.Reclaim(ctx, db)
+}
+
+func AutoVacuumMode(ctx context.Context) (*int, error) {
+	instance := TryGetDBInstance()
+	if instance == nil || !flags.IsSQLite() {
+		return nil, nil
+	}
+	db, err := instance.DB()
+	if err != nil {
+		return nil, err
+	}
+	mode, err := sqliteupkeep.Mode(ctx, db)
+	return &mode, err
+}
 
 // SQLiteFileSizes separates the persistent database file from runtime
 // sidecars. WAL and SHM are real disk usage, but they fluctuate independently

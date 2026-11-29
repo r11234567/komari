@@ -48,7 +48,6 @@ func newFileService() *fileService {
 		assignments: make(map[string]*fileAssignment),
 	}
 	filemanager.SetDispatcher(store.dispatch)
-	filemanager.StartUploadCleanup()
 	return &fileService{store: store}
 }
 

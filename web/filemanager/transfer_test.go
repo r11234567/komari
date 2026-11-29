@@ -1,6 +1,7 @@
 package filemanager
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -387,7 +388,7 @@ func TestExpiredUploadRetriesAfterRestartWithoutHumanGrant(t *testing.T) {
 	if _, _, err := acquireUploadSession(record.ID, record.UUID, "", 0, 0, record.WorkspaceID); !errors.Is(err, ErrUnknownToken) {
 		t.Fatalf("expired session remained usable: %v", err)
 	}
-	sweepExpiredUploads(time.Now(), "")
+	SweepExpiredUploads(context.Background(), time.Now(), "")
 	if _, err := loadUploadSession(record.ID); err != nil {
 		t.Fatalf("offline cleanup did not preserve the retry record: %v", err)
 	}
@@ -404,7 +405,7 @@ func TestExpiredUploadRetriesAfterRestartWithoutHumanGrant(t *testing.T) {
 		}
 		return Resolve(agent, &filev1.AgentFileEvent{RequestId: assignment.GetRequestId(), Success: true})
 	})
-	sweepExpiredUploads(time.Now(), "")
+	SweepExpiredUploads(context.Background(), time.Now(), "")
 	if calls != 1 {
 		t.Fatalf("cleanup dispatched %d operations", calls)
 	}
@@ -429,7 +430,7 @@ func TestExpiredUploadWithoutOriginalSystemUserIsPreserved(t *testing.T) {
 		t.Error("legacy record without a system user authorized remote cleanup")
 		return false
 	})
-	sweepExpiredUploads(time.Now(), "")
+	SweepExpiredUploads(context.Background(), time.Now(), "")
 	if _, err := loadUploadSession(record.ID); err != nil {
 		t.Fatalf("uncleaned legacy record was lost: %v", err)
 	}

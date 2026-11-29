@@ -101,6 +101,7 @@ var runtimeProfileNames = []string{
 // on http.DefaultServeMux as a package side effect.
 func RegisterPprofRoutes(group *gin.RouterGroup) {
 	group.GET("/diagnostics", diagnosticsHandler)
+	group.GET("/diagnostics/storage", storageDiagnosticsHandler)
 	pprofGroup := group.Group("/pprof")
 	pprofGroup.GET("/summary", pprofSummaryHandler)
 	pprofGroup.GET("/profile", downloadCPUProfile)

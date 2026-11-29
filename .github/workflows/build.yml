@@ -65,6 +65,8 @@ jobs:
             exit 1
           fi
       - name: Restore the generated frontend
+        id: restore-frontend
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/restore-frontend
       - name: Run backend tests
         run: bash scripts/ci/run-go-tests.sh ./...
@@ -92,7 +94,7 @@ jobs:
             ./web/remotemanagement ./internal/plugin ./internal/notifications ./internal/managedconfig ./pkg/jsruntime/... ./utils/messageSender/...
             ./web/rpc/jsonrpc ./pkg/rpc ./database/metricstore ./database/notification ./database/trafficledger ./utils/notifier ./cmd ./pkg/metric
       - name: Run complete area tests with race detection
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.restore-frontend.outcome == 'success' }}
         run: |
           bash scripts/ci/run-audit-check.sh tests bash scripts/ci/run-go-tests.sh -race $AUDIT_PACKAGES
         env:

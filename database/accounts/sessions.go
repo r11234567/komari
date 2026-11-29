@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -86,7 +87,11 @@ func GetSession(session string) (uuid string, err error) {
 // created. Callers that perform step-up checks use the creation time to bound
 // how long a fresh login can authorize another short-lived capability.
 func GetSessionIdentity(session string) (uuid string, createdAt time.Time, err error) {
-	sessionRecord, err := findSessionRecord(session)
+	return GetSessionIdentityContext(context.Background(), session)
+}
+
+func GetSessionIdentityContext(ctx context.Context, session string) (uuid string, createdAt time.Time, err error) {
+	sessionRecord, err := findSessionRecordContext(ctx, session)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -116,12 +121,16 @@ func isLowercaseSessionDigest(id string) bool {
 }
 
 func findSessionRecord(cookie string) (models.Session, error) {
+	return findSessionRecordContext(context.Background(), cookie)
+}
+
+func findSessionRecordContext(ctx context.Context, cookie string) (models.Session, error) {
 	id := SessionIDForCookie(cookie)
 	if id == "" {
 		return models.Session{}, gorm.ErrRecordNotFound
 	}
 	var record models.Session
-	if err := dbcore.GetDBInstance().Where("session = ?", id).First(&record).Error; err != nil {
+	if err := dbcore.GetDBInstance().WithContext(ctx).Where("session = ?", id).First(&record).Error; err != nil {
 		return models.Session{}, err
 	}
 	if !record.Expires.UTC().After(time.Now().UTC()) {

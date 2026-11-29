@@ -10,7 +10,7 @@ from pathlib import Path
 REQUIRED_TASKS = {
     "traffic", "summary", "seal", "archive", "delete", "tiers",
     "summaries", "expire", "receipts", "erased", "checkpoint", "catalog",
-    "ledger", "gaps",
+    "ledger", "gaps", "archive-audit", "sqlite-reclaim",
 }
 
 

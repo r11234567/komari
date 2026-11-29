@@ -123,11 +123,16 @@ func Open(path string) (*Store, error) {
 			reader TEXT NOT NULL, agent_id TEXT NOT NULL, record_id TEXT NOT NULL,
 			PRIMARY KEY (reader, agent_id, record_id)
 		);
+		CREATE TABLE IF NOT EXISTS evidence_deleted_agents (agent_id TEXT PRIMARY KEY);
 	`); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if err := store.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS evidence_hour_segments ON evidence(agent_id, kind, captured_at)"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -262,11 +267,28 @@ func (s *Store) SetRetention(ctx context.Context, r, expected Retention, now tim
 }
 
 func (s *Store) Put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool) error {
+	return s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, nil)
+}
+
+func (s *Store) PutWithInsertResult(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool) (bool, error) {
+	var inserted bool
+	err := s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, &inserted)
+	return inserted && err == nil, err
+}
+
+func (s *Store) put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool, inserted *bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var deleted bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM evidence_deleted_agents WHERE agent_id=?)", agent).Scan(&deleted); err != nil {
+		return err
+	}
+	if deleted {
+		return nil
+	}
 	var days, hours time.Duration
 	if err := tx.QueryRowContext(ctx, "SELECT hour_days, incident_hours FROM retention WHERE id=1").Scan(&days, &hours); err != nil {
 		return err
@@ -287,16 +309,17 @@ func (s *Store) Put(ctx context.Context, agent, kind, id string, revision, captu
 		return nil
 	}
 	if kind == Hour {
-		var previous []byte
-		var stamp int64
-		err := tx.QueryRowContext(ctx, "SELECT revision, summary FROM evidence WHERE agent_id=? AND kind='hour' AND record_id=?", agent, id).Scan(&stamp, &previous)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
+		proceed, err := checkHourRevision(ctx, tx, agent, id, captured, revision, summary)
+		if err != nil || !proceed {
 			return err
-		case stamp >= revision.UnixNano() || !cumulativeHour(previous, summary):
-			return nil
 		}
+	}
+	if inserted != nil {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM evidence WHERE agent_id=? AND kind=? AND record_id=?)", agent, kind, id).Scan(&exists); err != nil {
+			return err
+		}
+		*inserted = !exists
 	}
 	var triggeredAt int64
 	if !triggered.IsZero() {

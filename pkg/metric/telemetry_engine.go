@@ -78,6 +78,7 @@ type Telemetry struct {
 	root             *os.Root
 	gate             chan struct{}
 	archiveGate      chan struct{}
+	archiveAudit     archiveAuditRun
 	trafficGate      chan struct{}
 	scheduleGate     chan struct{}
 	changed          chan struct{}
@@ -219,7 +220,12 @@ func (s *Store) OpenTelemetry(ctx context.Context, cfg TelemetryConfig) (*Teleme
 }
 
 func (t *Telemetry) Close() error {
-	t.closeOnce.Do(func() { t.closeErr = t.root.Close() })
+	t.closeOnce.Do(func() {
+		t.archiveAudit.Lock()
+		t.archiveAudit.closeDirs()
+		t.archiveAudit.Unlock()
+		t.closeErr = t.root.Close()
+	})
 	return t.closeErr
 }
 
