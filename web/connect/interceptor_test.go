@@ -51,6 +51,7 @@ func TestPolicyDeclaresEveryGeneratedProcedure(t *testing.T) {
 		"/komari.host.v1.HostService/GetHostOperation",
 		"/komari.admin.v1.DashboardService/GetDashboardSummary",
 		"/komari.admin.v1.DashboardService/GetDashboardCharts",
+		"/komari.admin.v1.DashboardService/GetDashboardTrafficToday",
 		"/komari.admin.v1.DashboardService/ListDashboardAlertItems",
 		"/komari.admin.v1.MaintenanceService/ListSessions",
 		"/komari.admin.v1.MaintenanceService/DeleteSession",

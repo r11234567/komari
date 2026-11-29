@@ -9,6 +9,7 @@ import (
 
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -230,7 +231,8 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 	}
 	key := strconv.Itoa(rankingLimit)
 	if sections&dashboardChartTraffic != 0 {
-		result.Traffic, err = dashboardTrafficModuleCache.get(ctx, now, key, cacheTTL,
+		trafficKey := trafficledger.BeijingDay(now).Format(time.DateOnly) + ":" + key
+		result.Traffic, err = dashboardTrafficModuleCache.get(ctx, now, trafficKey, cacheTTL,
 			func(loadCtx context.Context) (dashboardTrafficSummary, error) {
 				return loadDashboardTraffic(loadCtx, clientList, now, rankingLimit)
 			})
