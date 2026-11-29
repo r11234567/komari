@@ -243,7 +243,8 @@ func doInitialize() error {
 	// 记录“打开数据库之前”komari.db 是否已存在，用于区分全新安装与旧版升级。
 	// 必须在（可能的）恢复逻辑之后、gorm.Open 之前采集：恢复会解压出旧库，
 	// gorm.Open 会创建空库。
-	if _, statErr := os.Stat(resolveDatabaseFile()); statErr == nil {
+	info, statErr := os.Stat(resolveDatabaseFile())
+	if statErr == nil {
 		dbFileExistedAtStartup = true
 	}
 
@@ -266,7 +267,7 @@ func doInitialize() error {
 		//   - _journal_mode=WAL / _synchronous=NORMAL：与下方 PRAGMA 保持一致，
 		//     在 DSN 层为所有连接预设。
 		dsn := buildSQLiteDSN(resolveDatabaseFile())
-		if !dbFileExistedAtStartup {
+		if errors.Is(statErr, os.ErrNotExist) || statErr == nil && info.Size() == 0 {
 			dsn += "&_auto_vacuum=incremental"
 		}
 		instance, err = gorm.Open(sqlite.Open(dsn), logConfig)

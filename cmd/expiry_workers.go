@@ -7,6 +7,9 @@ import (
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/enrollment"
+	"github.com/komari-monitor/komari/database/metricstore"
+	"github.com/komari-monitor/komari/database/trafficevidence"
+	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	logger "github.com/komari-monitor/komari/utils/log"
 	connectapi "github.com/komari-monitor/komari/web/connect"
 	"github.com/komari-monitor/komari/web/filemanager"
@@ -45,11 +48,10 @@ func (a *App) startExpiryWorkers() {
 			logger.Warnf("server", "credential recovery cleanup failed: %v", err)
 		}
 	})
-	start(30*time.Minute, false, func(ctx context.Context, _ time.Time) {
-		if _, err := dbcore.IncrementalReclaim(ctx); err != nil && ctx.Err() == nil {
-			logger.Warnf("server", "primary SQLite incremental reclaim deferred: %v", err)
-		}
-	})
+	workers.Go(func() { runSQLiteReclaimWorker(ctx, "primary", dbcore.IncrementalReclaim) })
+	if store := trafficevidence.Current(); store != nil {
+		workers.Go(func() { runSQLiteReclaimWorker(ctx, "traffic evidence", store.IncrementalReclaim) })
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -64,6 +66,37 @@ func (a *App) startExpiryWorkers() {
 			return ctx.Err()
 		}
 	})
+}
+
+func runSQLiteReclaimWorker(ctx context.Context, name string, reclaim func(context.Context) (int64, error)) {
+	timer := time.NewTimer(sqliteupkeep.RetryInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
+			if metricstore.OptionalMaintenanceBusy(now) {
+				timer.Reset(sqliteupkeep.RetryInterval)
+				continue
+			}
+			bytes, err := reclaim(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				logger.Warnf("server", "%s SQLite incremental reclaim failed: %v", name, err)
+			}
+			interval := sqliteupkeep.IdleInterval
+			if bytes > 0 {
+				interval = sqliteupkeep.RetryInterval
+			}
+			timer.Reset(interval)
+		}
+	}
 }
 
 func runExpiryWorker(ctx context.Context, interval time.Duration, immediate bool, run func(context.Context, time.Time)) {

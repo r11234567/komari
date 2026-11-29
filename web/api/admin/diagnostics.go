@@ -1,14 +1,17 @@
 package admin
 
 import (
+	"context"
 	"runtime/metrics"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
+	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/internal/diagnostics"
+	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/workspace"
 )
@@ -65,23 +68,27 @@ func diagnosticsHandler(c *gin.Context) {
 func storageDiagnosticsHandler(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	ctx := c.Request.Context()
-	primary, err := dbcore.AutoVacuumMode(ctx)
-	if err != nil {
-		api.RespondError(c, 500, "Unable to read primary SQLite maintenance status")
-		return
+	result := gin.H{"primary_auto_vacuum": nil, "monitoring_auto_vacuum": nil}
+	readSQLite := func(key, legacyKey string, read func(context.Context) (*sqliteupkeep.Status, error)) {
+		status, err := read(ctx)
+		if err != nil {
+			return // one busy store does not hide the others or the archive audit
+		}
+		result[key] = status
+		if status != nil && legacyKey != "" {
+			result[legacyKey] = status.AutoVacuum
+		}
 	}
-	result := gin.H{"primary_auto_vacuum": primary}
+	readSQLite("primary_sqlite", "primary_auto_vacuum", dbcore.SQLiteMaintenanceStatus)
 	if store, release, err := metricstore.AcquireStore(ctx); err == nil {
 		defer release()
-		mode, err := store.AutoVacuumMode(ctx)
-		if err != nil {
-			api.RespondError(c, 500, "Unable to read monitoring SQLite maintenance status")
-			return
-		}
-		result["monitoring_auto_vacuum"] = mode
+		readSQLite("monitoring_sqlite", "monitoring_auto_vacuum", store.SQLiteMaintenanceStatus)
 		if engine := store.Telemetry(); engine != nil {
 			result["archive"] = engine.ArchiveAuditStatus()
 		}
+	}
+	if store := trafficevidence.Current(); store != nil {
+		readSQLite("traffic_evidence_sqlite", "", store.SQLiteMaintenanceStatus)
 	}
 	api.RespondSuccess(c, result)
 }

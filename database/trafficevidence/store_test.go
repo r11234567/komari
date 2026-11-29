@@ -2,12 +2,71 @@ package trafficevidence
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestSQLiteMaintenanceCollectsExpiredEvidenceSpace(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	s, err := Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now().UTC()
+	require.NoError(t, s.Put(ctx, "node-a", Incident, "kept", now, now, now, now, []byte("summary"), []byte("detail"), true))
+	// Populate the actual evidence table with an expired record and let the
+	// retention path clear it, without relying on the upload size limit.
+	_, err = s.db.ExecContext(ctx, `INSERT INTO evidence
+		(agent_id,kind,record_id,revision,expires_at,summary,detail,finalized,captured_at)
+		VALUES('node-a','incident','expired',0,0,x'00',zeroblob(36*1024*1024),1,0)`)
+	require.NoError(t, err)
+	require.NoError(t, s.Prune(ctx, now))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	status, err := s.SQLiteMaintenanceStatus(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, status.AutoVacuum)
+	require.Nil(t, status.LastBatch)
+	bytes, err := s.IncrementalReclaim(ctx)
+	require.NoError(t, err)
+	require.Positive(t, bytes)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, bytes, before.Size()-after.Size())
+	got, err := s.Detail(ctx, "node-a", "kept", now)
+	require.NoError(t, err)
+	require.Equal(t, "detail", string(got))
+}
+
+func TestSQLiteMaintenancePreservesExistingEvidenceMode(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		value int
+	}{{"NONE", 0}, {"FULL", 1}} {
+		t.Run(mode.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			legacy, err := sql.Open("sqlite3", path)
+			require.NoError(t, err)
+			defer legacy.Close()
+			_, err = legacy.Exec("PRAGMA auto_vacuum=" + mode.name + "; CREATE TABLE retained (v TEXT); INSERT INTO retained VALUES ('kept')")
+			require.NoError(t, err)
+			require.NoError(t, legacy.Close())
+			s, err := Open(path)
+			require.NoError(t, err)
+			defer s.Close()
+			status, err := s.SQLiteMaintenanceStatus(t.Context())
+			require.NoError(t, err)
+			require.EqualValues(t, mode.value, status.AutoVacuum)
+			var v string
+			require.NoError(t, s.db.QueryRow("SELECT v FROM retained").Scan(&v))
+			require.Equal(t, "kept", v)
+		})
+	}
+}
 
 func TestTrafficEvidenceSurvivesRestartAndExpiresFromCaptureTime(t *testing.T) {
 	ctx := t.Context()

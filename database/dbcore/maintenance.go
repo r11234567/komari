@@ -14,6 +14,7 @@ import (
 )
 
 var maintenanceMu sync.Mutex
+var sqliteMaintenance sqliteupkeep.Maintenance
 
 func IncrementalReclaim(ctx context.Context) (int64, error) {
 	if !flags.IsSQLite() || !maintenanceMu.TryLock() {
@@ -28,10 +29,10 @@ func IncrementalReclaim(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return sqliteupkeep.Reclaim(ctx, db)
+	return sqliteMaintenance.Reclaim(ctx, db)
 }
 
-func AutoVacuumMode(ctx context.Context) (*int, error) {
+func SQLiteMaintenanceStatus(ctx context.Context) (*sqliteupkeep.Status, error) {
 	instance := TryGetDBInstance()
 	if instance == nil || !flags.IsSQLite() {
 		return nil, nil
@@ -40,8 +41,7 @@ func AutoVacuumMode(ctx context.Context) (*int, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode, err := sqliteupkeep.Mode(ctx, db)
-	return &mode, err
+	return sqliteMaintenance.Status(ctx, db)
 }
 
 // SQLiteFileSizes separates the persistent database file from runtime

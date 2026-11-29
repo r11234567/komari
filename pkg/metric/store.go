@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +17,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -69,7 +71,8 @@ type Store struct {
 	// concurrent size reads.
 	//
 	// maintenanceMu 串行化物理存储维护，同时允许并发读取存储大小。
-	maintenanceMu sync.RWMutex
+	maintenanceMu     sync.RWMutex
+	sqliteMaintenance sqliteupkeep.Maintenance
 	// retentionMu serializes a retention change with writes and compaction so a
 	// disabled metric cannot be repopulated by an in-flight operation.
 	retentionMu sync.RWMutex
@@ -349,10 +352,22 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 		if err := ensureSQLiteDir(cfg.DSN); err != nil {
 			return cfg, err
 		}
-		// New files can enable incremental auto-vacuum before the first table is
-		// created. Existing files keep their current mode until an administrator
-		// explicitly runs the blocking space-reclamation action.
-		cfg.DSN = setSQLiteDSNParam(cfg.DSN, "_auto_vacuum", "incremental")
+		// Initialize the mode only for a new file. In particular, do not
+		// silently switch existing FULL databases on every pool connection.
+		if !isMemoryDSN(cfg.DSN) {
+			path := sqliteFilePath(cfg.DSN)
+			if strings.HasPrefix(cfg.DSN, "file:") {
+				var err error
+				path, err = url.PathUnescape(path)
+				if err != nil {
+					return cfg, fmt.Errorf("metric: decode SQLite database path: %w", err)
+				}
+			}
+			info, err := os.Stat(path)
+			if errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+				cfg.DSN = setSQLiteDSNParam(cfg.DSN, "_auto_vacuum", "incremental")
+			}
+		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
 		if cfg.SQLite.PerformanceProfile == SQLiteProfileDurable {
 			// Apply on every replacement connection, not only the initial PRAGMA.
