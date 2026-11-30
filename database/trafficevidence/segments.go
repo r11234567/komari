@@ -113,6 +113,7 @@ func mergeHour(dst, src *metrics.TrafficEvidenceHour) {
 	dst.AttributedServices = addCounterMaps(dst.AttributedServices, src.AttributedServices)
 	dst.Workloads = addCounterMaps(dst.Workloads, src.Workloads)
 	mergePrograms(dst, src)
+	mergeExchanges(dst, src)
 	dst.Partial = dst.Partial || src.Partial
 	a, b := dst.Coverage, src.Coverage
 	if a == nil || b == nil {
