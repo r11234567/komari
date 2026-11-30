@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"math/bits"
 	"net/netip"
 	"regexp"
 	"time"
@@ -117,8 +119,10 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	}
 	if inserted && incomingEvent != nil && incomingEvent.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
 		var node models.Client
-		if dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", agent).Take(&node).Error == nil {
-			_ = messageSender.SendEvent(trafficIncidentNotification(node, incomingEvent))
+		if err := dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", agent).Take(&node).Error; err != nil {
+			slog.Warn("Traffic notification node lookup failed", "node", agent, "incident", id)
+		} else if err := messageSender.SendEvent(trafficIncidentNotification(node, incomingEvent)); err != nil {
+			slog.Warn("Traffic notification delivery failed", "node", agent, "incident", id)
 		}
 	}
 	return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{Accepted: true}), nil
@@ -452,10 +456,20 @@ func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time
 	const egress = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_EGRESS
 	const both = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_BOTH
 	const none = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE
-	expected := map[string]scope{"usage_high": none, "ingress_unexplained": ingress, "egress_unexplained": egress,
+	expected := map[string]scope{usageTotal15m: none, "usage_high": none, "ingress_unexplained": ingress, "egress_unexplained": egress,
 		"bidirectional_unexplained": both, "ingress_firewall_drop": ingress, "ingress_delivery_suspected": ingress}
 	if expected[event.Reason] != event.PeerScope {
 		return false
+	}
+	if event.Reason == usageTotal15m {
+		counts := event.TriggerObserved
+		total, overflow := bits.Add64(counts.GetRxBytes(), counts.GetTxBytes(), 0)
+		if overflow != 0 || total <= event.TriggerLimitBytes || event.TriggerLimitBytes != 6_000_000_000 ||
+			!event.Complete || !start.Equal(event.TriggerStart.AsTime()) || !end.Equal(triggered) ||
+			end.Sub(start) != 15*time.Minute || counts.GetRxBytes() != event.Observed.GetRxBytes() ||
+			counts.GetTxBytes() != event.Observed.GetTxBytes() {
+			return false
+		}
 	}
 	if event.PeerScope == none || event.PeerScope == egress {
 		if len(event.IngressSources) != 0 || event.Other.GetRxBytes() != 0 {

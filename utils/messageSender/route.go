@@ -76,10 +76,6 @@ func SeedRoutes(method string) map[string][]string {
 		channels = []string{method}
 	}
 	for _, kind := range Kinds {
-		if kind == KindTrafficUsage {
-			routes[kind] = nil // A high-usage reminder is opt-in.
-			continue
-		}
 		copied := append([]string(nil), channels...)
 		routes[kind] = copied
 	}

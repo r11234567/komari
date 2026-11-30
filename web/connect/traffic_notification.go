@@ -9,6 +9,8 @@ import (
 	metrics "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 )
 
+const usageTotal15m = "usage_total_15m"
+
 func trafficIncidentNotification(node models.Client, incident *metrics.TrafficEvidenceIncident) models.EventMessage {
 	kind, title, emoji := messageSender.KindTraffic, "Traffic security alert", "⚠️"
 	reason := map[string]string{
@@ -17,9 +19,10 @@ func trafficIncidentNotification(node models.Client, incident *metrics.TrafficEv
 		"ingress_unexplained":        "Severely imbalanced inbound traffic",
 		"egress_unexplained":         "Severely imbalanced outbound traffic",
 		"bidirectional_unexplained":  "Unexplained traffic in both directions",
+		usageTotal15m:                "Combined traffic exceeded the rolling 15-minute limit",
 		"usage_high":                 "High observed traffic usage",
 	}[incident.Reason]
-	if incident.Reason == "usage_high" {
+	if incident.Reason == "usage_high" || incident.Reason == usageTotal15m {
 		kind, title, emoji = messageSender.KindTrafficUsage, "Traffic usage reminder", "ℹ️"
 	}
 	name := node.Name
@@ -28,10 +31,18 @@ func trafficIncidentNotification(node models.Client, incident *metrics.TrafficEv
 	}
 	start, end := incident.GetTriggerStart().AsTime(), incident.GetTriggeredAt().AsTime()
 	counts := incident.GetTriggerObserved()
+	limit := trafficAlertBytes(incident.GetTriggerLimitBytes())
+	rule := fmt.Sprintf("Threshold %s per direction", limit)
+	if incident.Reason == usageTotal15m {
+		rule = fmt.Sprintf("Total %s · Threshold %s (RX + TX / 15 min)", trafficAlertBytes(counts.GetRxBytes()+counts.GetTxBytes()), limit)
+		if incident.Partial {
+			rule += " · Partial coverage"
+		}
+	}
 	return models.EventMessage{Kind: kind, Event: title, Emoji: emoji, Clients: []models.Client{node}, Time: end,
-		Message: fmt.Sprintf("%s (%s): %s · %s – %s UTC · Received %s · Sent %s · Threshold %s per direction",
+		Message: fmt.Sprintf("%s (%s): %s · %s – %s UTC · Received %s · Sent %s · %s",
 			name, incident.GetInterfaceName(), reason, start.UTC().Format(time.DateTime), end.UTC().Format(time.DateTime),
-			trafficAlertBytes(counts.GetRxBytes()), trafficAlertBytes(counts.GetTxBytes()), trafficAlertBytes(incident.GetTriggerLimitBytes())),
+			trafficAlertBytes(counts.GetRxBytes()), trafficAlertBytes(counts.GetTxBytes()), rule),
 	}
 }
 

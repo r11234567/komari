@@ -29,6 +29,15 @@ func TestTrafficIncidentNotificationUsesASeparateOptInRouteForUsage(t *testing.T
 			t.Errorf("missing %q from %q", want, msg.Message)
 		}
 	}
+	event.Reason = usageTotal15m
+	event.TriggerObserved.TxBytes = 1_200_000_000
+	event.TriggerLimitBytes = 6_000_000_000
+	event.TriggeredAt = timestamppb.New(start.Add(15 * time.Minute))
+	msg = trafficIncidentNotification(node, event)
+	if msg.Kind != messageSender.KindTrafficUsage || !strings.Contains(msg.Message, "Total 6.40 GB · Threshold 6.00 GB (RX + TX / 15 min)") ||
+		strings.Contains(msg.Message, "per direction") {
+		t.Fatal(msg)
+	}
 	event.Reason = "ingress_firewall_drop"
 	msg = trafficIncidentNotification(node, event)
 	if msg.Kind != messageSender.KindTraffic || strings.Contains(msg.Message, event.IngressSources[0].Ip) {
