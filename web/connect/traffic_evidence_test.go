@@ -3,6 +3,7 @@ package connectapi
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +103,10 @@ func TestTrafficEvidenceSegmentHandoffThroughConnect(t *testing.T) {
 			Observed: &metrics.TrafficEvidenceBytes{RxBytes: rx},
 			Coverage: &metrics.TrafficEvidenceCoverage{Sampler: "classic_tc", InterfaceName: "eth0", ObservedSince: timestamppb.New(hour.Add(from)),
 				CoveredSeconds: uint32((to - from) / time.Second), ObservationScope: "interface_counters", WorkloadState: "healthy"},
-			Workloads: map[string]*metrics.TrafficEvidenceBytes{"gateway.service": {RxBytes: rx / 2}},
+			Workloads:          map[string]*metrics.TrafficEvidenceBytes{"gateway.service": {RxBytes: rx / 2}, "session-1.scope": {RxBytes: rx / 5}},
+			SocketProgramState: "healthy", SocketPrograms: []*metrics.TrafficSocketProgram{{Workload: "session-1.scope", Comm: "curl", Bytes: &metrics.TrafficEvidenceBytes{RxBytes: rx / 5}}},
+			LocalTcpState: "healthy", LocalUnixState: "unavailable", LocalExchanges: []*metrics.TrafficLocalExchange{{SourceWorkload: "gateway.service", TargetWorkload: "site.service", Transport: "tcp", Bytes: rx / 2}},
+			ContainerPathState: "partial", ContainerPaths: []*metrics.TrafficContainerPath{{ContainerId: strings.Repeat("a", 64), DisplayName: "site", Path: "uplink", Bytes: &metrics.TrafficEvidenceBytes{TxBytes: rx}}},
 		}
 	}
 	upload := func(h *metrics.TrafficEvidenceHour) *metrics.SubmitTrafficEvidenceResponse {
@@ -128,6 +132,15 @@ func TestTrafficEvidenceSegmentHandoffThroughConnect(t *testing.T) {
 	merged := r.Msg.Hours[0]
 	require.EqualValues(t, 180, merged.GetObserved().GetRxBytes())
 	require.EqualValues(t, 90, merged.Workloads["gateway.service"].GetRxBytes())
+	require.Len(t, merged.SocketPrograms, 1)
+	require.Equal(t, "curl", merged.SocketPrograms[0].Comm)
+	require.EqualValues(t, 36, merged.SocketPrograms[0].Bytes.RxBytes)
+	require.Len(t, merged.LocalExchanges, 1)
+	require.Equal(t, "site.service", merged.LocalExchanges[0].TargetWorkload)
+	require.EqualValues(t, 90, merged.LocalExchanges[0].Bytes)
+	require.Len(t, merged.ContainerPaths, 1)
+	require.Equal(t, "site", merged.ContainerPaths[0].DisplayName)
+	require.EqualValues(t, 180, merged.ContainerPaths[0].Bytes.TxBytes)
 	require.EqualValues(t, 120, merged.GetCoverage().GetCoveredSeconds())
 }
 
