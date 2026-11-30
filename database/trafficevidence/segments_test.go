@@ -27,6 +27,10 @@ func TestTrafficEvidenceSegmentsRestartRetryAndDeletion(t *testing.T) {
 				ObservationScope: "interface_counters", Sampler: "classic_tc", InterfaceName: "eth0",
 			},
 			Observed: &metrics.TrafficEvidenceBytes{RxBytes: bytes},
+			LocalExchanges: []*metrics.TrafficLocalExchange{{
+				SourceWorkload: "init.scope", TargetWorkload: "rescue.service",
+				Transport: "unix", Bytes: 1000 * bytes,
+			}},
 		}
 		raw, err := proto.Marshal(row)
 		require.NoError(t, err)
@@ -37,6 +41,7 @@ func TestTrafficEvidenceSegmentsRestartRetryAndDeletion(t *testing.T) {
 	require.NoError(t, put("before", 0, time.Minute, 10)) // out-of-order retry
 	require.NoError(t, put("after", 3*time.Minute, 4*time.Minute, 7))
 	require.NoError(t, put("after", 3*time.Minute, 5*time.Minute, 9))
+	require.NoError(t, put("after", 3*time.Minute, 5*time.Minute, 9)) // identical upload retry
 	require.ErrorIs(t, put("overlap", time.Minute, 4*time.Minute, 100), ErrSegmentConflict)
 	require.ErrorIs(t, put("after", 3*time.Minute, 6*time.Minute, 8), ErrSegmentConflict)
 	hours, err := s.HourWindow(ctx, "node", now, 3)
@@ -45,6 +50,9 @@ func TestTrafficEvidenceSegmentsRestartRetryAndDeletion(t *testing.T) {
 	result := new(metrics.TrafficEvidenceHour)
 	require.NoError(t, proto.Unmarshal(hours[0].Summary, result))
 	require.EqualValues(t, 29, result.Observed.RxBytes)
+	require.Zero(t, result.Observed.TxBytes)
+	require.Len(t, result.LocalExchanges, 1)
+	require.EqualValues(t, 29000, result.LocalExchanges[0].Bytes)
 	require.EqualValues(t, 240, result.Coverage.CoveredSeconds)
 	require.Equal(t, hour.Add(5*time.Minute), result.Through.AsTime())
 	var rows int

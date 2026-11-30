@@ -4,6 +4,8 @@
 
 ## 开启或撤销
 
+Linux systemd 节点可在「添加节点」的安装命令中勾选「安装时一并准备 QGA 审计」，或在安装/升级参数中加 `--install-qga-audit`。安装器会在同一次真实 SSH 会话中调用下述授权步骤，无需安装后再登录一次。授权仅让本节点的 helper 可用；上报仍使用第 2 步的面板开关。普通升级不会主动授予或恢复已撤销的许可。若已完成安装时授权，直接从第 2 步开始。
+
 1. Linux systemd 节点安装匹配版本的 Agent 和 komari-host，建立受保护的 v2 manifest 和面板信任。先在真实 SSH 终端运行 `sudo komari-host setup-qga-audit --manifest /etc/komari/services/komari-agent.json`，用登录账号完成 PAM 确认。安装的 socket 仅 root 可连；独立服务使用 DynamicUser 和 systemd-journal 组，不授予 Linux capabilities。本机许可绑定服务及节点 UUID，不随救援许可开启。
 2. 在节点特权配置中选择 Linux root，开启「QGA 操作审计」并确认签名配置。在通知路由中为 QGA 选择已实际验证的接收渠道。每节点、每类操作每分钟通知首次请求；不同类分别提醒。通知有节点、观察时间和事件 ID，不附命令行、文件路径或内容。面板 worker 失败后重试；发送成功但写回前故障可能造成重复通知。通知队列保存 7 天。
 3. 用 `systemctl status komari-system-helper.socket` 检查监听，用 `journalctl -u komari-system-helper -u komari-agent` 排查连接。QGA 自身应向 journal 记录 info 级操作。不要把 QGA 的原始日志粘到公共工单。断线重连仅回看最近五分钟；重新启用或 Agent 重启从当前时间开始。

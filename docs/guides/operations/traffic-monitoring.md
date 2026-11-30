@@ -26,3 +26,22 @@
 滚动用量按十进制 RX + TX 严格超过 6 GB 提醒。新节点无需等满 15 分钟，通知标出真实观测起止时间。持续高用量只报一次，回落到 5.4 GB 后才重新布防。用量提醒不保存对端 IP。用量通知按已启用渠道分别补发；已关闭渠道、删除节点或已过保存期的事件不再补发。外部渠道已接收但面板尚未记下成功时发生崩溃，可能重发一次。
 
 采集 helper 继承 Agent 的 cgroup。工作负载探针附着在已有的 cgroup v2 根，才能统计其他服务；不会新建 cgroup，也不会迁移 Nginx 或容器进程。
+
+## 核对异常大的本机交换量
+
+网卡在自然日内的收发量与所选区间的本机流式 socket 写入是独立指标。本机交换不参与套餐扣费。先展开服务对（涉及 init 或 journald 的在「系统通信」中），查看方向、小时和原始字节，再核对同一节点同一小时的 Agent 采集分段。以下命令只读小时文件，不读取异常事件、对端 IP 或凭据：
+
+```sh
+sudo python3 - <<'PY'
+import json
+from pathlib import Path
+root = Path("/var/lib/komari-traffic-monitoring/komari-agent")  # 自定义服务名时修改末段
+for path in sorted(root.glob("segment-*.json")):
+    h = json.loads(path.read_bytes())
+    for e in h.get("local_exchanges", {}).get("rows", []):
+        if (e["from"], e["to"], e["transport"]) == ("init.scope", "komari-agent-rescue.service", "unix"):
+            print(h["hour_utc"], h["through"], h.get("segment_id", ""), e["bytes"])
+PY
+```
+
+同一小时内按不同 segment ID 相加，同一段只取最新修订；注意节点文件时间为 UTC。若节点上已有相同的大数，异常来自采集端；若只在面板出现，核对时区、留存、上报截止和两端是否都保留相同的分段，再比较聚合。旧探针可能把失败的本机写入计为约 4.29 GB，历史摘要无法还原当时的返回值。请从升级后的新小时验证，不要按固定数值回扣或清空数据库。能力报告和小时记录是两条通路：有历史记录不能证明采集器当前在线。
