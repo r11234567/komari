@@ -213,7 +213,7 @@ func (s *privilegedDeliveryService) UpdatePrivilegedDelivery(ctx context.Context
 	if settings.QgaAuditEnabled == nil && snapshot.Desired != nil {
 		qga = snapshot.Desired.Settings.QgaAuditEnabled
 	}
-	if qga && (snapshot.Desired == nil || !snapshot.Desired.Settings.QgaAuditEnabled) && !agent.GetConnectCapabilities(agentID).GetQgaAuditAuthorized() {
+	if qga && (snapshot.Desired == nil || !snapshot.Desired.Settings.QgaAuditEnabled) && !agent.GetConnectCapabilities(agentID).GetQgaAuditAuthorized() && !privilegeddelivery.SupportsQGAInstall(snapshot.State) {
 		return nil, connectError(connect.CodeFailedPrecondition, errors.New("compatible Agent and local QGA audit consent required"))
 	}
 	monitoring := settings.GetTrafficMonitoringEnabled()
@@ -269,7 +269,7 @@ func (s *privilegedDeliveryService) ConfirmPrivilegedDelivery(ctx context.Contex
 	if err := verifyConnectCredential(ctx, req.Msg.GetTwoFactor(), "privileged:confirm", req.Msg.GetAgentId(), fmt.Sprint(req.Msg.GetRevision())); err != nil {
 		return nil, err
 	}
-	revision, err := privilegeddelivery.Confirm(req.Msg.GetAgentId(), req.Msg.GetRevision(), meta.Principal.UserUUID)
+	revision, err := privilegeddelivery.ConfirmWithQGAConsent(dbcore.GetDBInstance(), req.Msg.GetAgentId(), req.Msg.GetRevision(), meta.Principal.UserUUID, agent.GetConnectCapabilities(req.Msg.GetAgentId()).GetQgaAuditAuthorized())
 	if err != nil {
 		failure := connect.NewError(connect.CodeFailedPrecondition, err)
 		if snap, e := privilegeddelivery.GetState(req.Msg.GetAgentId()); e == nil && snap.Desired != nil {

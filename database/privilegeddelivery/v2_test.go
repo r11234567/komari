@@ -348,6 +348,44 @@ func TestV2RootExecutionRequiresFreshLocalOperationForExistingRootAgent(t *testi
 	require.Equal(t, StateAwaitingAgent, restricted.State)
 }
 
+func TestQGAOnDemandRequiresHostAndDaemonConsent(t *testing.T) {
+	db, id := fixtureV2(t)
+	_, err := Negotiate(db, id, "custom.service", "boot-before", 1, []int32{1, 2, 3})
+	require.NoError(t, err)
+	saved, err := SaveWithDB(db, id, Settings{QgaAuditEnabled: true, RequiredPrivilegeMode: 1}, 0, "")
+	require.NoError(t, err)
+	_, err = ConfirmWithDB(db, id, saved.Revision, "admin")
+	require.ErrorContains(t, err, "does not support")
+	_, err = Negotiate(db, id, "custom.service", "boot-before", 1, []int32{1, 2, 3, 5})
+	require.NoError(t, err)
+	r, err := ConfirmWithDB(db, id, saved.Revision, "admin")
+	require.NoError(t, err)
+	require.Equal(t, StateNeedsManualAuthorization, r.State)
+	a, err := Authorization(r)
+	require.NoError(t, err)
+	require.Equal(t, []hostv1.HostAction{hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT}, a.Actions)
+	prepare(t, db, id, r)
+	localSuccess(t, db, id)
+	o := observation(r)
+	o.OperationId = "operation"
+	_, err = Observe(db, id, "premature", o)
+	require.ErrorContains(t, err, "QGA installation requires consent")
+	o.EffectiveCapabilities.QgaAuditAuthorized = true
+	_, err = Observe(db, id, "installed", o)
+	require.NoError(t, err)
+}
+
+func TestQGAPreparedNodeSkipsInstall(t *testing.T) {
+	db, id := fixtureV2(t)
+	_, err := Negotiate(db, id, "custom.service", "boot-before", 1, []int32{1, 2, 3})
+	require.NoError(t, err)
+	s, err := SaveWithDB(db, id, Settings{QgaAuditEnabled: true, RequiredPrivilegeMode: 1}, 0, "")
+	require.NoError(t, err)
+	r, err := ConfirmWithQGAConsent(db, id, s.Revision, "admin", true)
+	require.NoError(t, err)
+	require.Equal(t, StateAwaitingAgent, r.State)
+}
+
 func TestV2HelperInstallDoesNotPromoteOrdinaryAgent(t *testing.T) {
 	db, id := fixtureV2(t)
 	_, r := saveConfirm(t, db, id, Settings{RescueHelperEnabled: true, RequiredPrivilegeMode: 2})
