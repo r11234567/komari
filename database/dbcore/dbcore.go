@@ -366,6 +366,7 @@ func doInitialize() error {
 		&models.RescueEvent{},
 		&models.ClientPrivilegedRevision{},
 		&models.ClientPrivilegedState{},
+		&models.QGAOperation{},
 		&models.ClientHostOperation{},
 		&models.ClientPrivilegedReceipt{},
 		&models.ClientConfigBaseline{},

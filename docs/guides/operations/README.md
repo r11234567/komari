@@ -1,5 +1,6 @@
 # 操作指南
 
+- [QGA 操作审计和本地证据导入](qga-audit.md)：节点授权、通知边界、回执与完整文件恢复。
 - [流量监测](traffic-monitoring.md)：当前小时、采集覆盖、异常快照和留存。
 - [流量账本](traffic-accounting.md)：月度计费、套餐和校准。
 - [历史 CSV 导出](history-export.md)：独立 Worker、配额与恢复。

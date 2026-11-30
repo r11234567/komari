@@ -236,6 +236,7 @@ func TestV2HashVectors(t *testing.T) {
 		Mode                     int32  `json:"required_privilege_mode"`
 		RootExecutionAllowed     bool   `json:"root_execution_allowed"`
 		TrafficMonitoringEnabled bool   `json:"traffic_monitoring_enabled"`
+		QgaAuditEnabled          bool   `json:"qga_audit_enabled"`
 		Hash                     string `json:"sha256"`
 	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
@@ -249,6 +250,7 @@ func TestV2HashVectors(t *testing.T) {
 			RequiredPrivilegeMode:    v.Mode,
 			RootExecutionAllowed:     v.RootExecutionAllowed,
 			TrafficMonitoringEnabled: v.TrafficMonitoringEnabled,
+			QgaAuditEnabled:          v.QgaAuditEnabled,
 		}))
 	}
 }

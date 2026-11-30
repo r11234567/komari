@@ -53,6 +53,7 @@ var Kinds = []string{
 	KindLoad,
 	KindTraffic,
 	KindTrafficUsage,
+	"qga",
 	KindExpire,
 	KindRenew,
 	KindLogin,
