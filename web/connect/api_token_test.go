@@ -3,6 +3,7 @@ package connectapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -85,6 +86,43 @@ func TestApiTokenManagementRejectsNoninteractivePrincipals(t *testing.T) {
 		_, err = service.DisableLegacyApiKey(ctx, connect.NewRequest(&adminv1.DisableLegacyApiKeyRequest{}))
 		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	}
+}
+
+func TestApiTokenListCountsOnlyUnrevokedBeforePagination(t *testing.T) {
+	ctx, owner, _ := actionFixture(t)
+	db := dbcore.GetDBInstance()
+	t.Cleanup(func() { db.Where("owner_uuid = ?", owner).Delete(&models.APIToken{}) })
+	now := time.Now().UTC()
+	var rows []models.APIToken
+	for i := 0; i < 2*apitokens.PageSize+1; i++ {
+		row := models.APIToken{ID: fmt.Sprintf("%s%03d", owner[:30], i), OwnerUUID: owner, Name: "fixture", CreatedAt: now.Add(time.Duration(i) * time.Second), ExpiresAt: now.Add(-time.Hour)}
+		if i%2 == 1 {
+			row.RevokedAt = &now
+		}
+		rows = append(rows, row)
+	}
+	require.NoError(t, db.Create(&rows).Error)
+	service := &apiTokenService{}
+	first, err := service.ListApiTokens(ctx, connect.NewRequest(&adminv1.ListApiTokensRequest{Page: 1}))
+	require.NoError(t, err)
+	require.EqualValues(t, apitokens.PageSize+1, first.Msg.Total)
+	require.Len(t, first.Msg.Tokens, apitokens.PageSize)
+	for _, token := range first.Msg.Tokens {
+		require.Nil(t, token.RevokedAt)
+	}
+	second, err := service.ListApiTokens(ctx, connect.NewRequest(&adminv1.ListApiTokensRequest{Page: 2}))
+	require.NoError(t, err)
+	require.Len(t, second.Msg.Tokens, 1)
+	require.Equal(t, rows[0].ID, second.Msg.Tokens[0].Id)
+	_, err = service.RevokeApiToken(ctx, connect.NewRequest(&adminv1.RevokeApiTokenRequest{Id: rows[0].ID}))
+	require.NoError(t, err)
+	second, err = service.ListApiTokens(ctx, connect.NewRequest(&adminv1.ListApiTokensRequest{Page: 2}))
+	require.NoError(t, err)
+	require.EqualValues(t, apitokens.PageSize, second.Msg.Total)
+	require.Empty(t, second.Msg.Tokens)
+	var deleted models.APIToken
+	require.NoError(t, db.First(&deleted, "id = ?", rows[0].ID).Error)
+	require.NotNil(t, deleted.RevokedAt)
 }
 
 func TestApiTokenHTTPResourceScopeAndRevocationCannotFallBackToCookie(t *testing.T) {

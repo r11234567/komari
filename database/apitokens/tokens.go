@@ -216,7 +216,7 @@ func List(ctx context.Context, owner string, page int) ([]models.APIToken, int64
 	if page < 1 {
 		page = 1
 	}
-	db := dbcore.GetDBInstance().WithContext(ctx).Model(&models.APIToken{}).Where("owner_uuid = ?", owner)
+	db := dbcore.GetDBInstance().WithContext(ctx).Model(&models.APIToken{}).Where("owner_uuid = ? AND revoked_at IS NULL", owner)
 	var count int64
 	if err := db.Count(&count).Error; err != nil {
 		return nil, 0, err

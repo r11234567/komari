@@ -16,7 +16,7 @@ import (
 func Generate2FA(c *gin.Context) {
 	secret, img, err := accounts.Generate2Fa()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to generate 2FA: "+err.Error())
+		api.RespondError(c, 500, "Failed to generate TOTP: "+err.Error())
 		return
 	}
 	security.SetStrictSensitiveCookie(c, security.TwoFactorSecretCookieName, secret, 1800)
@@ -31,7 +31,7 @@ func Enable2FA(c *gin.Context) {
 	secret, _ := c.Cookie(security.TwoFactorSecretCookieName)
 	code := c.Query("code")
 	if secret == "" || userUUID == "" || code == "" {
-		api.RespondError(c, 400, "2FA secret or code not provided")
+		api.RespondError(c, 400, "TOTP secret or code not provided")
 		return
 	}
 	user, err := accounts.GetUserByUUID(userUUID)
@@ -40,7 +40,7 @@ func Enable2FA(c *gin.Context) {
 		return
 	}
 	if !totp.Validate(code, secret) {
-		api.RespondError(c, 400, "Invalid 2FA code")
+		api.RespondError(c, 400, "Invalid TOTP code")
 		return
 	}
 	hasFactor, err := credentialaction.HasSecondFactor(c.Request.Context(), userUUID)
@@ -56,19 +56,19 @@ func Enable2FA(c *gin.Context) {
 	}
 	err = accounts.Enable2Fa(userUUID, secret)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to enable 2FA: "+err.Error())
+		api.RespondError(c, 500, "Failed to enable TOTP: "+err.Error())
 		return
 	}
 	security.ClearCookie(c, security.TwoFactorSecretCookieName, security.LegacyTwoFactorSecretCookieName)
 
-	api.RespondSuccess(c, "2FA enabled successfully")
+	api.RespondSuccess(c, "TOTP enabled successfully")
 }
 
 func Disable2FA(c *gin.Context) {
 	uuid, _ := c.Get("uuid")
 	err := accounts.Disable2Fa(uuid.(string))
 	if err != nil {
-		api.RespondError(c, 500, "Failed to disable 2FA: "+err.Error())
+		api.RespondError(c, 500, "Failed to disable TOTP: "+err.Error())
 		return
 	}
 	api.RespondSuccess(c, "")
