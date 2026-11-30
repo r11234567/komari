@@ -108,7 +108,7 @@ func InitializeBaseline(db *gorm.DB, r *configv1.InitializeNodeConfigRequest, pr
 		if r.Privileged.GetRootExecutionAllowed() {
 			return errors.New("first-install baseline cannot authorize root execution")
 		}
-		if r.Privileged.GetTrafficMonitoringEnabled() {
+		if r.Privileged.GetTrafficMonitoringEnabled() || r.Privileged.GetQgaAuditEnabled() {
 			return errors.New("first-install baseline cannot enable traffic monitoring")
 		}
 		s := Settings{RemoteControlEnabled: r.Privileged.GetRemoteControlEnabled(), WebSSHEnabled: r.Privileged.GetWebsshEnabled(), ExecutionEnabled: r.Privileged.GetExecutionEnabled(), EnableGPU: r.Privileged.GetEnableGpu(), RequiredPrivilegeMode: int32(r.Privileged.RequiredPrivilegeMode)}

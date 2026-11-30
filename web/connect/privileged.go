@@ -209,6 +209,13 @@ func (s *privilegedDeliveryService) UpdatePrivilegedDelivery(ctx context.Context
 	if snapshot.State.ProtocolVersion != 2 {
 		return nil, connectError(connect.CodeFailedPrecondition, errors.New("agent must negotiate privileged_delivery_v2"))
 	}
+	qga := settings.GetQgaAuditEnabled()
+	if settings.QgaAuditEnabled == nil && snapshot.Desired != nil {
+		qga = snapshot.Desired.Settings.QgaAuditEnabled
+	}
+	if qga && (snapshot.Desired == nil || !snapshot.Desired.Settings.QgaAuditEnabled) && !agent.GetConnectCapabilities(agentID).GetQgaAuditAuthorized() {
+		return nil, connectError(connect.CodeFailedPrecondition, errors.New("compatible Agent and local QGA audit consent required"))
+	}
 	monitoring := settings.GetTrafficMonitoringEnabled()
 	if settings.TrafficMonitoringEnabled == nil && snapshot.Desired != nil {
 		monitoring = snapshot.Desired.Settings.TrafficMonitoringEnabled
@@ -222,6 +229,7 @@ func (s *privilegedDeliveryService) UpdatePrivilegedDelivery(ctx context.Context
 		ExecutionEnabled:         settings.GetExecutionEnabled(),
 		RootExecutionAllowed:     settings.GetRootExecutionAllowed(),
 		TrafficMonitoringEnabled: monitoring,
+		QgaAuditEnabled:          qga,
 		EnableGPU:                settings.GetEnableGpu(),
 		RescueHelperEnabled:      settings.GetRescueHelperEnabled(),
 		RequiredPrivilegeMode:    int32(settings.GetRequiredPrivilegeMode()),
@@ -444,6 +452,9 @@ func privilegedRevisionToProto(revision privilegeddelivery.Revision) *configv1.P
 	if revision.Settings.TrafficMonitoringEnabled {
 		result.Privileged.TrafficMonitoringEnabled = &revision.Settings.TrafficMonitoringEnabled
 	}
+	if revision.Settings.QgaAuditEnabled {
+		result.Privileged.QgaAuditEnabled = &revision.Settings.QgaAuditEnabled
+	}
 	// The manual task travels only while it can still be redeemed. Sending a
 	// spent or expired nonce would invite an Agent to attempt an upgrade that
 	// cannot succeed.
@@ -491,6 +502,7 @@ func (s *privilegedDeliveryService) GetNodeConfigState(ctx context.Context, req 
 		return nil, connectError(connect.CodeNotFound, err)
 	}
 	out := &configv1.GetNodeConfigStateResponse{AppliedRevision: snapshot.State.AppliedRevision, UpdateSequence: snapshot.State.UpdateSequence, ProtocolVersion: snapshot.State.ProtocolVersion}
+	out.QgaAuditAuthorized = agent.GetConnectCapabilities(req.Msg.GetAgentId()).GetQgaAuditAuthorized()
 	out.TrafficMonitoringSupported = supportsTrafficMonitoring(req.Msg.GetAgentId())
 	out.HostOperation = snapshot.Operation
 	var actions []int32

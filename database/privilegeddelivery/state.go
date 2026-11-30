@@ -36,6 +36,9 @@ func settingsHash(s Settings) string {
 	if s.TrafficMonitoringEnabled {
 		b = append(b, "\x00traffic_monitoring_enabled\x01"...)
 	}
+	if s.QgaAuditEnabled {
+		b = append(b, "\x00qga_audit_enabled\x01"...)
+	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }

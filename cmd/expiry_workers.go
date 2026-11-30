@@ -9,6 +9,7 @@ import (
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/trafficevidence"
+	"github.com/komari-monitor/komari/internal/qgaalerts"
 	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	logger "github.com/komari-monitor/komari/utils/log"
 	connectapi "github.com/komari-monitor/komari/web/connect"
@@ -21,6 +22,9 @@ import (
 func (a *App) startExpiryWorkers() {
 	ctx := a.serverCtx
 	var workers sync.WaitGroup
+	workers.Go(func() {
+		qgaalerts.Run(ctx, dbcore.GetDBInstance(), func(e error) { logger.Warnf("server", "QGA notification worker: %v", e) })
+	})
 	start := func(interval time.Duration, immediate bool, run func(context.Context, time.Time)) {
 		workers.Go(func() { runExpiryWorker(ctx, interval, immediate, run) })
 	}

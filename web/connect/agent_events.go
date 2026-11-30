@@ -3,6 +3,10 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"github.com/komari-monitor/komari/database/dbcore"
+	"github.com/komari-monitor/komari/database/privilegeddelivery"
+	"github.com/komari-monitor/komari/internal/qgaalerts"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -19,6 +23,22 @@ func (s *agentEventService) PublishEvent(ctx context.Context, req *connect.Reque
 	agentID, err := requireAgent(rpc.MetaFromContext(ctx), req.Msg.GetEvent().GetAgentId())
 	if err != nil {
 		return nil, err
+	}
+	if event := req.Msg.GetEvent(); event.GetType() == agentv1.AgentEventType_AGENT_EVENT_TYPE_QGA_OPERATION {
+		if len(event.GetMetadata()) != 0 || event.GetOccurredAt() == nil || !event.GetOccurredAt().IsValid() {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("invalid QGA event"))
+		}
+		state, e := privilegeddelivery.GetState(agentID)
+		if e != nil {
+			return nil, connectError(connect.CodeUnavailable, e)
+		}
+		if state.Applied == nil || !state.Applied.Settings.QgaAuditEnabled || state.Desired == nil || !state.Desired.Settings.QgaAuditEnabled {
+			return nil, connectError(connect.CodePermissionDenied, errors.New("QGA auditing is disabled"))
+		}
+		if e = qgaalerts.Enqueue(ctx, dbcore.GetDBInstance(), agentID, event.EventId, event.Message, event.OccurredAt.AsTime(), time.Now().UTC()); e != nil {
+			return nil, connectError(connect.CodeFailedPrecondition, e)
+		}
+		return connect.NewResponse(&agentv1.PublishEventResponse{Accepted: true, EventId: event.EventId}), nil
 	}
 	eventID, err := agentevents.Publish(agentID, req.Msg.Event)
 	if err != nil {
