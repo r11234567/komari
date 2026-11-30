@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +21,45 @@ import (
 
 const maxArchiveRecords = 4096
 
-var putMu sync.Mutex
+// Bound expensive signing/compression separately from the short publication lock.
+var writers = make(chan struct{}, 8)
+var quotaMu sync.Mutex
+var nodeBudget = map[[16]byte]*quota{}
+
+type quota struct {
+	active bool
+	tokens float64
+	last   time.Time
+}
+
+func admit(node [16]byte) (func(), bool) {
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	now := time.Now()
+	for id, b := range nodeBudget {
+		if !b.active && now.Sub(b.last) > time.Minute {
+			delete(nodeBudget, id)
+		}
+	}
+	b := nodeBudget[node]
+	if b == nil {
+		if len(nodeBudget) >= 1024 {
+			return nil, false
+		}
+		b = &quota{tokens: 300, last: now}
+		nodeBudget[node] = b
+	}
+	b.tokens = min(300, b.tokens+now.Sub(b.last).Seconds()*16)
+	b.last = now
+	if b.active || b.tokens < 1 {
+		return nil, false
+	}
+	b.active = true
+	b.tokens--
+	return func() { quotaMu.Lock(); b.active = false; quotaMu.Unlock() }, true
+}
+
+var ErrBusy = errors.New("archive writer busy; retry")
 var ErrFull = errors.New("private evidence archive capacity reached")
 var (
 	ErrIdentity = errors.New("diagnostic envelope does not match the authenticated node")
@@ -75,22 +114,30 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 		return diagnostics.Receipt{}, ErrIdentity
 	}
 	name := recordName(header)
-	putMu.Lock()
-	defer putMu.Unlock()
-	if _, err := a.dir.Stat(name); errors.Is(err, os.ErrNotExist) {
-		dir, e := a.dir.Open(".")
-		if e != nil {
-			return diagnostics.Receipt{}, e
+	end, ok := admit(node)
+	if !ok {
+		return diagnostics.Receipt{}, ErrBusy
+	}
+	defer end()
+	select {
+	case writers <- struct{}{}:
+		defer func() { <-writers }()
+	default:
+		return diagnostics.Receipt{}, ErrBusy
+	}
+	if _, err := a.dir.Stat(name); err == nil {
+		old, receipt, err := a.Read(header)
+		if err != nil {
+			return diagnostics.Receipt{}, err
 		}
-		files, e := dir.ReadDir(maxArchiveRecords + 1)
-		dir.Close()
-		if e != nil && !errors.Is(e, io.EOF) {
-			return diagnostics.Receipt{}, e
+		if !bytes.Equal(old, envelope) {
+			return diagnostics.Receipt{}, ErrConflict
 		}
-		if len(files) >= maxArchiveRecords {
-			return diagnostics.Receipt{}, ErrFull
+		if err := a.syncDir(); err != nil {
+			return diagnostics.Receipt{}, err
 		}
-	} else if err != nil {
+		return receipt, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return diagnostics.Receipt{}, err
 	}
 	var random [16]byte
@@ -103,15 +150,20 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 		return diagnostics.Receipt{}, err
 	}
 	defer a.dir.Remove(stage)
+	if err := tryWorkLock(file, true); err != nil {
+		file.Close()
+		return diagnostics.Receipt{}, err
+	}
+	defer file.Close()
 	receipt, err := diagnostics.SignReceipt(a.signing, envelope, time.Now())
 	if err != nil {
 		_ = file.Close()
 		return diagnostics.Receipt{}, err
 	}
-	if err = errors.Join(writeBundle(file, header, receipt, envelope), file.Sync(), file.Close()); err != nil {
+	if err = errors.Join(writeBundle(file, header, receipt, envelope), file.Sync()); err != nil {
 		return diagnostics.Receipt{}, err
 	}
-	if err := a.dir.Link(stage, name); errors.Is(err, os.ErrExist) {
+	if err := a.publish(stage, name); errors.Is(err, os.ErrExist) {
 		old, previous, err := a.Read(header)
 		if err != nil {
 			return diagnostics.Receipt{}, err
@@ -123,14 +175,107 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 	} else if err != nil {
 		return diagnostics.Receipt{}, err
 	}
-	dir, err := a.dir.Open(".")
-	if err != nil {
-		return diagnostics.Receipt{}, err
-	}
-	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+	if err := a.syncDir(); err != nil {
 		return diagnostics.Receipt{}, err
 	}
 	return receipt, nil
+}
+
+func (a *Archive) syncDir() error {
+	d, err := a.dir.Open(".")
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+func (a *Archive) entries(visit func(os.DirEntry) error) error {
+	dir, err := a.dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for {
+		entries, err := dir.ReadDir(128)
+		for _, entry := range entries {
+			if entry.Type().IsRegular() && len(entry.Name()) == 42 && strings.HasPrefix(entry.Name(), ".incoming-") {
+				a.cleanStage(entry)
+			}
+			if entry.Type().IsRegular() && ValidName(entry.Name()) {
+				if e := visit(entry); e != nil {
+					return e
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// A matching name and age alone do not prove that an upload has stopped.
+func (a *Archive) cleanStage(entry os.DirEntry) {
+	name := entry.Name()
+	if _, err := hex.DecodeString(name[10:]); err != nil {
+		return
+	}
+	info, err := entry.Info()
+	if err != nil || time.Since(info.ModTime()) < 24*time.Hour {
+		return
+	}
+	f, err := a.dir.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if tryWorkLock(f, true) != nil {
+		return
+	}
+	defer unlockWork(f)
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(current, info) || time.Since(current.ModTime()) < 24*time.Hour {
+		return
+	}
+	_ = a.dir.Remove(name)
+}
+
+func (a *Archive) publish(stage, name string) error {
+	// Cross-process serialization covers only the quota check and hard link.
+	guard, err := a.dir.OpenFile(".publish.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
+	if err := tryWorkLock(guard, true); err != nil {
+		if workLockBusy(err) {
+			return ErrBusy
+		}
+		return err
+	}
+	defer unlockWork(guard)
+	if _, err := a.dir.Stat(name); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	total, local := 0, 0
+	err = a.entries(func(entry os.DirEntry) error {
+		total++
+		if strings.HasPrefix(entry.Name(), name[:33]) {
+			local++
+		}
+		if total >= maxArchiveRecords || local >= maxArchiveRecords/4 {
+			return ErrFull
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return a.dir.Link(stage, name)
 }
 
 func (a *Archive) Read(header diagnostics.Header) ([]byte, diagnostics.Receipt, error) {
@@ -147,28 +292,26 @@ func (a *Archive) Read(header diagnostics.Header) ([]byte, diagnostics.Receipt, 
 }
 
 func (a *Archive) List() ([]Entry, error) {
-	directory, err := a.dir.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer directory.Close()
-	files, err := directory.ReadDir(maxArchiveRecords + 2)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	if len(files) > maxArchiveRecords+1 {
-		return nil, errors.New("diagnostic archive exceeds browse limit")
-	}
-	result := make([]Entry, 0, len(files))
-	for _, file := range files {
-		if !file.Type().IsRegular() || !ValidName(file.Name()) {
-			continue
-		}
+	result := make([]Entry, 0)
+	err := a.entries(func(file os.DirEntry) error {
 		info, err := file.Info()
-		if err != nil || info.Size() > MaxBundleSize {
-			continue
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Size() > MaxBundleSize {
+			return nil
+		}
+		if len(result) >= maxArchiveRecords {
+			return ErrFull
 		}
 		result = append(result, Entry{Name: file.Name(), Size: info.Size(), StoredAt: info.ModTime().UTC()})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(result, func(a, b Entry) int { return b.StoredAt.Compare(a.StoredAt) })
 	return result, nil

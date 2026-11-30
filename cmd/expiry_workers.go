@@ -29,6 +29,7 @@ func (a *App) startExpiryWorkers() {
 		workers.Go(func() { runExpiryWorker(ctx, interval, immediate, run) })
 	}
 
+	start(2*time.Second, true, connectapi.DispatchTrafficNotifications)
 	start(time.Second, false, func(ctx context.Context, _ time.Time) {
 		workspace.Default.SweepContext(ctx)
 	})

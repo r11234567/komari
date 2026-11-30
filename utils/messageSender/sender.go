@@ -244,6 +244,44 @@ func deliverPrepared(event models.EventMessage, channels []string, template stri
 	return nil
 }
 
+// EventChannels snapshots the enabled routes when a durable event is accepted.
+func eventRoute(kind string) ([]string, string, time.Duration, error) {
+	cfg, tmpl, err := notificationDeliverySettings()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if enabled, _ := cfg[config.NotificationEnabledKey].(bool); !enabled {
+		return nil, "", 0, nil
+	}
+	channels, err := channelsForKind(kind)
+	var delay time.Duration
+	if on, window := digestFrom(cfg); on && digestibleKind(kind) {
+		delay = window
+	}
+	return channels, tmpl, delay, err
+}
+
+// TrafficDeliveryRoute preserves the security digest delay; usage crossings are immediate.
+// Each traffic message already includes a node, timestamp and trigger window.
+func TrafficDeliveryRoute(kind string) ([]string, time.Duration, error) {
+	channels, _, delay, err := eventRoute(kind)
+	return channels, delay, err
+}
+
+// SendRoutedChannel rechecks the current switches, so a pending retry cannot undo a mute.
+func SendRoutedChannel(event models.EventMessage, channel string) error {
+	channels, tmpl, _, err := eventRoute(event.Kind)
+	if err != nil {
+		return err
+	}
+	for _, name := range channels {
+		if name == channel {
+			return deliverPrepared(event, []string{name}, tmpl)
+		}
+	}
+	return nil
+}
+
 // SendTestEventTo delivers a manual test to one channel.
 // The master notification switch and the route table do not apply.
 func SendTestEventTo(name string, event models.EventMessage) error {

@@ -90,9 +90,37 @@ func combineHourRows(rows []CurrentHour) ([]CurrentHour, error) {
 			if rows[j].Received.After(group.Received) {
 				group.Received = rows[j].Received
 			}
+			// Accumulate each bounded segment before ranking: a recurring small
+			// entry may be a top consumer over the whole hour.
+			merged.SocketPrograms = append(merged.SocketPrograms, part.SocketPrograms...)
+			merged.LocalExchanges = append(merged.LocalExchanges, part.LocalExchanges...)
+			merged.ContainerPaths = append(merged.ContainerPaths, part.ContainerPaths...)
+			if part.OtherSocketPrograms != nil {
+				merged.OtherSocketPrograms = addCounts(merged.OtherSocketPrograms, part.OtherSocketPrograms)
+			}
+			if part.OtherContainerPaths != nil {
+				merged.OtherContainerPaths = addCounts(merged.OtherContainerPaths, part.OtherContainerPaths)
+			}
+			merged.OtherLocalExchangeBytes = addOctets(merged.OtherLocalExchangeBytes, part.OtherLocalExchangeBytes)
+			if merged.SocketProgramState != part.SocketProgramState {
+				merged.SocketProgramState = "partial"
+			}
+			if merged.LocalTcpState != part.LocalTcpState {
+				merged.LocalTcpState = "partial"
+			}
+			if merged.LocalUnixState != part.LocalUnixState {
+				merged.LocalUnixState = "partial"
+			}
+			if merged.ContainerPathState != part.ContainerPathState {
+				merged.ContainerPathState = "partial"
+			}
 			mergeHour(merged, part)
 		}
 		if j-i > 1 {
+			states := &metrics.TrafficEvidenceHour{SocketProgramState: merged.SocketProgramState, LocalTcpState: merged.LocalTcpState, LocalUnixState: merged.LocalUnixState, ContainerPathState: merged.ContainerPathState}
+			mergePrograms(merged, states)
+			mergeContainers(merged, states)
+			mergeExchanges(merged, states)
 			merged.SegmentId = ""
 			body, err := proto.Marshal(merged)
 			if err != nil {
@@ -112,9 +140,6 @@ func mergeHour(dst, src *metrics.TrafficEvidenceHour) {
 	dst.Services = addCounterMaps(dst.Services, src.Services)
 	dst.AttributedServices = addCounterMaps(dst.AttributedServices, src.AttributedServices)
 	dst.Workloads = addCounterMaps(dst.Workloads, src.Workloads)
-	mergePrograms(dst, src)
-	mergeExchanges(dst, src)
-	mergeContainers(dst, src)
 	dst.Partial = dst.Partial || src.Partial
 	a, b := dst.Coverage, src.Coverage
 	if a == nil || b == nil {

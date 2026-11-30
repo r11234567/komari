@@ -13,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -50,6 +51,8 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 	defer archive.Close()
 	receipt, err := archive.Put(identity, request.Msg.GetValue())
 	switch {
+	case errors.Is(err, diagnosticrecords.ErrBusy):
+		return nil, connectError(connect.CodeUnavailable, err)
 	case errors.Is(err, diagnosticrecords.ErrFull):
 		return nil, connectError(connect.CodeResourceExhausted, err)
 	case errors.Is(err, diagnostics.ErrEnvelope):
@@ -85,7 +88,8 @@ func requireDiagnosticAdmin(ctx context.Context) error {
 	return nil
 }
 
-func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesValue]) (*connect.Response[wrapperspb.BytesValue], error) {
+func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesValue]) (reply *connect.Response[wrapperspb.BytesValue], result error) {
+	defer func() { auditArchiveAccess(ctx, "list", "", result) }()
 	if err := requireDiagnosticAdmin(ctx); err != nil {
 		return nil, err
 	}
@@ -108,11 +112,12 @@ func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesV
 	return diagnosticReply(encoded), nil
 }
 
-func downloadSealedRecord(ctx context.Context, request *connect.Request[wrapperspb.BytesValue]) (*connect.Response[wrapperspb.BytesValue], error) {
+func downloadSealedRecord(ctx context.Context, request *connect.Request[wrapperspb.BytesValue]) (reply *connect.Response[wrapperspb.BytesValue], result error) {
+	name := string(request.Msg.GetValue())
+	defer func() { auditArchiveAccess(ctx, "export", name, result) }()
 	if err := requireDiagnosticAdmin(ctx); err != nil {
 		return nil, err
 	}
-	name := string(request.Msg.GetValue())
 	if !diagnosticrecords.ValidName(name) {
 		return nil, connectError(connect.CodeInvalidArgument, nil)
 	}
@@ -137,6 +142,21 @@ func downloadSealedRecord(ctx context.Context, request *connect.Request[wrappers
 	return diagnosticReply(data), nil
 }
 
+func auditArchiveAccess(ctx context.Context, action, name string, result error) {
+	who := "unauthenticated"
+	if m := rpc.MetaFromContext(ctx); m != nil && m.UserUUID != "" {
+		who = m.UserUUID
+	}
+	status := "success"
+	if result != nil {
+		status = connect.CodeOf(result).String()
+	}
+	if diagnosticrecords.ValidName(name) {
+		status += " " + name
+	}
+	auditlog.EventLog("info", "Diagnostic archive "+action+" by "+who+": "+status)
+}
+
 func diagnosticReply(data []byte) *connect.Response[wrapperspb.BytesValue] {
 	reply := connect.NewResponse(wrapperspb.Bytes(data))
 	reply.Header().Set("Cache-Control", "no-store")
@@ -150,7 +170,7 @@ func diagnosticSigningKey(path string) (ed25519.PrivateKey, error) {
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if err != nil || !info.Mode().IsRegular() || (info.Mode().Perm() != 0o600 && info.Mode().Perm() != 0o400) {
 		return nil, diagnostics.ErrReceipt
 	}
 	key, err := io.ReadAll(io.LimitReader(file, ed25519.PrivateKeySize+1))

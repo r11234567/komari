@@ -45,10 +45,10 @@ func TestUsageAlertDeliveredOnceThroughJavascript(t *testing.T) {
 	require.NoError(t, config.SetMany(map[string]any{config.NotificationEnabledKey: true, config.NotificationDigestEnabledKey: true, config.NotificationRoutesKey: map[string][]string{messageSender.KindTrafficUsage: {javascript.ChannelID}}, config.NotificationRoutesMigratedKey: true}))
 	end := time.Now().UTC().Add(-time.Minute)
 	now := timestamppb.New(end)
-	start := timestamppb.New(end.Add(-15 * time.Minute))
+	start := timestamppb.New(end.Add(-5 * time.Minute))
 	counts := &metrics.TrafficEvidenceBytes{RxBytes: 3_500_000_000, TxBytes: 2_800_000_000}
 	event := &metrics.TrafficEvidenceIncident{Id: uuid.NewString(), Reason: usageTotal15m, InterfaceName: "eth0", Sampler: "interface_counters",
-		Start: start, TriggerStart: start, End: now, TriggeredAt: now, Observed: counts, TriggerObserved: counts, Complete: true,
+		Start: start, TriggerStart: start, End: now, TriggeredAt: now, Observed: counts, TriggerObserved: counts, Complete: true, Partial: true,
 		TriggerLimitBytes: 6_000_000_000, PeerScope: metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE}
 	agent := metricsconnect.NewMetricsServiceClient(newDPoPTestClient(testAccessToken, testAgentPrivKey), testServer.URL)
 	send := func() error {
@@ -58,9 +58,14 @@ func TestUsageAlertDeliveredOnceThroughJavascript(t *testing.T) {
 	counts.TxBytes = 2_500_000_000
 	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(send()))
 	counts.TxBytes = 2_800_000_000
+	event.Partial = false
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(send()))
+	event.Partial = true
 	for range 2 {
 		require.NoError(t, send())
 	}
+	DispatchTrafficNotifications(t.Context(), time.Now())
+	DispatchTrafficNotifications(t.Context(), time.Now())
 	b, err := os.ReadFile(filepath.Join(dir, "receipt"))
 	require.NoError(t, err)
 	require.Contains(t, string(b), "Total 6.30 GB")

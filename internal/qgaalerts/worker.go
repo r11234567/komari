@@ -21,7 +21,7 @@ func Enqueue(ctx context.Context, db *gorm.DB, node, id, op string, observed, no
 	if u, e := uuid.Parse(id); e != nil || u.String() != id {
 		return errors.New("invalid event ID")
 	}
-	if (op != "exec_requested" && op != "file_open_requested") || observed.Before(now.Add(-10*time.Minute)) || observed.After(now.Add(time.Minute)) {
+	if (op != "exec_requested" && op != "file_open_requested" && op != "coverage_limited" && op != "helper_unavailable") || observed.Before(now.Add(-10*time.Minute)) || observed.After(now.Add(time.Minute)) {
 		return errors.New("invalid operation or time")
 	}
 	row := models.QGAOperation{Node: node, ID: id, Operation: op, Minute: observed.Unix() / 60, ObservedAt: observed, ReceivedAt: now, NextAttempt: now}
@@ -57,7 +57,16 @@ func Dispatch(ctx context.Context, db *gorm.DB, now time.Time, send func(models.
 			if r.Operation == "file_open_requested" {
 				verb = "requested opening a file"
 			}
-			err = send(models.EventMessage{Kind: "qga", Event: "QGA operation observed", Emoji: "⚠️", Clients: []models.Client{n}, Time: r.ObservedAt, Message: fmt.Sprintf("%s (%s): QGA %s · %s UTC · event %s (first report of this operation per minute)", n.Name, r.Node, verb, r.ObservedAt.UTC().Format(time.DateTime), r.ID)})
+			event := models.EventMessage{Kind: "qga", Event: "QGA operation observed", Emoji: "⚠️", Clients: []models.Client{n}, Time: r.ObservedAt, Message: fmt.Sprintf("%s (%s): QGA %s · %s UTC · event %s (first report of this operation per minute)", n.Name, r.Node, verb, r.ObservedAt.UTC().Format(time.DateTime), r.ID)}
+			if r.Operation == "coverage_limited" || r.Operation == "helper_unavailable" {
+				event.Event = "QGA audit coverage limited"
+				reason := "A journal entry could not be classified"
+				if r.Operation == "helper_unavailable" {
+					reason = "The local audit helper or journal connection is unavailable"
+				}
+				event.Message = fmt.Sprintf("%s (%s): %s · %s UTC. This is a collector health report.", n.Name, r.Node, reason, r.ObservedAt.UTC().Format(time.DateTime))
+			}
+			err = send(event)
 		}
 		changes := map[string]any{"completed": true}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {

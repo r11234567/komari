@@ -129,6 +129,12 @@ func Open(path string) (*Store, error) {
 			reader TEXT NOT NULL, agent_id TEXT NOT NULL, record_id TEXT NOT NULL,
 			PRIMARY KEY (reader, agent_id, record_id)
 		);
+		CREATE TABLE IF NOT EXISTS traffic_delivery(
+		agent TEXT NOT NULL, event TEXT NOT NULL, channel TEXT NOT NULL, due INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY(agent,event,channel));
+		CREATE INDEX IF NOT EXISTS delivery_due ON traffic_delivery(due);
+		CREATE TRIGGER IF NOT EXISTS evidence_delivery_cleanup AFTER DELETE ON evidence WHEN OLD.kind='incident'
+		BEGIN DELETE FROM traffic_delivery WHERE agent=OLD.agent_id AND event=OLD.record_id; END;
 		CREATE TABLE IF NOT EXISTS evidence_deleted_agents (agent_id TEXT PRIMARY KEY);
 	`); err != nil {
 		db.Close()
@@ -212,6 +218,18 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('evidence') WHERE name='usage_class'").Scan(&current); err != nil {
+		return err
+	}
+	if current == 0 {
+		if _, err := tx.Exec("ALTER TABLE evidence ADD COLUMN usage_class INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		// Existing records stay in the protected legacy class until expiry.
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS evidence_class ON evidence(agent_id,kind,usage_class,revision DESC,record_id)"); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS evidence_triggers ON evidence (kind, triggered_at, agent_id)"); err != nil {
 		return err
 	}
@@ -281,16 +299,20 @@ func (s *Store) SetRetention(ctx context.Context, r, expected Retention, now tim
 }
 
 func (s *Store) Put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool) error {
-	return s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, nil)
+	return s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, nil, received)
 }
 
 func (s *Store) PutWithInsertResult(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool) (bool, error) {
+	return s.PutWithDelivery(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, received)
+}
+
+func (s *Store) PutWithDelivery(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool, due time.Time, channels ...string) (bool, error) {
 	var inserted bool
-	err := s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, &inserted)
+	err := s.put(ctx, agent, kind, id, revision, captured, triggered, received, summary, detail, finalized, &inserted, due, channels...)
 	return inserted && err == nil, err
 }
 
-func (s *Store) put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool, inserted *bool) error {
+func (s *Store) put(ctx context.Context, agent, kind, id string, revision, captured, triggered, received time.Time, summary, detail []byte, finalized bool, inserted *bool, due time.Time, channels ...string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -339,26 +361,45 @@ func (s *Store) put(ctx context.Context, agent, kind, id string, revision, captu
 	if !triggered.IsZero() {
 		triggeredAt = triggered.UnixNano()
 	}
+	usageClass := false
+	if kind == Incident {
+		var msg metrics.TrafficEvidenceIncident
+		if proto.Unmarshal(summary, &msg) == nil {
+			usageClass = msg.Reason == "usage_total_15m" || msg.Reason == "usage_high"
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO evidence (agent_id, kind, record_id, revision, expires_at, summary, detail, finalized, captured_at, received_at, triggered_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO evidence (agent_id, kind, record_id, revision, expires_at, summary, detail, finalized, captured_at, received_at, triggered_at,usage_class)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)
 		ON CONFLICT(agent_id, kind, record_id) DO UPDATE SET
 			revision=excluded.revision, expires_at=excluded.expires_at, summary=excluded.summary,
 			detail=excluded.detail, finalized=excluded.finalized, captured_at=excluded.captured_at, received_at=excluded.received_at
 		WHERE evidence.finalized=0 AND evidence.revision < excluded.revision
-	`, agent, kind, id, revision.UnixNano(), expires.UnixNano(), summary, detail, finalized, captured.UnixNano(), received.UnixNano(), triggeredAt)
+	`, agent, kind, id, revision.UnixNano(), expires.UnixNano(), summary, detail, finalized, captured.UnixNano(), received.UnixNano(), triggeredAt, usageClass)
 	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err != nil {
 		return err
 	} else if kind == Incident && n != 0 {
+		limit := IncidentLimit * 3 / 4
+		if usageClass {
+			limit = IncidentLimit / 4
+		}
+		if inserted != nil && *inserted {
+			for _, channel := range channels {
+
+				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO traffic_delivery(agent,event,channel,due) VALUES (?,?,?,?)", agent, id, channel, due.UnixNano()); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err = tx.ExecContext(ctx, `
 		DELETE FROM evidence WHERE agent_id=? AND kind=? AND record_id IN (
-			SELECT record_id FROM evidence WHERE agent_id=? AND kind=?
+			SELECT record_id FROM evidence WHERE agent_id=? AND kind=? AND usage_class=?
 			ORDER BY revision DESC, record_id LIMIT -1 OFFSET ?
 		)
-	`, agent, kind, agent, kind, IncidentLimit); err != nil {
+	`, agent, kind, agent, kind, usageClass, limit); err != nil {
 			return err
 		}
 	}
