@@ -255,6 +255,9 @@ func Observe(db *gorm.DB, id, key string, o *hostv1.DaemonObservation) (Revision
 				return errors.New("host operation has not completed locally")
 			}
 			for _, action := range a.Actions {
+				if action == hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT && (!o.GetEffectiveCapabilities().GetQgaAuditAuthorized() || o.StartupId == op.PriorStartupID) {
+					return errors.New("QGA installation requires consent observed by the restarted daemon")
+				}
 				if (action == hostv1.HostAction_HOST_ACTION_SET_SERVICE_IDENTITY ||
 					action == hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION) && o.StartupId == op.PriorStartupID {
 					return errors.New("identity or remote root authorization requires a restarted daemon")

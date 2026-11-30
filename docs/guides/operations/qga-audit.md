@@ -4,12 +4,11 @@
 
 ## 开启或撤销
 
-Linux systemd 节点可在「添加节点」的安装命令中勾选「安装时一并准备 QGA 审计」，或在安装/升级参数中加 `--install-qga-audit`。安装器会在同一次真实 SSH 会话中调用下述授权步骤，无需安装后再登录一次。授权仅让本节点的 helper 可用；上报仍使用第 2 步的面板开关。普通升级不会主动授予或恢复已撤销的许可。若已完成安装时授权，直接从第 2 步开始。
-
-1. Linux systemd 节点安装匹配版本的 Agent 和 komari-host，建立受保护的 v2 manifest 和面板信任。先在真实 SSH 终端运行 `sudo komari-host setup-qga-audit --manifest /etc/komari/services/komari-agent.json`，用登录账号完成 PAM 确认。安装的 socket 仅 root 可连；独立服务使用 DynamicUser 和 systemd-journal 组，不授予 Linux capabilities。本机许可绑定服务及节点 UUID，不随救援许可开启。
-2. 在节点特权配置中选择 Linux root，开启「QGA 操作审计」并确认签名配置。在通知路由中为 QGA 选择已实际验证的接收渠道。每节点、每类操作每分钟通知首次请求；不同类分别提醒。通知有节点、观察时间和事件 ID，不附命令行、文件路径或内容。面板 worker 失败后重试；发送成功但写回前故障可能造成重复通知。通知队列保存 7 天。
-3. 用 `systemctl status komari-system-helper.socket` 检查监听，用 `journalctl -u komari-system-helper -u komari-agent` 排查连接。QGA 自身应向 journal 记录 info 级操作。不要把 QGA 的原始日志粘到公共工单。断线重连仅回看最近五分钟；重新启用或 Agent 重启从当前时间开始。
-4. 关闭面板开关即可停上报。本机可独立运行同一命令加 `--revoke`，立即撤销本机许可并停用 socket 和服务。Windows 不提供这个模块。升级旧安装后，在本机重跑第一步可更新原版服务的线程、内存限制；自定义过的 unit 不会自动覆盖。
+1. 在支持主机特权配置的 Linux systemd 节点上，打开「特权配置」，选择 Linux root 目标身份，勾选「QGA 操作审计」，保存并在面板确认。未安装时也可以勾选；不需要重新安装 Agent。
+2. 首次启用时，从机主直连节点的 SSH 终端执行面板显示的 `sudo komari-host apply --manifest … --revision …`，用本机登录账号完成 PAM。Host 安装自带的独立 helper、启用 socket 并绑定本节点；同时启用 rescue 时只需执行同一条命令。已经本机授权的节点只需面板确认（若同一版本修改了其他特权设置，仍按它们的要求授权）。独立服务使用 DynamicUser 和 systemd-journal 组，不授予 Linux capabilities。
+3. 在通知路由中为 QGA 选择已实际验证的接收渠道。每节点、每类操作每分钟通知首次请求；不同类分别提醒。通知有节点、观察时间和事件 ID，不附命令行、文件路径或内容。面板 worker 失败后重试；发送成功但写回前故障可能造成重复通知。通知队列保存 7 天。
+4. 用 `systemctl status komari-system-helper.socket` 检查监听，用 `journalctl -u komari-system-helper -u komari-agent` 排查连接。QGA 自身应向 journal 记录 info 级操作。不要把 QGA 的原始日志粘到公共工单。断线重连仅回看最近五分钟；重新启用或 Agent 重启从当前时间开始。
+5. 关闭面板开关即可停上报。本机可独立运行 `sudo komari-host setup-qga-audit --manifest /etc/komari/services/komari-agent.json --revoke`，立即撤销本机许可并停用 socket 和服务。Windows 不提供这个模块。升级旧安装后，在本机执行同一命令但不加 `--revoke` 可更新原版服务的线程、内存限制；自定义过的 unit 不会自动覆盖。
 
 本机 socket 正在监听，只说明入口可连接。helper_unavailable 表示 Agent 无法持续读取 helper；coverage_limited 表示有日志记录无法分类。两者通过 QGA 通知路由报告，均不是程序执行或文件访问的证据。如果 QGA 关闭日志或将日志输出到文件，journal 可能始终没有新条目；仅凭没有敏感操作通知，不能判断覆盖正常。监控不会创建业务 cgroup；QGA helper 使用 systemd 服务自身的内存、线程限制，与 Agent 隔离。
 
@@ -41,3 +40,5 @@ sha256sum recovered.bin
 ```
 
 核对终端留存的摘要。缺块、错序、错密钥、已有同名输出都会失败。网页列出的是单块回执，不代表整份文件已验证。此流程没有远程选文件或内存采集接口。
+
+可选：安装或升级时也可用 `--install-qga-audit` 提前授权。普通升级不会主动授予或恢复已撤销的许可。旧 Host 未声明按需安装能力时，更新 Agent 和 Host，或使用旧版的本机 `setup-qga-audit` 命令。

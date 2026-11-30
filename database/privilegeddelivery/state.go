@@ -233,7 +233,7 @@ func Negotiate(db *gorm.DB, id, service, startup string, mode int32, actions []i
 		return out, errors.New("valid service, startup ID and actual mode are required")
 	}
 	for _, a := range actions {
-		if a < int32(hostv1.HostAction_HOST_ACTION_SET_SERVICE_IDENTITY) || a > int32(hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION) {
+		if a < int32(hostv1.HostAction_HOST_ACTION_SET_SERVICE_IDENTITY) || a > int32(hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT) {
 			return out, errors.New("unsupported host action")
 		}
 	}
@@ -273,7 +273,7 @@ func Negotiate(db *gorm.DB, id, service, startup string, mode int32, actions []i
 	return out, err
 }
 
-func requiredActions(tx *gorm.DB, state models.ClientPrivilegedState, row models.ClientPrivilegedRevision) ([]int32, error) {
+func requiredActions(tx *gorm.DB, state models.ClientPrivilegedState, row models.ClientPrivilegedRevision, qgaAuthorized bool) ([]int32, error) {
 	var actions []int32
 	if row.ToPrivilegeMode != state.PrivilegeMode {
 		actions = append(actions, 1)
@@ -303,7 +303,14 @@ func requiredActions(tx *gorm.DB, state models.ClientPrivilegedState, row models
 	if increased {
 		actions = append(actions, int32(hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION))
 	}
+	if settings.QgaAuditEnabled && !qgaAuthorized {
+		actions = append(actions, int32(hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT))
+	}
 	return actions, nil
+}
+
+func SupportsQGAInstall(state models.ClientPrivilegedState) bool {
+	return supportsActions(state, []int32{int32(hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT)})
 }
 
 func rootExecutionIncreased(db *gorm.DB, state models.ClientPrivilegedState, row models.ClientPrivilegedRevision) (bool, error) {

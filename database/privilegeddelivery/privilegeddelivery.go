@@ -225,6 +225,10 @@ func Confirm(clientUUID string, revision uint64, userUUID string) (Revision, err
 }
 
 func ConfirmWithDB(db *gorm.DB, clientUUID string, revision uint64, userUUID string) (Revision, error) {
+	return ConfirmWithQGAConsent(db, clientUUID, revision, userUUID, false)
+}
+
+func ConfirmWithQGAConsent(db *gorm.DB, clientUUID string, revision uint64, userUUID string, qgaAuthorized bool) (Revision, error) {
 	defer Notify(clientUUID) // after the transaction commits or rolls back
 	var result Revision
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -267,7 +271,7 @@ func ConfirmWithDB(db *gorm.DB, clientUUID string, revision uint64, userUUID str
 		if state.ProtocolVersion != 2 || state.ServiceID == "" {
 			return errors.New("agent must negotiate privileged_delivery_v2 before approval")
 		}
-		actions, err := requiredActions(tx, state, row)
+		actions, err := requiredActions(tx, state, row, qgaAuthorized)
 		if err != nil {
 			return err
 		}
