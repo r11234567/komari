@@ -114,6 +114,11 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 			}
 		}
 
+		if tx.Migrator().HasTable(&models.QGAOperation{}) {
+			if err := tx.Where("node = ?", clientUuid).Delete(&models.QGAOperation{}).Error; err != nil {
+				return err
+			}
+		}
 		if err := deleteLegacyClientRows(tx, clientUuid); err != nil {
 			return err
 		}

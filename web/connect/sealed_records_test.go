@@ -73,6 +73,9 @@ func TestSubmitSealedRecordsBindsRegisteredNode(t *testing.T) {
 		t.Fatalf("resubmission changed receipt: %v", err)
 	}
 	entries, err := os.ReadDir(archive)
+	if len(entries) > 0 && entries[0].Name() == ".publish.lock" {
+		entries = entries[1:]
+	}
 	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".tar.gz") {
 		t.Fatalf("archive entries = %d, err = %v", len(entries), err)
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/r11234567/komari-proto/diagnostics"
 )
@@ -72,5 +73,43 @@ func TestArchiveRetainsFirstReceipt(t *testing.T) {
 	packed[len(packed)-8] ^= 1
 	if _, _, _, err := VerifyBundle(bytes.NewReader(packed), public); err == nil {
 		t.Fatal("accepted corrupted evidence archive")
+	}
+}
+
+func TestStageSweepRequiresAnUnlockedStalePrivateFile(t *testing.T) {
+	_, signing, _ := ed25519.GenerateKey(nil)
+	dir := t.TempDir()
+	os.Chmod(dir, 0700)
+	a, err := Open(dir, signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	name := ".incoming-0123456789abcdef0123456789abcdef"
+	path := filepath.Join(dir, name)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err = os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err = tryWorkLock(f, true); err != nil {
+		t.Fatal(err)
+	}
+	if rows, e := a.List(); e != nil || len(rows) != 0 {
+		t.Fatal(rows, e)
+	}
+	if _, err = os.Stat(path); err != nil {
+		t.Fatal("active writer removed", err)
+	}
+	unlockWork(f)
+	f.Close()
+	if _, err = a.List(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("stale file not removed", err)
 	}
 }

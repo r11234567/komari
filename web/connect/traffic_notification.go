@@ -1,7 +1,14 @@
 package connectapi
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"github.com/komari-monitor/komari/database/dbcore"
+	"github.com/komari-monitor/komari/database/trafficevidence"
+	"google.golang.org/protobuf/proto"
+	"gorm.io/gorm"
+	"log/slog"
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
@@ -56,4 +63,38 @@ func trafficAlertBytes(n uint64) string {
 		}
 	}
 	return fmt.Sprintf("%d B", n)
+}
+
+func DispatchTrafficNotifications(ctx context.Context, now time.Time) {
+	store := trafficevidence.Current()
+	if store == nil {
+		return
+	}
+	for range 32 {
+		d, err := store.ClaimDelivery(ctx, now)
+		if err != nil {
+			slog.Warn("Traffic delivery claim failed", "error", err)
+			return
+		}
+		if d == nil {
+			return
+		}
+		var ev metrics.TrafficEvidenceIncident
+		var node models.Client
+		err = proto.Unmarshal(d.Summary, &ev)
+		if err == nil {
+			err = dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", d.Agent).Take(&node).Error
+		}
+		if err == nil {
+			err = messageSender.SendRoutedChannel(trafficIncidentNotification(node, &ev), d.Channel)
+		}
+		retry := err != nil && !errors.Is(err, gorm.ErrRecordNotFound)
+		if retry {
+			slog.Warn("Traffic notification delivery deferred", "node", d.Agent, "channel", d.Channel)
+		}
+		if err = store.FinishDelivery(ctx, d, time.Now(), retry); err != nil {
+			slog.Warn("Traffic delivery acknowledgement failed", "error", err)
+			return
+		}
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"math/bits"
 	"net/netip"
 	"regexp"
@@ -110,20 +109,24 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, nil)
 	}
-	inserted, err := store.PutWithInsertResult(ctx, agent, kind, id, revision, captured, triggered, now, summary, detail, finalized)
+	var channels []string
+	var delay time.Duration
+	if incomingEvent != nil && incomingEvent.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
+		kind := messageSender.KindTraffic
+		if incomingEvent.Reason == usageTotal15m || incomingEvent.Reason == "usage_high" {
+			kind = messageSender.KindTrafficUsage
+		}
+		channels, delay, err = messageSender.TrafficDeliveryRoute(kind)
+		if err != nil {
+			return nil, connectError(connect.CodeUnavailable, nil)
+		}
+	}
+	_, err = store.PutWithDelivery(ctx, agent, kind, id, revision, captured, triggered, now, summary, detail, finalized, now.Add(delay), channels...)
 	if errors.Is(err, trafficevidence.ErrSegmentConflict) {
 		return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{SegmentConflict: true}), nil
 	}
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
-	}
-	if inserted && incomingEvent != nil && incomingEvent.PeerScope != metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_UNSPECIFIED {
-		var node models.Client
-		if err := dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", agent).Take(&node).Error; err != nil {
-			slog.Warn("Traffic notification node lookup failed", "node", agent, "incident", id)
-		} else if err := messageSender.SendEvent(trafficIncidentNotification(node, incomingEvent)); err != nil {
-			slog.Warn("Traffic notification delivery failed", "node", agent, "incident", id)
-		}
 	}
 	return connect.NewResponse(&metrics.SubmitTrafficEvidenceResponse{Accepted: true}), nil
 }
@@ -216,6 +219,7 @@ func (s *metricsService) GetTrafficEvidenceOverview(ctx context.Context, _ *conn
 				return nil, connectError(connect.CodeInternal, nil)
 			}
 			node.DataThrough, node.Coverage = record.Through, record.Coverage
+			node.SocketProgramState, node.LocalTcpState, node.LocalUnixState, node.ContainerPathState = record.SocketProgramState, record.LocalTcpState, record.LocalUnixState, record.ContainerPathState
 			if !item.Hour.Received.IsZero() {
 				node.LastReportedAt = timestamppb.New(item.Hour.Received)
 			}
@@ -466,7 +470,7 @@ func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time
 		total, overflow := bits.Add64(counts.GetRxBytes(), counts.GetTxBytes(), 0)
 		if overflow != 0 || total <= event.TriggerLimitBytes || event.TriggerLimitBytes != 6_000_000_000 ||
 			!event.Complete || !start.Equal(event.TriggerStart.AsTime()) || !end.Equal(triggered) ||
-			end.Sub(start) != 15*time.Minute || counts.GetRxBytes() != event.Observed.GetRxBytes() ||
+			end.Sub(start) > 15*time.Minute || (!event.Partial && end.Sub(start) != 15*time.Minute) || counts.GetRxBytes() != event.Observed.GetRxBytes() ||
 			counts.GetTxBytes() != event.Observed.GetTxBytes() {
 			return false
 		}
