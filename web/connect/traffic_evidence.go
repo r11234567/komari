@@ -85,6 +85,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 			Services: cleanEvidenceMap(h.Services), Unexplained: cleanEvidenceBytes(h.Unexplained), Partial: h.Partial,
 			Coverage: cleanCoverage(h.Coverage), AttributedServices: cleanEvidenceMap(h.AttributedServices),
 			SegmentId: h.SegmentId, Workloads: cleanEvidenceMap(h.Workloads),
+			LocalTcpState: h.LocalTcpState, LocalUnixState: h.LocalUnixState, OtherLocalExchangeBytes: h.OtherLocalExchangeBytes, LocalExchanges: cleanExchanges(h.LocalExchanges),
 			SocketPrograms: cleanPrograms(h.SocketPrograms), OtherSocketPrograms: optionalCounts(h.OtherSocketPrograms), SocketProgramState: h.SocketProgramState,
 		})
 	} else {
@@ -338,7 +339,7 @@ func validEvidenceHour(hour *metrics.TrafficEvidenceHour, now time.Time) bool {
 		return false
 	}
 	coverage := hour.Coverage
-	if !validPrograms(hour) {
+	if !validPrograms(hour) || !validExchanges(hour) {
 		return false
 	}
 	if len(hour.Workloads) > 64 || (hour.SegmentId == "" && len(hour.Workloads) != 0) ||
