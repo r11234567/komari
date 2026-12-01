@@ -36,6 +36,27 @@ func TestTrafficEvidenceScopeRejectsUsageAndWrongDirectionPeers(t *testing.T) {
 	require.False(t, validEvidenceIncident(e, now))
 }
 
+func TestTrafficEvidenceCombinedUsageWithAndWithoutPeers(t *testing.T) {
+	now := time.Now().UTC()
+	from := timestamppb.New(now.Add(-15 * time.Minute))
+	counts := &metrics.TrafficEvidenceBytes{RxBytes: 6_000_000_000, TxBytes: 1}
+	e := &metrics.TrafficEvidenceIncident{
+		Id: uuid.NewString(), Reason: usageTotal15m, InterfaceName: "eth0", Sampler: "interface_counters",
+		Start: from, End: timestamppb.New(now), TriggerStart: from, TriggeredAt: timestamppb.New(now),
+		Observed: counts, TriggerObserved: counts, TriggerLimitBytes: 6_000_000_000,
+		Complete: true, PeerScope: metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE,
+	}
+	require.True(t, validEvidenceIncident(e, now), "older agents can upload usage without any peer evidence")
+	e.Other = counts
+	require.False(t, validEvidenceIncident(e, now), "NONE may not carry peer counters")
+	e.PeerScope = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_INGRESS
+	require.False(t, validEvidenceIncident(e, now), "this rule requests both directions")
+	e.PeerScope = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_BOTH
+	require.False(t, validEvidenceIncident(e, now), "missing peer evidence cannot be presented as complete")
+	e.Partial = true
+	require.True(t, validEvidenceIncident(e, now), "the alert survives when only interface totals are available")
+}
+
 func TestTrafficEvidenceOnlyBoundAgentCanUpload(t *testing.T) {
 	ctx := t.Context()
 	closeEvidence, err := trafficevidence.Start(filepath.Join(t.TempDir(), "store.db"))
