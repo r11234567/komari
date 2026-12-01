@@ -105,6 +105,20 @@ function startCollector() {
   ], ['python3', '-B', '/fixtures/test-traffic-anomaly.py', '/fixtures/komari-agent', '/fixtures/xray', inbox, ...samplerArgs], 'traffic-collector.log');
 }
 
+function startUsageCollector() {
+  const fixture = path.resolve('e2e-agent/scripts/ci/test-traffic-usage.py');
+  const uploadOwner = ['--upload-uid', String(process.getuid())];
+  if (distro === 'native') {
+    return privateProcess('sudo', ['-n', 'python3', '-B', fixture, agent, inbox, ...uploadOwner], 'traffic-usage-collector.log');
+  }
+  return containerProcess('usage-capture', [
+    '--privileged', '--network', 'none',
+    ...bind(inbox, inbox, true),
+    ...bind(fixture, '/fixtures/test-traffic-usage.py'),
+    ...bind(path.join(root, 'bin', 'traffic-container-agent'), '/fixtures/komari-agent'),
+  ], ['python3', '-B', '/fixtures/test-traffic-usage.py', '/fixtures/komari-agent', inbox, ...uploadOwner], 'traffic-usage-collector.log');
+}
+
 function successfulUploads() {
   const logs = fs.readFileSync(path.join(process.env.E2E_ARTIFACTS, 'nginx-access.log'), 'utf8');
   return logs.split('\n').filter(line => line.includes('/SubmitTrafficEvidence 200 ')).length;
@@ -112,7 +126,7 @@ function successfulUploads() {
 
 async function main() {
   const bootstrap = await request.newContext({ baseURL: base });
-  let browser, login, daemon, collector;
+  let browser, login, daemon, collector, usageCollector;
   try {
     const username = 'evidence-e2e';
     const password = `Ci9-${crypto.randomBytes(24).toString('hex')}`;
@@ -239,6 +253,35 @@ async function main() {
     assert.deepEqual(captureExit, { code: 0, signal: null });
     console.log(fs.readFileSync(path.join(root, 'traffic-collector.log'), 'utf8'));
     assert.equal((await list()).unreadIncidentsIn72Hours ?? 0, 0, 'read status was lost across restart');
+    usageCollector = startUsageCollector();
+    const usage = await until('real 6 GB usage alert with both peer directions', 260, async () => {
+      assert.equal(daemon.child.exitCode, null);
+      assert([null, 0].includes(usageCollector.child.exitCode), 'Managed usage capture failed');
+      return (await list()).incidents?.find(row => row.reason === 'usage_total_15m');
+    }, Boolean);
+    assert.deepEqual(await usageCollector.result, {code: 0, signal: null});
+    assert.equal(usage.ingressSources, undefined);
+    assert.equal(usage.egressDestinations, undefined);
+    const usagePayload = { agentId, incidentId: usage.id };
+    const unauthenticated = await bootstrap.post(metrics + 'GetTrafficEvidenceIncident', { data: usagePayload, headers });
+    try {
+      assert([401, 403].includes(unauthenticated.status()), 'guest can access usage IP evidence');
+    } finally {
+      await unauthenticated.dispose();
+    }
+    const usageDetails = (await jsonPost(session.request, metrics + 'GetTrafficEvidenceIncident', usagePayload)).incident;
+    assert.equal(BigInt(usageDetails.triggerLimitBytes), 6_000_000_000n);
+    for (const peers of [usageDetails.ingressSources, usageDetails.egressDestinations]) {
+      assert(peers.some(peer => peer.ip === '192.0.2.2' && BigInt(peer.bytes) > 2_500_000_000n));
+    }
+    await page.reload();
+    await page.getByRole('tab', { name: /Incidents/ }).click();
+    const usageRow = page.getByRole('row').filter({hasText: '15-minute total traffic limit exceeded'});
+    await usageRow.getByRole('button', {name:'View', exact:true}).click();
+    for (const name of ['Ingress source IPs', 'Egress destination IPs']) {
+      await expect(dialog.getByRole('region', {name}).getByText('192.0.2.2', {exact:true})).toBeVisible();
+    }
+    await dialog.getByRole('button', {name:'Close'}).click();
     await page.goto('/admin/settings/metrics');
     const settings = page.locator('#traffic-monitoring-storage');
     await expect(settings.getByRole('heading', { name: 'Traffic monitoring storage' })).toBeVisible();
@@ -253,7 +296,7 @@ async function main() {
     await until('updated traffic retention persisted', 15, list, body => body.hourRetentionDays === 8);
     console.log('PASS: live capture, authenticated upload, guest denial, capture scope, browser peer counts, raw Xray stats, read state, restart and replay');
   } catch (error) {
-    for (const name of ['traffic-agent.log', 'traffic-agent-replay.log', 'traffic-collector.log']) {
+    for (const name of ['traffic-agent.log', 'traffic-agent-replay.log', 'traffic-collector.log', 'traffic-usage-collector.log']) {
       const file = path.join(root, name);
       if (fs.existsSync(file)) console.error(fs.readFileSync(file, 'utf8').slice(-6000));
     }
@@ -262,8 +305,8 @@ async function main() {
     for (const p of [daemon, login]) {
       if (p?.child.exitCode === null && p.child.signalCode === null) p.stop();
     }
-    if (collector?.child.exitCode === null && collector.child.signalCode === null) {
-      collector.stop();
+    for (const p of [collector, usageCollector]) {
+      if (p?.child.exitCode === null && p.child.signalCode === null) p.stop();
     }
     if (browser) await browser.close();
     await bootstrap.dispose();

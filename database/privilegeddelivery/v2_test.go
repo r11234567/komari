@@ -384,6 +384,20 @@ func TestQGAPreparedNodeSkipsInstall(t *testing.T) {
 	r, err := ConfirmWithQGAConsent(db, id, s.Revision, "admin", true)
 	require.NoError(t, err)
 	require.Equal(t, StateAwaitingAgent, r.State)
+	o := observation(r)
+	_, err = Observe(db, id, "prepared-without-consent", o)
+	require.ErrorContains(t, err, "QGA audit requires local consent")
+	snapshot, err := GetStateWithDB(db, id)
+	require.NoError(t, err)
+	require.Zero(t, snapshot.State.AppliedRevision)
+	o.EffectiveCapabilities.QgaAuditAuthorized = true
+	got, err := Observe(db, id, "prepared-with-consent", o)
+	require.NoError(t, err)
+	require.Equal(t, StateDelivered, got.State)
+	_, disabled := saveConfirm(t, db, id, Settings{RequiredPrivilegeMode: 1})
+	got, err = Observe(db, id, "disable-without-consent", observation(disabled))
+	require.NoError(t, err)
+	require.Equal(t, StateDelivered, got.State)
 }
 
 func TestV2HelperInstallDoesNotPromoteOrdinaryAgent(t *testing.T) {

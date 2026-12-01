@@ -89,6 +89,7 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 			ContainerPathState: h.ContainerPathState, OtherContainerPaths: optionalCounts(h.OtherContainerPaths), ContainerPaths: cleanContainers(h.ContainerPaths),
 			LocalTcpState: h.LocalTcpState, LocalUnixState: h.LocalUnixState, OtherLocalExchangeBytes: h.OtherLocalExchangeBytes, LocalExchanges: cleanExchanges(h.LocalExchanges),
 			SocketPrograms: cleanPrograms(h.SocketPrograms), OtherSocketPrograms: optionalCounts(h.OtherSocketPrograms), SocketProgramState: h.SocketProgramState,
+			SocketProgramCoverage: cleanProgramCoverage(h.SocketProgramCoverage), SystemExchangeTotals: cleanSystemExchanges(h.SystemExchangeTotals),
 		})
 	} else {
 		event := incomingEvent
