@@ -107,15 +107,16 @@ function startCollector() {
 
 function startUsageCollector() {
   const fixture = path.resolve('e2e-agent/scripts/ci/test-traffic-usage.py');
+  const uploadOwner = ['--upload-uid', String(process.getuid())];
   if (distro === 'native') {
-    return privateProcess('sudo', ['-n', 'python3', '-B', fixture, agent, inbox], 'traffic-usage-collector.log');
+    return privateProcess('sudo', ['-n', 'python3', '-B', fixture, agent, inbox, ...uploadOwner], 'traffic-usage-collector.log');
   }
   return containerProcess('usage-capture', [
     '--privileged', '--network', 'none',
     ...bind(inbox, inbox, true),
     ...bind(fixture, '/fixtures/test-traffic-usage.py'),
     ...bind(path.join(root, 'bin', 'traffic-container-agent'), '/fixtures/komari-agent'),
-  ], ['python3', '-B', '/fixtures/test-traffic-usage.py', '/fixtures/komari-agent', inbox], 'traffic-usage-collector.log');
+  ], ['python3', '-B', '/fixtures/test-traffic-usage.py', '/fixtures/komari-agent', inbox, ...uploadOwner], 'traffic-usage-collector.log');
 }
 
 function successfulUploads() {
