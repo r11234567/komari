@@ -271,6 +271,9 @@ func Observe(db *gorm.DB, id, key string, o *hostv1.DaemonObservation) (Revision
 		if c == nil || c.PrivilegeMode != o.PrivilegeMode {
 			return errors.New("effective capabilities are required")
 		}
+		if settings.QgaAuditEnabled && !c.GetQgaAuditAuthorized() {
+			return errors.New("QGA audit requires local consent observed by the daemon")
+		}
 		available := func(c *reportv1.CapabilityState) bool { return c != nil && c.Available }
 		if available(c.RemoteControl) != settings.RemoteControlEnabled || available(c.Webssh) != (settings.RemoteControlEnabled && settings.WebSSHEnabled) || available(c.Execution) != (settings.RemoteControlEnabled && settings.ExecutionEnabled) {
 			return errors.New("effective remote capabilities do not match approved settings")

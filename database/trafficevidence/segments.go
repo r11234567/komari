@@ -90,6 +90,7 @@ func combineHourRows(rows []CurrentHour) ([]CurrentHour, error) {
 			if rows[j].Received.After(group.Received) {
 				group.Received = rows[j].Received
 			}
+			mergeMeasuredDetails(merged, part)
 			// Accumulate each bounded segment before ranking: a recurring small
 			// entry may be a top consumer over the whole hour.
 			merged.SocketPrograms = append(merged.SocketPrograms, part.SocketPrograms...)
@@ -132,6 +133,49 @@ func combineHourRows(rows []CurrentHour) ([]CurrentHour, error) {
 		i = j
 	}
 	return result, nil
+}
+
+func mergeMeasuredDetails(dst, src *metrics.TrafficEvidenceHour) {
+	if b := src.SocketProgramCoverage; b != nil {
+		a := dst.SocketProgramCoverage
+		dst.SocketProgramCoverage = &metrics.TrafficSocketProgramCoverage{
+			Identified: addCounts(a.GetIdentified(), b.Identified), Unidentified: addCounts(a.GetUnidentified(), b.Unidentified),
+			LostPackets: addOctets(a.GetLostPackets(), b.LostPackets),
+		}
+	}
+	if dst.SystemExchangeTotals != nil || src.SystemExchangeTotals != nil {
+		a, b := reportedSystemExchanges(dst), reportedSystemExchanges(src)
+		dst.SystemExchangeTotals = &metrics.TrafficSystemExchangeTotals{
+			External: addCounts(a.External, b.External), InternalBytes: addOctets(a.InternalBytes, b.InternalBytes),
+			Incomplete: a.Incomplete || b.Incomplete,
+		}
+	}
+}
+
+func reportedSystemExchanges(hour *metrics.TrafficEvidenceHour) *metrics.TrafficSystemExchangeTotals {
+	if hour.SystemExchangeTotals != nil {
+		return hour.SystemExchangeTotals
+	}
+	system := func(name string) bool {
+		switch name {
+		case "init.scope", "systemd-journald.service", "dbus.service", "dbus-broker.service", "systemd-logind.service":
+			return true
+		}
+		return false
+	}
+	r := &metrics.TrafficSystemExchangeTotals{External: &metrics.TrafficEvidenceBytes{}, Incomplete: true}
+	for _, edge := range hour.LocalExchanges {
+		from, to := system(edge.GetSourceWorkload()), system(edge.GetTargetWorkload())
+		switch {
+		case from && to:
+			r.InternalBytes = addOctets(r.InternalBytes, edge.Bytes)
+		case from:
+			r.External.TxBytes = addOctets(r.External.TxBytes, edge.Bytes)
+		case to:
+			r.External.RxBytes = addOctets(r.External.RxBytes, edge.Bytes)
+		}
+	}
+	return r
 }
 
 func mergeHour(dst, src *metrics.TrafficEvidenceHour) {

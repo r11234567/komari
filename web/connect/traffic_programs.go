@@ -10,12 +10,15 @@ var commLabel = regexp.MustCompile(`^[a-zA-Z0-9_.@:-]{1,16}$`)
 func validPrograms(h *metrics.TrafficEvidenceHour) bool {
 	switch h.SocketProgramState {
 	case "":
-		return len(h.SocketPrograms) == 0 && h.OtherSocketPrograms == nil
+		return len(h.SocketPrograms) == 0 && h.OtherSocketPrograms == nil && h.SocketProgramCoverage == nil
 	case "partial", "healthy", "unavailable":
 	default:
 		return false
 	}
 	if h.SegmentId == "" || len(h.SocketPrograms) > 16 {
+		return false
+	}
+	if c := h.SocketProgramCoverage; c != nil && (c.Identified == nil || c.Unidentified == nil || h.SocketProgramState == "unavailable") {
 		return false
 	}
 	keys := map[[2]string]bool{}
@@ -30,6 +33,13 @@ func validPrograms(h *metrics.TrafficEvidenceHour) bool {
 		keys[key] = true
 	}
 	return true
+}
+
+func cleanProgramCoverage(c *metrics.TrafficSocketProgramCoverage) *metrics.TrafficSocketProgramCoverage {
+	if c == nil {
+		return nil
+	}
+	return &metrics.TrafficSocketProgramCoverage{Identified: cleanEvidenceBytes(c.Identified), Unidentified: cleanEvidenceBytes(c.Unidentified), LostPackets: c.LostPackets}
 }
 func cleanPrograms(rows []*metrics.TrafficSocketProgram) []*metrics.TrafficSocketProgram {
 	var out []*metrics.TrafficSocketProgram

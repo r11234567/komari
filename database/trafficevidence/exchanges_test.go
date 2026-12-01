@@ -25,3 +25,20 @@ func TestBoundLocalExchangeSegments(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+func TestMeasuredExchangeTotalsWithLegacySegment(t *testing.T) {
+	a := &metrics.TrafficEvidenceHour{LocalExchanges: []*metrics.TrafficLocalExchange{
+		{SourceWorkload: "init.scope", TargetWorkload: "proxy.service", Bytes: 12},
+		{SourceWorkload: "proxy.service", TargetWorkload: "dbus.service", Bytes: 7},
+	}}
+	b := &metrics.TrafficEvidenceHour{SystemExchangeTotals: &metrics.TrafficSystemExchangeTotals{
+		External: &metrics.TrafficEvidenceBytes{RxBytes: 200, TxBytes: 300}, InternalBytes: 40,
+	}, LocalExchanges: []*metrics.TrafficLocalExchange{
+		{SourceWorkload: "init.scope", TargetWorkload: "proxy.service", Bytes: 1},
+	}}
+	mergeMeasuredDetails(a, b)
+	got := a.SystemExchangeTotals
+	if !got.Incomplete || got.External.RxBytes != 207 || got.External.TxBytes != 312 || got.InternalBytes != 40 {
+		t.Fatalf("%v", got)
+	}
+}

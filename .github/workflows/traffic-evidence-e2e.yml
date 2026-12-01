@@ -12,6 +12,7 @@ on:
       - 'web/connect/**'
       - 'third_party/komari-proto'
       - 'third_party/komari-web'
+      - 'scripts/ci/e2e/agent-revision.txt'
   workflow_dispatch:
 
 permissions:

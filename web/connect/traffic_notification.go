@@ -92,7 +92,12 @@ func DispatchTrafficNotifications(ctx context.Context, now time.Time) {
 		if retry {
 			slog.Warn("Traffic notification delivery deferred", "node", d.Agent, "channel", d.Channel)
 		}
-		if err = store.FinishDelivery(ctx, d, time.Now(), retry); err != nil {
+		// Finish an already-claimed delivery even if shutdown races with the
+		// provider response. A bounded cleanup keeps shutdown responsive.
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		err = store.FinishDelivery(ackCtx, d, time.Now(), retry)
+		cancel()
+		if err != nil {
 			slog.Warn("Traffic delivery acknowledgement failed", "error", err)
 			return
 		}
