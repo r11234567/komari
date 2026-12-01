@@ -47,9 +47,11 @@ func TestUsageAlertDeliveredOnceThroughJavascript(t *testing.T) {
 	now := timestamppb.New(end)
 	start := timestamppb.New(end.Add(-5 * time.Minute))
 	counts := &metrics.TrafficEvidenceBytes{RxBytes: 3_500_000_000, TxBytes: 2_800_000_000}
-	event := &metrics.TrafficEvidenceIncident{Id: uuid.NewString(), Reason: usageTotal15m, InterfaceName: "eth0", Sampler: "interface_counters",
+	event := &metrics.TrafficEvidenceIncident{Id: uuid.NewString(), Reason: usageTotal15m, InterfaceName: "eth0", Sampler: "ebpf",
 		Start: start, TriggerStart: start, End: now, TriggeredAt: now, Observed: counts, TriggerObserved: counts, Complete: true, Partial: true,
-		TriggerLimitBytes: 6_000_000_000, PeerScope: metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE}
+		TriggerLimitBytes: 6_000_000_000, PeerScope: metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_BOTH,
+		IngressSources:     []*metrics.TrafficEvidencePeer{{Ip: "192.0.2.10", Bytes: counts.RxBytes}},
+		EgressDestinations: []*metrics.TrafficEvidencePeer{{Ip: "2001:db8::10", Bytes: counts.TxBytes}}}
 	agent := metricsconnect.NewMetricsServiceClient(newDPoPTestClient(testAccessToken, testAgentPrivKey), testServer.URL)
 	send := func() error {
 		_, err := agent.SubmitTrafficEvidence(t.Context(), connect.NewRequest(&metrics.SubmitTrafficEvidenceRequest{AgentId: testClientUUID, Record: &metrics.SubmitTrafficEvidenceRequest_Incident{Incident: event}}))
@@ -61,13 +63,25 @@ func TestUsageAlertDeliveredOnceThroughJavascript(t *testing.T) {
 	event.Partial = false
 	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(send()))
 	event.Partial = true
+	event.IngressSources[0].Bytes++
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(send()))
+	event.IngressSources[0].Bytes--
 	for range 2 {
 		require.NoError(t, send())
 	}
+	admin, _, _ := actionFixture(t)
+	detail, err := new(metricsService).GetTrafficEvidenceIncident(admin, connect.NewRequest(&metrics.GetTrafficEvidenceIncidentRequest{
+		AgentId: testClientUUID, IncidentId: event.Id,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, "192.0.2.10", detail.Msg.Incident.IngressSources[0].Ip)
+	require.Equal(t, "2001:db8::10", detail.Msg.Incident.EgressDestinations[0].Ip)
 	DispatchTrafficNotifications(t.Context(), time.Now())
 	DispatchTrafficNotifications(t.Context(), time.Now())
 	b, err := os.ReadFile(filepath.Join(dir, "receipt"))
 	require.NoError(t, err)
 	require.Contains(t, string(b), "Total 6.30 GB")
+	require.NotContains(t, string(b), "192.0.2.10")
+	require.NotContains(t, string(b), "2001:db8::10")
 	require.NoFileExists(t, filepath.Join(dir, "duplicate"))
 }

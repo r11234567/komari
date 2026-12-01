@@ -460,9 +460,12 @@ func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time
 	const egress = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_EGRESS
 	const both = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_BOTH
 	const none = metrics.TrafficEvidencePeerScope_TRAFFIC_EVIDENCE_PEER_SCOPE_NONE
-	expected := map[string]scope{usageTotal15m: none, "usage_high": none, "ingress_unexplained": ingress, "egress_unexplained": egress,
+	expected := map[string]scope{usageTotal15m: both, "usage_high": none, "ingress_unexplained": ingress, "egress_unexplained": egress,
 		"bidirectional_unexplained": both, "ingress_firewall_drop": ingress, "ingress_delivery_suspected": ingress}
-	if expected[event.Reason] != event.PeerScope {
+	// Accept usage-only snapshots from older agents as well as the full
+	// two-direction snapshot sent by new agents for the 15-minute rule.
+	legacyUsage := event.Reason == usageTotal15m && event.PeerScope == none
+	if expected[event.Reason] != event.PeerScope && !legacyUsage {
 		return false
 	}
 	if event.Reason == usageTotal15m {
@@ -472,6 +475,13 @@ func validEvidenceIncident(event *metrics.TrafficEvidenceIncident, now time.Time
 			!event.Complete || !start.Equal(event.TriggerStart.AsTime()) || !end.Equal(triggered) ||
 			end.Sub(start) > 15*time.Minute || (!event.Partial && end.Sub(start) != 15*time.Minute) || counts.GetRxBytes() != event.Observed.GetRxBytes() ||
 			counts.GetTxBytes() != event.Observed.GetTxBytes() {
+			return false
+		}
+		if event.FirstPacketAt != nil && (event.FirstPacketAt.AsTime().Before(start) || event.LastPacketAt.AsTime().After(end)) {
+			return false
+		}
+		if event.PeerScope == both && !event.Partial &&
+			(counts.GetRxBytes() > 0 && len(event.IngressSources) == 0 || counts.GetTxBytes() > 0 && len(event.EgressDestinations) == 0) {
 			return false
 		}
 	}
