@@ -35,7 +35,7 @@ func TestGetClientBasicInfoUsesConfiguredOrder(t *testing.T) {
 		{Client: "client-c", Config: `{}`, Revision: 2, DeliveryStatus: DeploymentDeliveryFailed},
 	}).Error)
 
-	clients, err := getClientBasicInfo(db)
+	clients, err := getClientBasicInfo(db, nil)
 	require.NoError(t, err)
 	require.Len(t, clients, 3)
 	assert.Equal(t, []string{"client-a", "client-b", "client-c"}, []string{

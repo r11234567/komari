@@ -493,26 +493,29 @@ func rotateClientToken(db *gorm.DB, uuid string, gracePeriod time.Duration) (tok
 }
 
 func GetAllClientBasicInfo() (clients []models.Client, err error) {
-	return getClientBasicInfo(dbcore.GetDBInstance())
+	return getClientBasicInfo(dbcore.GetDBInstance(), nil)
 }
 
 func GetClientBasicInfoByUUIDs(uuids []string) (clients []models.Client, err error) {
 	if len(uuids) == 0 {
 		return []models.Client{}, nil
 	}
-	return getClientBasicInfo(dbcore.GetDBInstance().Where("uuid IN ?", uuids))
+	return getClientBasicInfo(dbcore.GetDBInstance(), uuids)
 }
 
-func getClientBasicInfo(query *gorm.DB) (clients []models.Client, err error) {
-	err = query.Order("weight ASC").Order("created_at ASC").Order("uuid ASC").Find(&clients).Error
-	if err != nil {
+func getClientBasicInfo(db *gorm.DB, uuids []string) (clients []models.Client, err error) {
+	query := db.Order("weight ASC").Order("created_at ASC").Order("uuid ASC")
+	if len(uuids) != 0 {
+		query = query.Where("uuid IN ?", uuids)
+	}
+	if err := query.Find(&clients).Error; err != nil {
 		return nil, err
 	}
-	baseDB := query.Session(&gorm.Session{NewDB: true})
-	if err := applyClientDisplayFieldsAndPersist(baseDB, clients, time.Now().UTC()); err != nil {
+	// The display and deployment lookups start separate queries on other tables.
+	if err := applyClientDisplayFieldsAndPersist(db, clients, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	if err := applyClientDeploymentStatuses(baseDB, clients); err != nil {
+	if err := applyClientDeploymentStatuses(db, clients); err != nil {
 		return nil, err
 	}
 	return clients, nil
