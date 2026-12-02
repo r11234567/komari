@@ -3,11 +3,11 @@ package connectapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -24,8 +24,7 @@ func TestTelemetryCoveragePreservesZeroAndIsolatesEntitiesAndTags(t *testing.T) 
 			{MetricName: "cpu", EntityID: "other", Tags: map[string]string{"device": "0"}, Start: at, End: at.Add(time.Minute), Reason: "other"},
 		},
 	}
-	budget := metricResponseBudget(100)
-	got, err := connectTelemetryAggregateSeries(context.Background(), "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0}, &budget)
+	got, err := connectTelemetryAggregateSeries(t.Context(), "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +46,7 @@ func TestTelemetryCoveragePreservesZeroAndIsolatesEntitiesAndTags(t *testing.T) 
 	// An unavailable contribution replaces the numeric result for the same
 	// bucket even if another segment provided an otherwise valid subtotal.
 	result.Gaps[0].Tags = map[string]string{"device": "0"}
-	got, err = connectTelemetryAggregateSeries(context.Background(), "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0}, &budget)
+	got, err = connectTelemetryAggregateSeries(t.Context(), "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +65,7 @@ func TestTelemetrySharedLabelsAndIntervalsPreserveWireResponse(t *testing.T) {
 		},
 		Sources: []metric.TelemetrySourceSpan{{EntityID: "node", Tags: tags, Start: at, End: at.Add(2 * time.Minute), Resolution: time.Minute}},
 	}
-	budget := metricResponseBudget(100)
-	series, err := connectTelemetryAggregateSeries(t.Context(), "disk", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0, 1}, &budget)
+	series, err := connectTelemetryAggregateSeries(t.Context(), "disk", "node", metric.Definition{}, metric.AggAvg, time.Minute, false, at, at.Add(2*time.Minute), result, []int{0, 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,24 +91,24 @@ func TestTelemetrySharedLabelsAndIntervalsPreserveWireResponse(t *testing.T) {
 	writers.Wait()
 }
 
-func TestTelemetryGapExpansionStopsAtPointBudget(t *testing.T) {
+func TestTelemetryGapExpansionHonorsCancellation(t *testing.T) {
 	at := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	end := at.Add(time.Hour)
 	result := metric.TelemetryQueryResult{
 		Gaps: []metric.TelemetrySourceSpan{{EntityID: "node", Start: at, End: end}},
 	}
-	budget := metricResponseBudget(2)
-	got, err := connectTelemetryAggregateSeries(t.Context(), "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, true, at, end, result, nil, &budget)
-	if got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Fatalf("gap expansion exceeded the point budget: %v, %v", got, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got, err := connectTelemetryAggregateSeries(ctx, "cpu", "node", metric.Definition{}, metric.AggAvg, time.Minute, true, at, end, result, nil)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("gap expansion ignored cancellation: %v, %v", got, err)
 	}
 }
 
 func TestTelemetryCoverageDisclosesMetricSpecificRetention(t *testing.T) {
 	at := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	result := metric.TelemetryQueryResult{CoverageStart: at.Add(time.Hour), CoverageEnd: at.Add(2 * time.Hour), Points: []metric.AggregatePoint{{MetricName: "cpu", EntityID: "node", Bucket: at.Add(time.Hour), Value: 0, Count: 1}}}
-	budget := metricResponseBudget(100)
-	got, err := connectTelemetryAggregateSeries(context.Background(), "cpu", "node", metric.Definition{RetentionDays: 1}, metric.AggAvg, time.Hour, false, at, at.Add(2*time.Hour), result, []int{0}, &budget)
+	got, err := connectTelemetryAggregateSeries(t.Context(), "cpu", "node", metric.Definition{RetentionDays: 1}, metric.AggAvg, time.Hour, false, at, at.Add(2*time.Hour), result, []int{0})
 	if err != nil {
 		t.Fatal(err)
 	}

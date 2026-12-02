@@ -6,18 +6,6 @@ import (
 	"runtime/debug"
 )
 
-type HistoryReadProfile struct {
-	RecentReads, HistoryReads, ResponsePoints, DecodeBytes int
-}
-
-func CurrentHistoryReadProfile() HistoryReadProfile {
-	profile := detectSQLiteResourceProfile()
-	if profile.CPUCount <= 1 || profile.MemoryBytes <= gib {
-		return HistoryReadProfile{RecentReads: 3, HistoryReads: 1, ResponsePoints: 32_000, DecodeBytes: 12 << 20}
-	}
-	return HistoryReadProfile{RecentReads: 2 * profile.HeavyReadConcurrent, HistoryReads: profile.HeavyReadConcurrent, ResponsePoints: 100_000, DecodeBytes: 32 << 20}
-}
-
 // ConfigurePanelMemoryLimit reserves space for SQLite and other memory that
 // the Go runtime does not track. On a small bare host, also leave room for
 // unrelated services.

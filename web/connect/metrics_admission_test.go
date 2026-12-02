@@ -8,8 +8,14 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/database/dbcore"
+	"github.com/komari-monitor/komari/database/models"
 	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestMetricAdmissionFailsFastAndKeepsRecentLaneAvailable(t *testing.T) {
@@ -19,7 +25,7 @@ func TestMetricAdmissionFailsFastAndKeepsRecentLaneAvailable(t *testing.T) {
 			release()
 		}
 	}()
-	for range connectMetricReadProfile.HistoryReads {
+	for range connectMetricHeavyCapacity / 2 {
 		release, err := acquireMetricReadSlot(context.Background(), 2)
 		if err != nil {
 			t.Fatal(err)
@@ -35,15 +41,47 @@ func TestMetricAdmissionFailsFastAndKeepsRecentLaneAvailable(t *testing.T) {
 	if time.Since(started) > 100*time.Millisecond {
 		t.Fatal("overload queued physical reads")
 	}
-	release, err := acquireMetricReadSlot(context.Background(), 1)
-	if err != nil {
-		t.Fatalf("historical reads starved the recent lane: %v", err)
+	// A normal burst of dashboard requests must still fit in the recent lane,
+	// even with the historical lane at capacity.
+	for i := range 20 {
+		release, err := acquireMetricReadSlot(t.Context(), 1)
+		if err != nil {
+			t.Fatalf("recent read %d hit admission: %v", i+1, err)
+		}
+		held = append(held, release)
 	}
-	release()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := acquireMetricReadSlot(ctx, 1); connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("client cancellation became overload: %v", err)
+	}
+}
+
+func TestQueryMetricsServesValidMultiNodeChart(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	nodes := make([]models.Client, 4)
+	ids := make([]string, len(nodes))
+	for i := range nodes {
+		ids[i] = uuid.NewString()
+		nodes[i] = models.Client{UUID: ids[i], Token: uuid.NewString(), MemTotal: 8 << 30}
+	}
+	require.NoError(t, db.Create(&nodes).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("uuid IN ?", ids).Delete(&models.Client{}).Error)
+	})
+
+	now := time.Now().UTC()
+	client := metricsv1connect.NewMetricsServiceClient(testServer.Client(), testServer.URL)
+	// A ceiling of 10,000 points per series does not mean the server will
+	// return 120,000 points. These derived metrics produce just two each.
+	response, err := client.QueryMetrics(t.Context(), connect.NewRequest(&metricsv1.QueryMetricsRequest{
+		AgentIds: ids, Metrics: []string{connectMetricMemoryTotal, connectMetricSwapTotal, connectMetricDiskTotal},
+		StartTime: timestamppb.New(now.Add(-time.Hour)), EndTime: timestamppb.New(now), MaxPoints: 10_000,
+	}))
+	require.NoError(t, err)
+	require.Len(t, response.Msg.Series, 12)
+	for _, series := range response.Msg.Series {
+		require.Len(t, series.QueryPoints, 2)
 	}
 }
 
@@ -55,7 +93,7 @@ func TestSlowMetricReadDoesNotSuspendOtherCharts(t *testing.T) {
 	// Reproduce the old two-second threshold with an actual held request.
 	time.Sleep(2100 * time.Millisecond)
 	release()
-	for range connectMetricReadProfile.HistoryReads {
+	for range 8 {
 		release, err := acquireMetricReadSlot(context.Background(), 3)
 		if err != nil {
 			t.Fatalf("completed slow read suspended another chart: %v", err)

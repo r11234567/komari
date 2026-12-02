@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand/v2"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,15 +40,13 @@ const (
 	connectMetricCacheTTL      = 5 * time.Second
 )
 
-var connectMetricReadProfile = metricstore.CurrentHistoryReadProfile()
-var connectMetricLightCapacity = int64(connectMetricReadProfile.RecentReads)
-var connectMetricHeavyCapacity = int64(connectMetricReadProfile.HistoryReads * 3)
+var connectMetricLightCapacity = int64(max(32, min(128, runtime.GOMAXPROCS(0)*16)))
+var connectMetricHeavyCapacity = int64(max(24, min(64, runtime.GOMAXPROCS(0)*12)))
 
 // Recent reads have their own lane so multi-day scans cannot starve normal
 // dashboard/live views.
 var connectMetricLightReadGate = semaphore.NewWeighted(connectMetricLightCapacity)
 var connectMetricHeavyReadGate = semaphore.NewWeighted(connectMetricHeavyCapacity)
-var connectMetricLookupGate = semaphore.NewWeighted(connectMetricLightCapacity)
 var connectMetricFlights = struct {
 	sync.Mutex
 	active map[string]*metricReadFlight
@@ -93,10 +91,8 @@ func acquireMetricReadSlot(ctx context.Context, weight int64) (func(), error) {
 		gate = connectMetricHeavyReadGate
 		capacity = connectMetricHeavyCapacity
 	}
-	if weight > 1 {
-		// Each historical read occupies an entire slot. A one-core host must
-		// not run two medium queries while both build response graphs.
-		weight = min(3, capacity)
+	if weight > capacity {
+		weight = capacity
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, connectMetricStoreError(err)
@@ -111,13 +107,6 @@ func acquireMetricReadSlot(ctx context.Context, weight int64) (func(), error) {
 }
 
 func metricReadBusy(wait time.Duration) error {
-	// Spread browser retries without requiring every client to implement its own
-	// jitter. The web queue honours this Retry-After value and keeps its last
-	// rendered chart while waiting.
-	if wait < 2*time.Second {
-		wait = 2 * time.Second
-	}
-	wait += time.Duration(rand.IntN(3)) * time.Second
 	err := connect.NewError(connect.CodeResourceExhausted, errors.New("metric query capacity is busy; retry shortly"))
 	err.Meta().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
 	return err
@@ -351,34 +340,24 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 		return nil, connectError(connect.CodeInvalidArgument, fmtRange("max_points must be between 1 and %d", connectMaxMetricPoints))
 	}
 	metricNames := uniqueStrings(req.Msg.Metrics)
-	if len(metricNames) > 64 {
-		return nil, metricQueryBudgetError()
-	}
-	entityIDs, err := lookupMetricAgentIDs(ctx, req.Msg.AgentIds)
+	entityIDs, err := connectVisibleAgentIDs(ctx, req.Msg.AgentIds)
 	if err != nil {
 		return nil, err
 	}
 	if len(entityIDs) == 0 {
 		return connect.NewResponse(&metricsv1.QueryMetricsResponse{Series: []*metricsv1.MetricsSeries{}}), nil
 	}
-	if len(entityIDs) > connectMetricReadProfile.ResponsePoints/max(1, len(metricNames))/max(2, maxPoints+2) {
-		return nil, metricQueryBudgetError()
-	}
-	weight := connectMetricReadWeight(start, end)
-	if len(entityIDs)*len(metricNames)*(maxPoints+2) > 8_000 || req.Msg.Downsample != nil && !*req.Msg.Downsample {
-		weight = 3
-	}
-	release, err := acquireMetricReadSlot(ctx, weight)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	ctx = metric.WithTelemetryEntities(ctx, entityIDs)
 	store, releaseStore, err := metricstore.AcquireStore(ctx)
 	if err != nil {
 		return nil, connectMetricStoreError(err)
 	}
 	defer releaseStore()
+	release, err := acquireMetricReadSlot(ctx, connectMetricReadWeight(start, end))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	definitions, err := store.ListMetrics(ctx)
 	if err != nil {
 		return nil, connectMetricStoreError(err)
@@ -406,7 +385,6 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 	}
 
 	resultParts := make([][]*metricsv1.MetricsSeries, 0, len(metricNames)*len(entityIDs))
-	budget := metricResponseBudget(connectMetricReadProfile.ResponsePoints)
 	derivedTotals, err := connectDerivedMetricValues(ctx, entityIDs, metricNames)
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
@@ -447,9 +425,6 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 		hasPhysicalQuery := false
 		for _, agentID := range entityIDs {
 			if value, ok := derivedTotals[metricName][agentID]; ok {
-				if err := budget.take(2); err != nil {
-					return nil, err
-				}
 				resultParts = append(resultParts, []*metricsv1.MetricsSeries{connectDerivedMetricSeries(metricName, agentID, definition, value, start, end, downsample, aggregation, interval)})
 				continue
 			}
@@ -480,7 +455,7 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 		// snapshot. This avoids one block/axis scan per metric in a six-metric
 		// page while retaining SeriesBatch for percentile/rate compatibility.
 		if telemetry := store.Telemetry(); telemetry != nil {
-			telemetryBatch, queryErr = telemetry.ChartBatchBounded(ctx, queries, now, connectMetricReadProfile.ResponsePoints, connectMetricReadProfile.DecodeBytes)
+			telemetryBatch, queryErr = telemetry.ChartBatch(ctx, queries, now)
 			batch = make([][]metric.AggregatePoint, len(telemetryBatch))
 			for i, result := range telemetryBatch {
 				batch[i] = result.Points
@@ -492,11 +467,6 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 		}
 		if queryErr != nil {
 			return nil, connectMetricStoreError(queryErr)
-		}
-		for _, points := range batch {
-			if err := budget.take(len(points)); err != nil {
-				return nil, err
-			}
 		}
 		grouped := make([]map[string][]int, len(batch))
 		for _, item := range pendingDownsample {
@@ -511,7 +481,7 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 			}
 			points := grouped[item.queryIndex][item.agentID]
 			if telemetryBatch != nil {
-				resultParts[item.index], err = connectTelemetryAggregateSeries(ctx, item.metricName, item.agentID, item.definition, aggregation, item.interval, req.Msg.FillEmpty, item.start, item.end, telemetryBatch[item.queryIndex], points, &budget)
+				resultParts[item.index], err = connectTelemetryAggregateSeries(ctx, item.metricName, item.agentID, item.definition, aggregation, item.interval, req.Msg.FillEmpty, item.start, item.end, telemetryBatch[item.queryIndex], points)
 				if err != nil {
 					return nil, err
 				}
@@ -524,14 +494,9 @@ func (s *metricsService) queryMetrics(ctx context.Context, req *connect.Request[
 		}
 	}
 	if !downsample && len(rawQueries) > 0 {
-		batch, queryErr := store.QueryRawBatchBounded(ctx, rawQueries, int(budget))
+		batch, queryErr := store.QueryRawBatch(ctx, rawQueries)
 		if queryErr != nil {
 			return nil, connectMetricStoreError(queryErr)
-		}
-		for _, points := range batch {
-			if err := budget.take(len(points)); err != nil {
-				return nil, err
-			}
 		}
 		grouped := make([]map[string][]int, len(batch))
 		for _, item := range pendingRaw {
@@ -651,7 +616,7 @@ func (s *metricsService) getPingStats(ctx context.Context, req *connect.Request[
 	if maxPoints < 1 || maxPoints > connectMaxMetricPoints {
 		return nil, connectError(connect.CodeInvalidArgument, fmtRange("max_points must be between 1 and %d", connectMaxMetricPoints))
 	}
-	entityIDs, err := lookupMetricAgentIDs(ctx, req.Msg.AgentIds)
+	entityIDs, err := connectVisibleAgentIDs(ctx, req.Msg.AgentIds)
 	if err != nil {
 		return nil, err
 	}
@@ -808,33 +773,6 @@ func connectVisibleAgentIDs(ctx context.Context, requested []string) ([]string, 
 		result = append(result, client.UUID)
 	}
 	return result, nil
-}
-
-func lookupMetricAgentIDs(ctx context.Context, requested []string) ([]string, error) {
-	if len(requested) > 1024 {
-		return nil, metricQueryBudgetError()
-	}
-	if !connectMetricLookupGate.TryAcquire(1) {
-		return nil, metricReadBusy(2 * time.Second)
-	}
-	defer connectMetricLookupGate.Release(1)
-	return connectVisibleAgentIDs(ctx, requested)
-}
-
-type metricResponseBudget int
-
-func (b *metricResponseBudget) take(count int) error {
-	if count > int(*b) {
-		return metricQueryBudgetError()
-	}
-	*b -= metricResponseBudget(count)
-	return nil
-}
-
-func metricQueryBudgetError() error {
-	err := connect.NewError(connect.CodeResourceExhausted, errors.New("metric query exceeds the server point budget; select fewer nodes, metrics, or points"))
-	err.Meta().Set("Retry-After", strconv.Itoa(3+rand.IntN(3)))
-	return err
 }
 
 func connectAggregateSeries(metricName, agentID string, definition metric.Definition, aggregation metric.Aggregation, interval time.Duration, fillEmpty bool, start, end time.Time, points []metric.AggregatePoint, selected ...[]int) []*metricsv1.MetricsSeries {

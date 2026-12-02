@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func connectTelemetryAggregateSeries(ctx context.Context, name, id string, definition metric.Definition, aggregation metric.Aggregation, interval time.Duration, fill bool, start, end time.Time, result metric.TelemetryQueryResult, indices []int, budget *metricResponseBudget) ([]*metricsv1.MetricsSeries, error) {
+func connectTelemetryAggregateSeries(ctx context.Context, name, id string, definition metric.Definition, aggregation metric.Aggregation, interval time.Duration, fill bool, start, end time.Time, result metric.TelemetryQueryResult, indices []int) ([]*metricsv1.MetricsSeries, error) {
 	series := connectAggregateSeries(name, id, definition, aggregation, interval, fill, start, end, result.Points, indices)
 	byTags := map[string]*metricsv1.MetricsSeries{}
 	get := func(tags map[string]string) *metricsv1.MetricsSeries {
@@ -83,9 +83,6 @@ func connectTelemetryAggregateSeries(ctx context.Context, name, id string, defin
 			for at := metric.TelemetryBucketStart(span.StartTime.AsTime().UTC(), interval); at.Before(span.EndTime.AsTime()); at = at.Add(interval) {
 				if err := ctx.Err(); err != nil {
 					return nil, connectMetricStoreError(err)
-				}
-				if err := budget.take(1); err != nil {
-					return nil, err
 				}
 				points[at.UnixNano()] = &metricsv1.QueryPoint{ObservedAt: timestamppb.New(at), SourceInterval: span.SourceInterval, Coverage: "unavailable", CoverageReason: span.Reason}
 			}
