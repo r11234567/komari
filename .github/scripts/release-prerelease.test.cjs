@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync, mkdtempSync, writeFileSync, mkdirSync, rmSync } = require('node:fs');
+const { copyFileSync, readFileSync, mkdtempSync, writeFileSync, mkdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -11,7 +11,7 @@ function step(name) {
     .split('\n      - name:')[0].split('\n  build-')[0]
     .split('\n').map(line => line.startsWith('          ') ? line.slice(10) : line).join('\n');
 }
-function run(name, env) {
+function run(name, env, changelog = '## 2.4.8\n\n- Release notes.\n') {
   const dir = mkdtempSync(join(tmpdir(), 'komari-prerelease-'));
   const output = join(dir, 'outputs');
   try {
@@ -22,6 +22,9 @@ function run(name, env) {
     stub('node', 'test "$REQUIRE_UPDATE_SIGNATURE" = 1 && test "$2" = --check-key');
     mkdirSync(join(dir, 'scripts/release'), { recursive: true });
     writeFileSync(join(dir, 'scripts/release/check-stable.sh'), 'test "$1" = "$INPUT_TAG" && test "$2" = "$GITHUB_SHA"\n');
+    mkdirSync(join(dir, 'scripts/ci'));
+    copyFileSync(join(__dirname, '../../scripts/ci/read-changelog.sh'), join(dir, 'scripts/ci/read-changelog.sh'));
+    if (changelog !== null) writeFileSync(join(dir, 'CHANGELOG.md'), changelog);
     writeFileSync(output, '');
     const result = spawnSync(process.env.KOMARI_TEST_BASH || 'bash', ['--noprofile', '--norc', '-c', 'export PATH="$(pwd)/bin:$PATH"\n' + step(name)], {
       cwd: dir, encoding: 'utf8', env: { ...process.env,
@@ -38,7 +41,7 @@ function run(name, env) {
 }
 
 test('dev release retains exact source SHA, version and version hash without consulting latest', () => {
-  const result = run('Validate release metadata', { STUB_API_FAIL: 'true' });
+  const result = run('Validate release metadata', { STUB_API_FAIL: 'true' }, null);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.outputs, /source_ref=abc1234[0]{33}/);
   assert.match(result.outputs, /version=2\.4\.7-dev\.20261103\.1/);
@@ -60,5 +63,15 @@ test('stable dispatch requires the reviewed SHA and a published rollback version
 test('invalid tags and failed or malformed release lookup fail closed', () => {
   for (const RELEASE_TAG of ['main', '2.4.7-dev', '2.4.7;echo bad', '2.4.7-rc.1']) {
     assert.notEqual(run('Validate release metadata', { RELEASE_TAG }).status, 0);
+  }
+});
+
+test('stable dispatch requires one non-empty changelog section for its tag', () => {
+  const env = { EVENT_NAME: 'workflow_dispatch', INPUT_TAG: '2.4.8' };
+  for (const changelog of [null, '## 2.4.7\n\n- Previous release.\n', '## 2.4.8\n\n',
+    '## 2.4.8\n\n- Notes.\n\n## 2.4.8\n\n- Duplicate.\n']) {
+    const result = run('Validate release metadata', env, changelog);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Expected one non-empty changelog section: ## 2\.4\.8/);
   }
 });
