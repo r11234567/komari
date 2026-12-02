@@ -76,9 +76,9 @@ func summarizeDashboardTrafficToday(clientList []models.Client, usage map[string
 		}
 		if node.Included {
 			node.Billable = node.ruleUsage
+			result.up += adjusted.Up
+			result.down += adjusted.Down
 		}
-		result.up += adjusted.Up
-		result.down += adjusted.Down
 		result.FleetBillable += node.Billable
 		result.nodes[client.UUID] = node
 	}

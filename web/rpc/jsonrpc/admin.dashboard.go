@@ -476,12 +476,8 @@ func readDashboardTrafficLedger(ctx context.Context, db *gorm.DB, clientIDs []st
 			result.nodeThrough = make(map[string]time.Time, len(clientIDs))
 		}
 		result.todayErr = tx.Transaction(func(dayTx *gorm.DB) error {
-			var current []models.TrafficDailyLedger
-			if err := dayTx.Select("client, up_bytes, down_bytes").Where("day = ?", today.Format(time.DateOnly)).Find(&current).Error; err != nil {
+			if result.todayUsage, err = trafficledger.ReadDailyUsage(ctx, dayTx, today, ""); err != nil {
 				return err
-			}
-			for _, row := range current {
-				result.todayUsage[row.Client] = trafficledger.Usage{Up: row.UpBytes, Down: row.DownBytes}
 			}
 			for offset := 0; offset < len(clientIDs); offset += 128 {
 				ids := clientIDs[offset:min(offset+128, len(clientIDs))]
@@ -590,9 +586,9 @@ func summarizeDashboardTraffic(clientList []models.Client, rows []models.Traffic
 			trafficledger.Usage{Up: row.UpBytes, Down: row.DownBytes},
 			adjustments[row.Client+"\x00"+row.Day],
 		)
-		day.Up += usage.Up
-		day.Down += usage.Down
 		if client.Price > 0 {
+			day.Up += usage.Up
+			day.Down += usage.Down
 			day.Billable += trafficledger.BillableUsage(client.TrafficLimitType, usage.Up, usage.Down)
 		}
 		seen[row.Client+"\x00"+row.Day] = struct{}{}

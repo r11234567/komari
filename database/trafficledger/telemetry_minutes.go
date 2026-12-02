@@ -55,6 +55,7 @@ type TelemetryReadInfo struct {
 	AccountingThrough time.Time
 	MissingClients    int
 	CompleteSince     time.Time
+	UnplacedTraffic   bool
 }
 
 func TelemetryUsageSnapshot(ctx context.Context, clients []string, start, end time.Time, interval time.Duration) (map[string]Usage, map[string][]HourlyUsage, TelemetryReadInfo, error) {
@@ -163,6 +164,31 @@ func telemetryUsageBatch(ctx context.Context, db *gorm.DB, clients []string, sta
 				ids := trendClients[offset:min(offset+telemetryClientBatch, len(trendClients))]
 				if err := readTelemetryMinutes(tx, ids, trendStates, trendStart, end, interval, emit); err != nil {
 					return err
+				}
+				// Billing keeps known deltas across long gaps, but their timing
+				// is unknown. Remove the lump sum from the chart bucket at the
+				// same instant allocateTrafficRange assigned it to the ledger.
+				var gaps []models.TelemetryTrafficGap
+				if err := tx.Select("client", "end", "up_bytes", "down_bytes").
+					Where("client IN ? AND kind = ? AND end > ? AND end <= ? AND (up_bytes > 0 OR down_bytes > 0)",
+						ids, "long_interval", trendStart.UnixNano(), end.UnixNano()+1).
+					Limit(telemetryMaxResultGroups + 1).Find(&gaps).Error; err != nil {
+					return err
+				}
+				if len(gaps) > telemetryMaxResultGroups {
+					return metric.ErrTelemetryBackpressure
+				}
+				for _, gap := range gaps {
+					bucket := time.Unix(0, gap.End-1).UTC().Truncate(interval).UnixNano()
+					if value, ok := groups[gap.Client][bucket]; ok {
+						up, down := min(value.Up, gap.UpBytes), min(value.Down, gap.DownBytes)
+						value.Up, value.Down = value.Up-up, value.Down-down
+						groups[gap.Client][bucket] = value
+						total := totals[gap.Client]
+						total.Up, total.Down = total.Up-up, total.Down-down
+						totals[gap.Client] = total
+						info.UnplacedTraffic = info.UnplacedTraffic || up > 0 || down > 0
+					}
 				}
 			}
 		}

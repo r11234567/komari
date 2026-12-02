@@ -124,7 +124,7 @@ func TestFormatTrafficReportLineSeparatesDirections(t *testing.T) {
 		Up:   1024,
 		Down: 2 * 1024,
 	}, true, false)
-	assert.Equal(t, "server-a 昨日流量：上行 1.00 KB，下行 2.00 KB", line)
+	assert.Equal(t, "server-a 昨日流量：上行 1.02 kB，下行 2.05 kB", line)
 
 	line = formatTrafficReportLine(models.Client{UUID: "client-a"}, "上周流量", trafficUsage{}, true, false)
 	assert.Equal(t, "client-a 上周流量：上行 0 B，下行 0 B", line)
@@ -144,11 +144,11 @@ func TestFormatTrafficReportLineSupportsBillingAndCombinedContent(t *testing.T) 
 	usage := trafficUsage{Up: 1024, Down: 2 * 1024}
 
 	assert.Equal(t,
-		"server-a 昨日流量：计费流量 3.00 KB（sum）",
+		"server-a 昨日流量：计费流量 3.07 kB（sum）",
 		formatTrafficReportLine(client, "昨日流量", usage, false, true),
 	)
 	assert.Equal(t,
-		"server-a 昨日流量：上行 1.00 KB，下行 2.00 KB，计费流量 3.00 KB（sum）",
+		"server-a 昨日流量：上行 1.02 kB，下行 2.05 kB，计费流量 3.07 kB（sum）",
 		formatTrafficReportLine(client, "昨日流量", usage, true, true),
 	)
 }
@@ -159,8 +159,8 @@ func TestFormatTrafficReportLineIgnoresResetQuotaFields(t *testing.T) {
 		TrafficResetAllowance: 1024, TrafficResetCycle: "2026-08-01",
 	}
 	line := formatTrafficReportLine(client, "period", trafficUsage{Up: 1024, Down: 2 * 1024}, false, true)
-	assert.Contains(t, line, "2.00 KB")
-	assert.NotContains(t, line, "3.00 KB")
+	assert.Contains(t, line, "2.05 kB")
+	assert.NotContains(t, line, "3.07 kB")
 }
 
 func TestFormatTrafficReportLineExcludesBillingForFreeClients(t *testing.T) {
@@ -169,7 +169,7 @@ func TestFormatTrafficReportLineExcludesBillingForFreeClients(t *testing.T) {
 
 	assert.Empty(t, formatTrafficReportLine(client, "昨日流量", usage, false, true))
 	assert.Equal(t,
-		"free-server 昨日流量：上行 1.00 KB，下行 2.00 KB",
+		"free-server 昨日流量：上行 1.02 kB，下行 2.05 kB",
 		formatTrafficReportLine(client, "昨日流量", usage, true, true),
 	)
 }

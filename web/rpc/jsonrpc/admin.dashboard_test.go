@@ -337,7 +337,7 @@ func TestSummarizeDashboardTrafficExcludesFreeClientsFromBilling(t *testing.T) {
 	if !summary.HistoryReady {
 		t.Fatal("complete dashboard history reported as incomplete")
 	}
-	if summary.TodayUp != 120 || summary.TodayDown != 120 || summary.TodayBillable != 140 {
+	if summary.TodayUp != 100 || summary.TodayDown != 40 || summary.TodayBillable != 140 {
 		t.Fatalf("unexpected today totals: %#v", summary)
 	}
 	assert.Equal(t, []string{"a", "b"}, []string{summary.Ranking[0].UUID, summary.Ranking[1].UUID})
@@ -346,6 +346,8 @@ func TestSummarizeDashboardTrafficExcludesFreeClientsFromBilling(t *testing.T) {
 	if got := summary.Daily[0].Billable; got != 30 {
 		t.Fatalf("historical billable = %d, want 30", got)
 	}
+	assert.Equal(t, int64(10), summary.Daily[0].Up)
+	assert.Equal(t, int64(20), summary.Daily[0].Down)
 	if len(summary.Daily) != trafficledger.DashboardHistoryDays {
 		t.Fatalf("daily points = %d, want %d", len(summary.Daily), trafficledger.DashboardHistoryDays)
 	}

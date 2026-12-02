@@ -470,6 +470,24 @@ func SumRange(ctx context.Context, db *gorm.DB, clientID string, startDay, endDa
 	return usage, nil
 }
 
+// ReadDailyUsage reads the business ledger, including the still-open day, from
+// the caller's snapshot. A node may have no row yet today.
+func ReadDailyUsage(ctx context.Context, db *gorm.DB, day time.Time, clientID string) (map[string]Usage, error) {
+	query := db.WithContext(ctx).Select("client", "up_bytes", "down_bytes").Where("day = ?", dayKey(BeijingDay(day)))
+	if clientID != "" {
+		query = query.Where("client = ?", clientID)
+	}
+	var rows []models.TrafficDailyLedger
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	result := make(map[string]Usage, len(rows))
+	for _, row := range rows {
+		result[row.Client] = Usage{Up: row.UpBytes, Down: row.DownBytes}
+	}
+	return result, nil
+}
+
 // MetricUsage computes exact report traffic from retained metric points. The
 // end boundary is inclusive to match metric-store range queries.
 func MetricUsage(ctx context.Context, clientID string, start, end time.Time) (Usage, error) {
