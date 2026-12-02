@@ -9,6 +9,9 @@ on:
       candidate_tag:
         required: true
         type: string
+      source_sha:
+        required: true
+        type: string
       image_digest:
         required: true
         type: string
@@ -24,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -39,6 +43,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREVIOUS: ${{ inputs.previous_tag }}
           CANDIDATE: ${{ inputs.candidate_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           set -euo pipefail
           gh release download "$PREVIOUS" --dir previous -p komari-linux-amd64 -p SHA256SUMS
@@ -50,7 +55,7 @@ jobs:
           chmod +x previous/komari-linux-amd64 candidate/komari-linux-amd64
           previous/komari-linux-amd64 version --json | jq -e --arg tag "$PREVIOUS" '.version == $tag'
           candidate/komari-linux-amd64 version --json |
-            jq -e --arg tag "$CANDIDATE" --arg hash "${GITHUB_SHA::7}" '.version == $tag and .hash == $hash'
+            jq -e --arg tag "$CANDIDATE" --arg hash "${SOURCE_SHA::7}" '.version == $tag and .hash == $hash'
       - name: Verify cold backup, rollback and Docker volume upgrade
         env:
           PREVIOUS: ${{ inputs.previous_tag }}

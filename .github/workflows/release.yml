@@ -2,20 +2,13 @@ name: Release / Attach Release Binaries
 
 on:
   release:
-    # Stable releases use the staged workflow_dispatch path.
     types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: New stable tag (MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-fixN)
-        required: true
-        type: string
-      source_sha:
-        description: Reviewed main commit (full SHA)
-        required: true
-        type: string
+  workflow_run:
+    workflows: ["CI","Security / CodeQL"]
+    branches: [main]
+    types: [completed]
 concurrency:
-  group: stable-panel-release
+  group: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.head_commit.message, 'chore(release):'))) && 'stable-panel-release' || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -28,8 +21,29 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  release-intent:
+    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.head_commit.message, 'chore(release):') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.intent.outputs.tag }}
+      sha: ${{ steps.intent.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select the checked release commit
+        id: intent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/release-intent.cjs
+
   prepare:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.release.prerelease && contains(github.event.release.tag_name, '-dev.')) }}
+    needs: release-intent
+    if: ${{ !cancelled() && (needs.release-intent.outputs.tag != '' || (github.event.release.prerelease && contains(github.event.release.tag_name, '-dev.'))) }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.validate.outputs.version }}
@@ -39,6 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.release-intent.outputs.sha || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-node@v5
@@ -51,8 +66,8 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_BODY: ${{ github.event.release.body }}
           RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_SHA: ${{ inputs.source_sha }}
+          STABLE_TAG: ${{ needs.release-intent.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-intent.outputs.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
           KOMARI_UPDATE_SIGNING_KEY: ${{ secrets.KOMARI_UPDATE_SIGNING_KEY }}
           KOMARI_UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.KOMARI_UPDATE_SIGNING_PUBLIC_KEY }}
@@ -60,19 +75,19 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$RELEASE_TAG"
-          VERSION_HASH="${GITHUB_SHA::7}"
+          VERSION_HASH="${SOURCE_SHA::7}"
           previous=""
           stable_tag='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-fix[1-9][0-9]*)?$'
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           if [ "$EVENT_NAME" = "release" ]; then
             [[ "$RELEASE_PRERELEASE" == true && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]{8}\.[0-9]+$ ]]
             hash=$(printf '%s\n' "$RELEASE_BODY" | sed -n 's/.*komari-version-hash:[[:space:]]*\([A-Za-z0-9]\{7\}\).*/\1/p' | head -n 1)
             VERSION_HASH="${hash:-$VERSION_HASH}"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
-            VERSION="$INPUT_TAG"
-            [[ "$VERSION" =~ $stable_tag && "$(git rev-parse HEAD)" == "$INPUT_SHA" ]]
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
+            VERSION="$STABLE_TAG"
+            [[ "$VERSION" =~ $stable_tag ]]
             bash scripts/ci/read-changelog.sh "$VERSION" > /dev/null
-            bash scripts/release/check-stable.sh "$VERSION" "$INPUT_SHA"
+            bash scripts/release/check-stable.sh "$VERSION" "$SOURCE_SHA"
             REQUIRE_UPDATE_SIGNATURE=1 node scripts/release/update-manifest.mjs --check-key
             previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             [[ "$previous" =~ $stable_tag ]]
@@ -80,7 +95,7 @@ jobs:
             exit 1
           fi
           [[ "$VERSION_HASH" =~ ^[A-Za-z0-9]{7}$ ]] || { echo "Invalid version identifier: $VERSION_HASH" >&2; exit 1; }
-          echo "source_ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_hash=$VERSION_HASH" >> "$GITHUB_OUTPUT"
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
@@ -281,6 +296,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
           persist-credentials: false
 
       - name: Download release binaries
@@ -331,21 +347,23 @@ jobs:
         run: gh workflow run generate-release-notes.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$VERSION"
 
   verify-previous-release:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_run'
     needs: [prepare, build-and-push-docker]
     uses: ./.github/workflows/self-update-integration.yml
     with:
       previous_tag: ${{ needs.prepare.outputs.previous }}
       candidate_tag: ${{ needs.prepare.outputs.version }}
+      source_sha: ${{ needs.prepare.outputs.source_ref }}
       image_digest: ${{ needs.build-and-push-docker.outputs.digest }}
 
   publish-stable:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_run'
     needs: [prepare, build-and-push-docker, verify-previous-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-node@v5
@@ -367,6 +385,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           VERSION_HASH: ${{ needs.prepare.outputs.version_hash }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_ref }}
           PREVIOUS: ${{ needs.prepare.outputs.previous }}
           DIGEST: ${{ needs.build-and-push-docker.outputs.digest }}
           REQUIRE_UPDATE_SIGNATURE: '1'
@@ -375,7 +394,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" == "$PREVIOUS" ]]
-          bash scripts/release/check-stable.sh "$VERSION" "$GITHUB_SHA" "$RUNNER_TEMP/pins.json"
+          bash scripts/release/check-stable.sh "$VERSION" "$SOURCE_SHA" "$RUNNER_TEMP/pins.json"
           jq --arg img "$DIGEST" --arg old "$PREVIOUS" '. + {image_digest:$img,upgrade_from:$old}' "$RUNNER_TEMP/pins.json" > release-assets/release-pins.json
           (cd release-assets && sha256sum komari-linux-* komari-windows-* release-pins.json > SHA256SUMS)
           node scripts/release/update-manifest.mjs release-assets
@@ -385,8 +404,9 @@ jobs:
           test "$(find release-assets -maxdepth 1 -type f -name 'komari-windows-*.exe' | wc -l)" -eq 3
           printf '<!-- komari-release-notes: manual -->\n<!-- komari-version-hash: %s -->\n\nVerified upgrade from %s. See release-pins.json for exact sources.\n\n' "$VERSION_HASH" "$PREVIOUS" > notes.md
           bash scripts/ci/read-changelog.sh "$VERSION" >> notes.md
-          gh release create "$VERSION" release-assets/* --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
+          gh release create "$VERSION" release-assets/* --draft --target "$SOURCE_SHA" --title "$VERSION" --notes-file notes.md
           lib=third_party/komari-proto/scripts/ci
-          node scripts/release/panel-stable.cjs draft "$GITHUB_SHA" "$VERSION" release-assets/*
+          node "$lib/stable-release.cjs" main komari "$SOURCE_SHA" build.yml codeql.yml
+          node scripts/release/panel-stable.cjs draft "$SOURCE_SHA" "$VERSION" release-assets/*
           bash "$lib/publish-stable-image.sh" "$VERSION" "${REGISTRY}/${IMAGE_NAME}" "$DIGEST"
-          test "$(node scripts/release/panel-stable.cjs latest "$GITHUB_SHA" SHA256SUMS komari-update.json komari-update.json.sig release-pins.json)" = "$VERSION"
+          test "$(node scripts/release/panel-stable.cjs latest "$SOURCE_SHA" SHA256SUMS komari-update.json komari-update.json.sig release-pins.json)" = "$VERSION"
