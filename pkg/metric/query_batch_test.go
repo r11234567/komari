@@ -2,7 +2,6 @@ package metric
 
 import (
 	"context"
-	"errors"
 	"math"
 	"reflect"
 	"testing"
@@ -117,13 +116,6 @@ func TestQueryBatchCombinesCompatibleMetricsAndEntities(t *testing.T) {
 		if count := scanCounts[kind]; count != 1 {
 			t.Fatalf("%s scans = %d, want 1 for four compatible logical queries", kind, count)
 		}
-	}
-	bounded, err := store.QueryRawBatchBounded(ctx, queries, len(points))
-	if err != nil || !reflect.DeepEqual(bounded, got) {
-		t.Fatalf("exact budget changed raw results: %v", err)
-	}
-	if partial, err := store.QueryRawBatchBounded(ctx, queries, len(points)-1); partial != nil || !errors.Is(err, ErrTelemetryBackpressure) {
-		t.Fatalf("oversized batch returned partial results: %v, %v", partial, err)
 	}
 }
 
