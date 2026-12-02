@@ -11,6 +11,8 @@
 
 首次切换时，先合入四库的工作流，再发布 Proto。只把子模块更新到已发布标签的实际提交；先更新 Agent 并发布，再更新 Web 的 Proto 和安装器固定值并发布，最后更新 Panel 的两个子模块。安装器哈希从 Agent 发布标签所指提交的 `install.sh` 和 `install.ps1` 原始文件计算。若依赖的 `latest` 在审批或构建期间变化，重新审查并更新固定值。正式 tag 不移动、不复用；请启用仓库的正式标签保护，避免人工改写。
 
+发版 PR 需在各仓库根目录的 `CHANGELOG.md` 加上唯一的 `## <正式标签>` 段落，按上一正式版写清重要变更、兼容性和升级注意事项。正式版工作流用该段生成 GitHub Release 说明；没有对应段落或内容为空会拒绝发布。
+
 Panel 仓库需要 Ed25519 PKCS#8 私钥 secret `KOMARI_UPDATE_SIGNING_KEY`（Base64）和对应 32 字节原始公钥变量 `KOMARI_UPDATE_SIGNING_PUBLIC_KEY`（Base64）。主机上的信任配置见[更新指南](../guides/deployment/panel-updates.md)。没有匹配签名的候选不能成为正式版。
 
 Panel 发布前会下载上一正式版及其校验文件，用刚构建的候选二进制验证 systemd 升级和强制回滚，验证回滚恢复旧二进制、两条路径均保留登录和数据，并用持久卷验证 Docker 升级。候选清单验签与 systemd 换包事务分别验证。实际放行时还应记录上一版 Agent 连接和指标接收、Windows Agent 原地升级和休眠唤醒的实测结果；Docker 和 WSL 验证不替代真实节点的内核验证。
