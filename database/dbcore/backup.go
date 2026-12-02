@@ -8,6 +8,7 @@ import (
 	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/internal/restorearchive"
 	"github.com/komari-monitor/komari/pkg/historyexport"
+	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
 	"os"
 	"path/filepath"
@@ -186,6 +187,54 @@ func backupDataDirectory(dataDir, destination string, exclude map[string]struct{
 	}
 	overlays := append([]map[string]string{{"exports-v2": snapshot}}, extraOverlays...)
 	return zipDirectoryExcluding(dataDir, destination, exclude, overlays...)
+}
+
+const upgradeBackupName = "upgrade-20060102-150405.zip"
+
+// Rotate only after the new rollback package has been written and synced.
+func rotateUpgradeBackup(dataDir, backupDir string, now time.Time) (string, error) {
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return "", err
+	}
+	// Preserve an existing archive if two version changes use the same second.
+	now = now.UTC()
+	var path string
+	for {
+		path = filepath.Join(backupDir, now.Format(upgradeBackupName))
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			break
+		} else if err != nil {
+			return "", err
+		}
+		now = now.Add(time.Second)
+	}
+	if err := backupDataDirectory(dataDir, path, nil, false); err != nil {
+		return "", err
+	}
+	if err := pruneUpgradeBackups(backupDir, filepath.Base(path)); err != nil {
+		logger.Warnf("dbcore", "[upgrade-backup] failed to remove superseded archives: %v", err)
+	}
+	return path, nil
+}
+
+func pruneUpgradeBackups(dir, keep string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keep || !entry.Type().IsRegular() || len(name) != len(upgradeBackupName) {
+			continue
+		}
+		if _, parseErr := time.Parse(upgradeBackupName, name); parseErr != nil {
+			continue
+		}
+		if removeErr := os.Remove(filepath.Join(dir, name)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}
+	return err
 }
 
 func snapshotExternalDatabaseForBackup(customPath string) (string, error) {
