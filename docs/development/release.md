@@ -1,6 +1,6 @@
 # 发布和开发预发行
 
-[源码构建](build.md)固定递归子模块和 npm 锁。四个仓库各自发布一个 GitHub 正式 `latest`，发布顺序为 **Proto → Agent → Web → Panel**。稳定版工作流只从 `main` 手动触发，填写新版本和已审查的完整 `source_sha`。校验通过后上传到草稿，检查标签目标与完整资产，再推广为 `latest`。快照和开发预发行不会改写正式 `latest`。
+[源码构建](build.md)固定递归子模块和 npm 锁。四个仓库各自发布一个 GitHub 正式 `latest`，发布顺序为 **Proto → Agent → Web → Panel**。每个待发布仓库把 `chore(release): <正式标签>` 提交合进 `main` 即可，版本从提交标题读取，SHA 取自该次 CI。普通合并不发版。校验通过后上传到草稿，检查标签目标与完整资产，再推广为 `latest`。快照和开发预发行不会改写正式 `latest`。
 
 | 顺序 | 工作流 | 发布时的依赖 |
 | --- | --- | --- |
@@ -11,7 +11,9 @@
 
 首次切换时，先合入四库的工作流，再发布 Proto。只把子模块更新到已发布标签的实际提交；先更新 Agent 并发布，再更新 Web 的 Proto 和安装器固定值并发布，最后更新 Panel 的两个子模块。安装器哈希从 Agent 发布标签所指提交的 `install.sh` 和 `install.ps1` 原始文件计算。若依赖的 `latest` 在审批或构建期间变化，重新审查并更新固定值。正式 tag 不移动、不复用；请启用仓库的正式标签保护，避免人工改写。
 
-发版 PR 需在各仓库根目录的 `CHANGELOG.md` 加上唯一的 `## <正式标签>` 段落，按上一正式版写清重要变更、兼容性和升级注意事项。正式版工作流用该段生成 GitHub Release 说明；没有对应段落或内容为空会拒绝发布。
+发版 PR 需在各仓库根目录的 `CHANGELOG.md` 加上唯一的 `## <正式标签>` 段落，按上一正式版写清重要变更、兼容性和升级注意事项。Squash 合并时保留标题，例如 `chore(release): v0.1.39`（Proto）、`chore(release): 2.4.9` 或 `chore(release): 2.4.9-fix1`（仅 Panel 支持 `-fixN`）。GitHub 自动追加的 `(#PR编号)` 可以保留。正式版工作流用对应段落生成 GitHub Release 说明；没有对应段落或内容为空会拒绝发布。
+
+Proto 等待 CI；Agent、Web 和 Panel 等待同一个 SHA 的 CI 与 CodeQL。检查完成事件会自动接棒，不用手动运行发布工作流，也不用等待脚本轮询。候选必须仍是 `main` 顶端提交，发布期间先不要合入下一条提交。如果 CI 临时失败，重跑该次 CI；如果代码或依赖需要修正，以新的 `chore(release)` 提交作为候选。已经公开的同版本同 SHA 会跳过；遇到草稿、资产缺失或同版本 SHA 冲突时先排查状态。
 
 Panel 仓库需要 Ed25519 PKCS#8 私钥 secret `KOMARI_UPDATE_SIGNING_KEY`（Base64）和对应 32 字节原始公钥变量 `KOMARI_UPDATE_SIGNING_PUBLIC_KEY`（Base64）。主机上的信任配置见[更新指南](../guides/deployment/panel-updates.md)。没有匹配签名的候选不能成为正式版。
 
