@@ -70,6 +70,7 @@ jobs:
             [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
             VERSION="$INPUT_TAG"
             [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(git rev-parse HEAD)" == "$INPUT_SHA" ]]
+            bash scripts/ci/read-changelog.sh "$VERSION" > /dev/null
             bash scripts/release/check-stable.sh "$VERSION" "$INPUT_SHA"
             REQUIRE_UPDATE_SIGNATURE=1 node scripts/release/update-manifest.mjs --check-key
             previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
@@ -381,7 +382,8 @@ jobs:
           node scripts/release/update-manifest.mjs --verify release-assets
           test "$(find release-assets -maxdepth 1 -type f -name 'komari-linux-*' | wc -l)" -eq 5
           test "$(find release-assets -maxdepth 1 -type f -name 'komari-windows-*.exe' | wc -l)" -eq 3
-          printf '<!-- komari-version-hash: %s -->\n\nVerified upgrade from %s. See release-pins.json for exact sources.\n\nDev: peer-IP evidence, QGA audit and forensic archives. Third-party plugin compatibility is experimental. Latency alerts are not included.\n' "$VERSION_HASH" "$PREVIOUS" > notes.md
+          printf '<!-- komari-release-notes: manual -->\n<!-- komari-version-hash: %s -->\n\nVerified upgrade from %s. See release-pins.json for exact sources.\n\n' "$VERSION_HASH" "$PREVIOUS" > notes.md
+          bash scripts/ci/read-changelog.sh "$VERSION" >> notes.md
           gh release create "$VERSION" release-assets/* --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
           lib=third_party/komari-proto/scripts/ci
           node "$lib/stable-release.cjs" draft komari "$GITHUB_SHA" "$VERSION" release-assets/*

@@ -2,7 +2,7 @@
 
 本仓库是 [Komari Monitor](https://github.com/komari-monitor/komari) 的独立 Fork，用于自托管监测和管理运行 Komari Agent 的节点。
 
-[English](README.md) · [本库文档](docs/README.md) · [面板发布](https://github.com/r11234567/komari/releases) · [Agent 发布](https://github.com/r11234567/komari-agent/releases)
+[English](README.md) · [本库文档](docs/README.md) · [更新日志](CHANGELOG.md) · [面板发布](https://github.com/r11234567/komari/releases) · [Agent 发布](https://github.com/r11234567/komari-agent/releases)
 
 - [安装、升级和备份](docs/guides/deployment/README.md)
 - [面板操作](docs/guides/operations/README.md)，包括实时流量观测和独立的流量账本
