@@ -66,6 +66,14 @@ test('invalid tags and failed or malformed release lookup fail closed', () => {
   }
 });
 
+test('stable Panel hotfix accepts a prior hotfix as the rollback version', () => {
+  const env = { EVENT_NAME: 'workflow_dispatch', INPUT_TAG: '2.4.8-fix2', STUB_PREVIOUS: '2.4.8-fix1' };
+  const result = run('Validate release metadata', env, '## 2.4.8-fix2\n\n- Hotfix notes.\n');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.outputs, /previous=2\.4\.8-fix1/);
+  assert.notEqual(run('Validate release metadata', { ...env, STUB_PREVIOUS: '2.4.8-fix0' }).status, 0);
+});
+
 test('stable dispatch requires one non-empty changelog section for its tag', () => {
   const env = { EVENT_NAME: 'workflow_dispatch', INPUT_TAG: '2.4.8' };
   for (const changelog of [null, '## 2.4.7\n\n- Previous release.\n', '## 2.4.8\n\n',

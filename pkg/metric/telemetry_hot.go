@@ -8,6 +8,10 @@ import (
 )
 
 func (t *Telemetry) ReadHot(ctx context.Context, q Query, now time.Time) ([]Point, error) {
+	return t.readHot(ctx, q, now, 10_000)
+}
+
+func (t *Telemetry) readHot(ctx context.Context, q Query, now time.Time, maxPoints int) ([]Point, error) {
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
@@ -20,9 +24,9 @@ func (t *Telemetry) ReadHot(ctx context.Context, q Query, now time.Time) ([]Poin
 	}
 	bounded := q.Limit == 0
 	if bounded {
-		q.Limit = 10000
+		q.Limit = maxPoints
 	}
-	if q.Limit > 10000 || q.Offset > 10000 {
+	if q.Limit > maxPoints || q.Offset > 10_000 {
 		return nil, ErrTelemetryBackpressure
 	}
 	where := "s.metric=? AND h.observed>=? AND h.observed<=?"

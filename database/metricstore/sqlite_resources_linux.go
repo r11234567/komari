@@ -14,6 +14,21 @@ import (
 
 func detectEffectiveResources() (int64, int) {
 	memoryBytes := linuxPhysicalMemory()
+	if limit := panelCgroupMemoryLimit(); limit > 0 && (memoryBytes <= 0 || limit < memoryBytes) {
+		memoryBytes = limit
+	}
+	cpuCount := min(runtime.NumCPU(), runtime.GOMAXPROCS(0))
+	if quota := linuxCPUQuota(); quota > 0 && quota < cpuCount {
+		cpuCount = quota
+	}
+	if cpuset := linuxCPUSetCount(); cpuset > 0 && cpuset < cpuCount {
+		cpuCount = cpuset
+	}
+	return memoryBytes, cpuCount
+}
+
+func panelCgroupMemoryLimit() int64 {
+	var memoryBytes int64
 	paths := []string{"/sys/fs/cgroup/memory/memory.limit_in_bytes"}
 	for _, dir := range linuxCgroupV2Directories() {
 		paths = append(paths, filepath.Join(dir, "memory.max"))
@@ -23,14 +38,7 @@ func detectEffectiveResources() (int64, int) {
 			memoryBytes = limit
 		}
 	}
-	cpuCount := runtime.NumCPU()
-	if quota := linuxCPUQuota(); quota > 0 && quota < cpuCount {
-		cpuCount = quota
-	}
-	if cpuset := linuxCPUSetCount(); cpuset > 0 && cpuset < cpuCount {
-		cpuCount = cpuset
-	}
-	return memoryBytes, cpuCount
+	return memoryBytes
 }
 
 func linuxPhysicalMemory() int64 {

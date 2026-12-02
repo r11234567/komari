@@ -41,6 +41,37 @@ func (s *Store) QueryBatch(ctx context.Context, queries []Query) ([][]Point, err
 // points, with one physical scan (or a bounded number of parameter chunks).
 // Results preserve input order and each query's independent paging semantics.
 func (s *Store) QueryRawBatch(ctx context.Context, queries []Query) ([][]Point, error) {
+	return s.queryRawBatch(ctx, queries, nil)
+}
+
+// QueryRawBatchBounded refuses an oversized chart instead of materializing a
+// full set of raw queries and then truncating or discarding their points.
+func (s *Store) QueryRawBatchBounded(ctx context.Context, queries []Query, maxPoints int) ([][]Point, error) {
+	if maxPoints <= 0 {
+		return nil, ErrTelemetryBackpressure
+	}
+	return s.queryRawBatch(ctx, queries, &maxPoints)
+}
+
+// The legacy backends collect points in several storage-specific loops.
+type rawBatchBudgetKey struct{}
+
+func rawBatchRoom(ctx context.Context, count int) bool {
+	remaining, _ := ctx.Value(rawBatchBudgetKey{}).(*int)
+	return remaining == nil || count <= *remaining
+}
+
+func chargeRawBatch(ctx context.Context, count int) error {
+	if remaining, _ := ctx.Value(rawBatchBudgetKey{}).(*int); remaining != nil {
+		if count > *remaining {
+			return ErrTelemetryBackpressure
+		}
+		*remaining -= count
+	}
+	return nil
+}
+
+func (s *Store) queryRawBatch(ctx context.Context, queries []Query, remaining *int) ([][]Point, error) {
 	if t := s.telemetry.Load(); t != nil {
 		if len(queries) > 64 {
 			return nil, ErrTelemetryBackpressure
@@ -48,6 +79,15 @@ func (s *Store) QueryRawBatch(ctx context.Context, queries []Query) ([][]Point, 
 		out := make([][]Point, len(queries))
 		now := time.Now().UTC()
 		for i, q := range queries {
+			if remaining != nil {
+				points, err := t.readHot(ctx, q, now, min(10_000, *remaining))
+				if err != nil {
+					return nil, err
+				}
+				out[i] = points
+				*remaining -= len(points)
+				continue
+			}
 			p, err := t.ReadHot(ctx, q, now)
 			if err != nil {
 				return nil, err
@@ -82,6 +122,9 @@ func (s *Store) QueryRawBatch(ctx context.Context, queries []Query) ([][]Point, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if remaining != nil {
+		ctx = context.WithValue(ctx, rawBatchBudgetKey{}, remaining)
+	}
 	return s.queryBatchWithinGate(ctx, normalized, virtualLoss)
 }
 
@@ -109,6 +152,9 @@ func (s *Store) queryBatchWithinGate(ctx context.Context, queries []Query, virtu
 						break
 					}
 					cached[key] = points
+				}
+				if err = chargeRawBatch(ctx, len(points)); err != nil {
+					break
 				}
 				result[index] = append([]Point(nil), points...)
 			}
@@ -218,6 +264,9 @@ func (s *Store) queryRelationalBatchChunk(ctx context.Context, group rawBatchGro
 			return err
 		}
 		for _, queryIndex := range rawBatchRouteIndices(routes, point.MetricName, point.EntityID) {
+			if err := chargeRawBatch(ctx, 1); err != nil {
+				return err
+			}
 			candidate := point
 			candidate.Tags = cloneStringMap(point.Tags)
 			candidate.Labels = cloneStringMap(point.Labels)
@@ -340,6 +389,10 @@ func (s *Store) querySQLiteV4BatchSeriesChunk(ctx context.Context, q querier, gr
 		for _, point := range points {
 			if point.timestamp >= group.key.start && point.timestamp <= group.key.end {
 				stored[sqliteV4PointKey{seriesID: seriesID, tsNano: point.timestamp}] = sqliteV4StoredPoint{series: seriesByID[seriesID].series, block: point}
+				if !rawBatchRoom(ctx, len(stored)) {
+					_ = blockRows.Close()
+					return ErrTelemetryBackpressure
+				}
 			}
 		}
 	}
@@ -376,6 +429,10 @@ func (s *Store) querySQLiteV4BatchSeriesChunk(ctx context.Context, q querier, gr
 			return err
 		}
 		stored[sqliteV4PointKey{seriesID: seriesID, tsNano: point.timestamp}] = sqliteV4StoredPoint{series: seriesByID[seriesID].series, block: point}
+		if !rawBatchRoom(ctx, len(stored)) {
+			_ = hotRows.Close()
+			return ErrTelemetryBackpressure
+		}
 	}
 	if err := hotRows.Err(); err != nil {
 		_ = hotRows.Close()
@@ -397,6 +454,9 @@ func (s *Store) querySQLiteV4BatchSeriesChunk(ctx context.Context, q querier, gr
 			Tags:      cloneStringMap(item.series.tags), Labels: labels,
 		}
 		for _, queryIndex := range item.queryIndices {
+			if err := chargeRawBatch(ctx, 1); err != nil {
+				return err
+			}
 			candidate := point
 			candidate.Tags = cloneStringMap(point.Tags)
 			candidate.Labels = cloneStringMap(point.Labels)

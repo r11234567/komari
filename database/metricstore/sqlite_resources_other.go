@@ -9,3 +9,5 @@ func detectEffectiveResources() (int64, int) {
 	// limits are available. Other platforms use the conservative 1 GiB profile.
 	return gib, runtime.NumCPU()
 }
+
+func panelCgroupMemoryLimit() int64 { return 0 }

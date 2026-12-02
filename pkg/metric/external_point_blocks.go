@@ -166,6 +166,10 @@ func (s *Store) queryExternalPointBlocks(ctx context.Context, q querier, query Q
 				}
 				key := externalPointKey(item.metricName, item.entityID, item.tagsHash, point.timestamp)
 				stored[key] = externalStoredPoint{series: item, point: point}
+				if !rawBatchRoom(ctx, len(stored)) {
+					_ = rows.Close()
+					return nil, ErrTelemetryBackpressure
+				}
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -211,6 +215,10 @@ func (s *Store) queryExternalPointBlocks(ctx context.Context, q querier, query Q
 		block.valueBits = math.Float64bits(value)
 		key := externalPointKey(item.metricName, item.entityID, item.tagsHash, block.timestamp)
 		stored[key] = externalStoredPoint{series: item, point: block}
+		if !rawBatchRoom(ctx, len(stored)) {
+			_ = hotRows.Close()
+			return nil, ErrTelemetryBackpressure
+		}
 	}
 	if err := hotRows.Err(); err != nil {
 		_ = hotRows.Close()

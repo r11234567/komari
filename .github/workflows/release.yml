@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: New stable tag (MAJOR.MINOR.PATCH)
+        description: New stable tag (MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-fixN)
         required: true
         type: string
       source_sha:
@@ -62,6 +62,7 @@ jobs:
           VERSION="$RELEASE_TAG"
           VERSION_HASH="${GITHUB_SHA::7}"
           previous=""
+          stable_tag='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-fix[1-9][0-9]*)?$'
           if [ "$EVENT_NAME" = "release" ]; then
             [[ "$RELEASE_PRERELEASE" == true && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]{8}\.[0-9]+$ ]]
             hash=$(printf '%s\n' "$RELEASE_BODY" | sed -n 's/.*komari-version-hash:[[:space:]]*\([A-Za-z0-9]\{7\}\).*/\1/p' | head -n 1)
@@ -69,12 +70,12 @@ jobs:
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
             VERSION="$INPUT_TAG"
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(git rev-parse HEAD)" == "$INPUT_SHA" ]]
+            [[ "$VERSION" =~ $stable_tag && "$(git rev-parse HEAD)" == "$INPUT_SHA" ]]
             bash scripts/ci/read-changelog.sh "$VERSION" > /dev/null
             bash scripts/release/check-stable.sh "$VERSION" "$INPUT_SHA"
             REQUIRE_UPDATE_SIGNATURE=1 node scripts/release/update-manifest.mjs --check-key
             previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-            [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$previous" =~ $stable_tag ]]
           else
             exit 1
           fi
@@ -386,6 +387,6 @@ jobs:
           bash scripts/ci/read-changelog.sh "$VERSION" >> notes.md
           gh release create "$VERSION" release-assets/* --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
           lib=third_party/komari-proto/scripts/ci
-          node "$lib/stable-release.cjs" draft komari "$GITHUB_SHA" "$VERSION" release-assets/*
+          node scripts/release/panel-stable.cjs draft "$GITHUB_SHA" "$VERSION" release-assets/*
           bash "$lib/publish-stable-image.sh" "$VERSION" "${REGISTRY}/${IMAGE_NAME}" "$DIGEST"
-          test "$(node "$lib/stable-release.cjs" latest komari "$GITHUB_SHA" SHA256SUMS komari-update.json komari-update.json.sig release-pins.json)" = "$VERSION"
+          test "$(node scripts/release/panel-stable.cjs latest "$GITHUB_SHA" SHA256SUMS komari-update.json komari-update.json.sig release-pins.json)" = "$VERSION"

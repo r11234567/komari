@@ -225,6 +225,7 @@ func normalizeMetricStorageSettings() error {
 // 激活 Telemetry 后才允许任何迁移写入。跨后端的旧 raw-only 自动复制不适用于
 // SQL + 冷档存储集合，必须在删除旧来源之前明确拒绝。
 func (a *App) InitStores() error {
+	metricstore.ConfigurePanelMemoryLimit()
 	if err := metricstore.InitializeStore(); err != nil {
 		auditlog.EventLog("error", fmt.Sprintf("Failed to initialize metric store: %v", err))
 		return fmt.Errorf("failed to initialize metric store: %w", err)

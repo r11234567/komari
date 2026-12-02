@@ -19,7 +19,7 @@ func TestMetricAdmissionFailsFastAndKeepsRecentLaneAvailable(t *testing.T) {
 			release()
 		}
 	}()
-	for range connectMetricHeavyCapacity / 2 {
+	for range connectMetricReadProfile.HistoryReads {
 		release, err := acquireMetricReadSlot(context.Background(), 2)
 		if err != nil {
 			t.Fatal(err)
@@ -55,7 +55,7 @@ func TestSlowMetricReadDoesNotSuspendOtherCharts(t *testing.T) {
 	// Reproduce the old two-second threshold with an actual held request.
 	time.Sleep(2100 * time.Millisecond)
 	release()
-	for range 8 {
+	for range connectMetricReadProfile.HistoryReads {
 		release, err := acquireMetricReadSlot(context.Background(), 3)
 		if err != nil {
 			t.Fatalf("completed slow read suspended another chart: %v", err)
@@ -67,7 +67,7 @@ func TestSlowMetricReadDoesNotSuspendOtherCharts(t *testing.T) {
 func TestPingSummarySharesReadCacheAndCancelsPhysicalWork(t *testing.T) {
 	resetMetricQueryCache(t)
 	var calls atomic.Int32
-	load := func() (proto.Message, error) {
+	load := func(context.Context) (proto.Message, error) {
 		calls.Add(1)
 		return &metricsv1.GetPingStatsResponse{}, nil
 	}
@@ -88,7 +88,7 @@ func TestPingSummarySharesReadCacheAndCancelsPhysicalWork(t *testing.T) {
 	finished := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := cachedMetricRead(ctx, "ping:cancel-test", func() (proto.Message, error) {
+		_, err := cachedMetricRead(ctx, "ping:cancel-test", func(ctx context.Context) (proto.Message, error) {
 			close(started)
 			<-ctx.Done()
 			close(finished)

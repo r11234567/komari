@@ -316,6 +316,10 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 				}
 			}
 		case "archive-audit":
+			if OptionalMaintenanceBusy(now) {
+				out.Delay = time.Minute
+				break
+			}
 			var done bool
 			done, err = t.AuditArchiveStep(work)
 			out.Delay = time.Second
