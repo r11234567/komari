@@ -1,17 +1,16 @@
-import { createHash, createPrivateKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readdir, stat, writeFile } from "node:fs/promises";
+import { readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const [directory] = process.argv.slice(2);
+const [argument, verifyDirectory] = process.argv.slice(2);
+const verifyOnly = argument === "--verify";
+const directory = verifyOnly ? verifyDirectory : argument;
 const { VERSION: version, VERSION_HASH: versionHash } = process.env;
-if (!directory || !version || !/^[a-zA-Z0-9]{7}$/.test(versionHash ?? "")) {
-  throw new Error("Update manifest requires an asset directory, VERSION and VERSION_HASH.");
-}
-
 const encodedKey = process.env.KOMARI_UPDATE_SIGNING_KEY?.trim();
+const requireSignature = process.env.REQUIRE_UPDATE_SIGNATURE === "1";
 let key;
-if (encodedKey) {
+if (!verifyOnly && encodedKey) {
   const der = Buffer.from(encodedKey, "base64");
   if (der.toString("base64") !== encodedKey) {
     throw new Error("KOMARI_UPDATE_SIGNING_KEY must be base64-encoded PKCS#8.");
@@ -20,6 +19,18 @@ if (encodedKey) {
   if (key.asymmetricKeyType !== "ed25519") {
     throw new Error("KOMARI_UPDATE_SIGNING_KEY must be an Ed25519 key.");
   }
+}
+if (requireSignature && !verifyOnly) {
+  if (!key) throw new Error("Stable publication requires KOMARI_UPDATE_SIGNING_KEY.");
+  const expected = process.env.KOMARI_UPDATE_SIGNING_PUBLIC_KEY?.trim();
+  const actual = createPublicKey(key).export({ format: "jwk" }).x;
+  if (!expected || Buffer.from(actual, "base64url").toString("base64") !== expected) {
+    throw new Error("Stable publication requires the independently trusted KOMARI_UPDATE_SIGNING_PUBLIC_KEY to match.");
+  }
+}
+if (directory === "--check-key") process.exit(0);
+if (!directory || !version || !/^[a-zA-Z0-9]{7}$/.test(versionHash ?? "")) {
+  throw new Error("Update manifest requires an asset directory, VERSION and VERSION_HASH.");
 }
 
 const pattern = /^komari-(linux|windows)-([a-zA-Z0-9]+)(?:\.exe)?$/;
@@ -45,6 +56,17 @@ if (assets.length === 0) {
 const content = Buffer.from(JSON.stringify({
   schema: 1, version, version_hash: versionHash, assets,
 }, null, 2) + "\n");
+if (verifyOnly) {
+  const publicKey = Buffer.from(process.env.KOMARI_UPDATE_SIGNING_PUBLIC_KEY?.trim() ?? "", "base64");
+  if (publicKey.length !== 32) throw new Error("Missing raw Ed25519 update public key.");
+  const trusted = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKey.toString("base64url") }, format: "jwk" });
+  const actual = await readFile(join(directory, "komari-update.json"));
+  const signature = await readFile(join(directory, "komari-update.json.sig"));
+  if (!actual.equals(content) || !verify(null, actual, trusted, signature)) {
+    throw new Error("Update files do not match the signed manifest.");
+  }
+  process.exit(0);
+}
 await writeFile(join(directory, "komari-update.json"), content);
 if (key) {
   await writeFile(join(directory, "komari-update.json.sig"), sign(null, content, key));
