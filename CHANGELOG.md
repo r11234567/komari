@@ -10,6 +10,6 @@
 - **迁移和运维**：统一上游 Komari `1.2.5`、上游 Komari `1.6.2` 与 nuomiiiii Lite `2.4.0` 的迁移入口。修复定时流量报告内容选择，二进制发行提供签名更新清单。
 - **功能状态**：对端 IP 取证、QGA 操作审计和取证归档属于 Dev。QGA 需本机同意，支持日志审计和本地证据导入。第三方插件适配为实验性功能；延迟图表可用，延迟告警尚未实现。
 
-升级前先备份；这版面板固定 Web `1.4.37` 和 Proto `v0.1.38`。从旧版迁移或启用 Linux 面板内更新，请先看[本版部署文档](https://github.com/r11234567/komari/blob/2.4.8/docs/guides/deployment/README.md)。
+升级前先备份；这版面板固定 Web `1.4.37` 和 Proto `v0.1.38`。从旧版迁移或启用 Linux 面板内更新，请先看[部署文档](https://github.com/r11234567/komari/blob/main/docs/guides/deployment/README.md)。
 
 [完整变更：2.4.7 → 2.4.8](https://github.com/r11234567/komari/compare/2.4.7...2.4.8)
