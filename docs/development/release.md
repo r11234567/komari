@@ -1,6 +1,23 @@
 # 发布和开发预发行
 
-[源码构建](build.md)固定递归子模块和 npm 锁。先验证同一来源的两套前端、Go 二进制、镜像与服务更新，再发布。正式 tag 不移动，开发预发行不替换正式 latest。发布材料注明提交、协议和 Web SHA，区别可升级的正式发行与开发快照。
+[源码构建](build.md)固定递归子模块和 npm 锁。四个仓库各自发布一个 GitHub 正式 `latest`，发布顺序为 **Proto → Agent → Web → Panel**。稳定版工作流只从 `main` 手动触发，填写新版本和已审查的完整 `source_sha`。校验通过后上传到草稿，检查标签目标与完整资产，再推广为 `latest`。快照和开发预发行不会改写正式 `latest`。
+
+| 顺序 | 工作流 | 发布时的依赖 |
+| --- | --- | --- |
+| Proto | `publish-stable.yml` | 无；发布 `vMAJOR.MINOR.PATCH`、协议归档和校验文件。 |
+| Agent | `release.yml` | `third_party/komari-proto` 对应当前正式 Proto 的 tag 和 SHA；发布签名二进制、Host / rescue、镜像和 `release-pins.json`。 |
+| Web | `publish-stable.yml` | 同一个 Proto；`src/config/agent-release.json` 固定当前正式 Agent 的 tag、SHA、两份安装器 SHA-256 和 QGA 能力；发布公共主题与系统 UI 两个独立 ZIP。 |
+| Panel | `release.yml` | `third_party/komari-proto`、`third_party/komari-web` 及 Web 的嵌套 Proto 必须对应各自已发布的 tag 和 SHA。Panel 不把 Agent 版本作为发布依赖；测试夹具仍可固定 Agent 版本。 |
+
+首次切换时，先合入四库的工作流，再发布 Proto。只把子模块更新到已发布标签的实际提交；先更新 Agent 并发布，再更新 Web 的 Proto 和安装器固定值并发布，最后更新 Panel 的两个子模块。安装器哈希从 Agent 发布标签所指提交的 `install.sh` 和 `install.ps1` 原始文件计算。若依赖的 `latest` 在审批或构建期间变化，重新审查并更新固定值。正式 tag 不移动、不复用；请启用仓库的正式标签保护，避免人工改写。
+
+Panel 仓库需要 Ed25519 PKCS#8 私钥 secret `KOMARI_UPDATE_SIGNING_KEY`（Base64）和对应 32 字节原始公钥变量 `KOMARI_UPDATE_SIGNING_PUBLIC_KEY`（Base64）。主机上的信任配置见[更新指南](../guides/deployment/panel-updates.md)。没有匹配签名的候选不能成为正式版。
+
+Panel 发布前会下载上一正式版及其校验文件，用刚构建的候选二进制验证 systemd 升级和强制回滚，验证回滚恢复旧二进制、两条路径均保留登录和数据，并用持久卷验证 Docker 升级。候选清单验签与 systemd 换包事务分别验证。实际放行时还应记录上一版 Agent 连接和指标接收、Windows Agent 原地升级和休眠唤醒的实测结果；Docker 和 WSL 验证不替代真实节点的内核验证。
+
+GitHub Release 和 GHCR 是两个渠道。Agent 和 Panel 会先测试版本镜像的 digest，再调整镜像 `latest`；若 GitHub 拒绝推广且仍指向上一版本，会恢复原镜像 digest。若结果不明确，先比对 GitHub 当前 tag、镜像 digest 和 `release-pins.json`；不要重跑或移动标签来消除差异。
+
+发布说明将普通流量计量、计费和用量告警与 Dev 取证区分。对端 IP、QGA 操作审计和证据归档仍属于 Dev；监测开启后，符合异常条件的对端 IP 仍会按现有规则保留。第三方插件适配为实验性；延迟探测和图表仍可用，延迟告警未交付。
 
 核对 [正式发行工作流](../../.github/workflows/release.yml)、[快照](../../.github/workflows/snapshot.yml)、[Linux 更新与回滚](../guides/deployment/panel-updates.md)。Agent Host 和签名辅助资产由 [Agent 发布文档](https://github.com/r11234567/komari-agent/blob/main/docs/development/release.md)维护。
 

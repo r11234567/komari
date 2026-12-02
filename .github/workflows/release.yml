@@ -2,28 +2,24 @@ name: Release / Attach Release Binaries
 
 on:
   release:
-    # GitHub emits both created and published when a drafted release is
-    # published. Listening only to published covers stable and prerelease
-    # releases without building the same tag twice.
+    # Stable releases use the staged workflow_dispatch path.
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example 2.1.5 or 2.1.6-dev.20261103.1
+        description: New stable tag (MAJOR.MINOR.PATCH)
         required: true
         type: string
-      version_hash:
-        description: Seven-character version identifier
+      source_sha:
+        description: Reviewed main commit (full SHA)
         required: true
         type: string
-      web_ref:
-        description: Komari Web release tag, branch, or latest published release
-        required: true
-        default: latest
-        type: string
+concurrency:
+  group: stable-panel-release
+  cancel-in-progress: false
 
 permissions:
-  actions: write
+  actions: read
   contents: write
   packages: write
 
@@ -33,52 +29,59 @@ env:
 
 jobs:
   prepare:
-    if: ${{ github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'Snapshot-') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.release.prerelease && contains(github.event.release.tag_name, '-dev.')) }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.validate.outputs.version }}
       version_hash: ${{ steps.validate.outputs.version_hash }}
-      web_ref: ${{ steps.validate.outputs.web_ref }}
       source_ref: ${{ steps.validate.outputs.source_ref }}
-      prerelease: ${{ steps.validate.outputs.prerelease }}
+      previous: ${{ steps.validate.outputs.previous }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
       - name: Validate release metadata
         id: validate
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_VERSION_HASH: ${{ inputs.version_hash }}
-          INPUT_WEB_REF: ${{ inputs.web_ref }}
+          INPUT_SHA: ${{ inputs.source_sha }}
           GH_TOKEN: ${{ github.token }}
+          KOMARI_UPDATE_SIGNING_KEY: ${{ secrets.KOMARI_UPDATE_SIGNING_KEY }}
+          KOMARI_UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.KOMARI_UPDATE_SIGNING_PUBLIC_KEY }}
         shell: bash
         run: |
           set -euo pipefail
           VERSION="$RELEASE_TAG"
-          VERSION_HASH="$INPUT_VERSION_HASH"
-          WEB_REF="$INPUT_WEB_REF"
+          VERSION_HASH="${GITHUB_SHA::7}"
+          previous=""
           if [ "$EVENT_NAME" = "release" ]; then
-            VERSION_HASH="${VERSION_HASH:-$(printf '%s\n' "$RELEASE_BODY" | sed -n 's/.*komari-version-hash:[[:space:]]*\([A-Za-z0-9]\{7\}\).*/\1/p' | head -n 1)}"
-            WEB_REF="${WEB_REF:-latest}"
+            [[ "$RELEASE_PRERELEASE" == true && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]{8}\.[0-9]+$ ]]
+            hash=$(printf '%s\n' "$RELEASE_BODY" | sed -n 's/.*komari-version-hash:[[:space:]]*\([A-Za-z0-9]\{7\}\).*/\1/p' | head -n 1)
+            VERSION_HASH="${hash:-$VERSION_HASH}"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
+            VERSION="$INPUT_TAG"
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(git rev-parse HEAD)" == "$INPUT_SHA" ]]
+            bash scripts/release/check-stable.sh "$VERSION" "$INPUT_SHA"
+            REQUIRE_UPDATE_SIGNATURE=1 node scripts/release/update-manifest.mjs --check-key
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           else
-            VERSION="${INPUT_TAG:-$VERSION}"
-          fi
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]{8}\.[0-9]+)?$ ]] || { echo "Invalid version: $VERSION" >&2; exit 1; }
-          PRERELEASE="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq '.isPrerelease')"
-          [[ "$PRERELEASE" = true || "$PRERELEASE" = false ]] || exit 1
-          if [[ "$VERSION" == *-dev.* && "$PRERELEASE" != true ]]; then
-            echo "Dev tags must be published as prereleases." >&2
             exit 1
           fi
-          VERSION_HASH="${VERSION_HASH:-${GITHUB_SHA::7}}"
           [[ "$VERSION_HASH" =~ ^[A-Za-z0-9]{7}$ ]] || { echo "Invalid version identifier: $VERSION_HASH" >&2; exit 1; }
-          [ -n "$WEB_REF" ] || { echo "Komari Web ref cannot be empty." >&2; exit 1; }
-          echo "source_ref=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_hash=$VERSION_HASH" >> "$GITHUB_OUTPUT"
-          echo "web_ref=$WEB_REF" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
 
   build-frontend:
     needs: prepare
@@ -93,7 +96,6 @@ jobs:
       - name: Build frontend artifact
         uses: ./.github/actions/build-frontend
         with:
-          ref: ${{ needs.prepare.outputs.web_ref }}
           artifact-name: komari-frontend
 
   build-and-attach-binaries:
@@ -191,6 +193,7 @@ jobs:
           path: komari-${{ matrix.goos }}-${{ matrix.goarch }}*
 
       - name: Upload binary to release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -205,6 +208,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -232,27 +237,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check whether this tag should become Docker latest
-        id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.version }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-          if [ "$PRERELEASE" = true ]; then
-            echo "is_latest=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
-          highest="$(printf '%s\n%s\n' "$latest" "$TAG" | sed '/^$/d' | sort -V | tail -n 1)"
-          if [ -z "$latest" ] || [ "$highest" = "$TAG" ]; then
-            is_latest=true
-          else
-            is_latest=false
-          fi
-          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -263,6 +247,7 @@ jobs:
             type=raw,value=${{ needs.prepare.outputs.version }}
 
       - name: Build and push Docker image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -273,13 +258,20 @@ jobs:
           no-cache: true
           provenance: false
 
-      - name: Promote Docker latest tag
-        if: steps.release.outputs.is_latest == 'true'
+      - name: Verify versioned image on both platforms
         env:
           TAG: ${{ needs.prepare.outputs.version }}
-        run: docker buildx imagetools create --tag "${REGISTRY}/${IMAGE_NAME}:latest" "${REGISTRY}/${IMAGE_NAME}:${TAG}"
+          HASH: ${{ needs.prepare.outputs.version_hash }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker run --rm --platform "linux/$arch" "${REGISTRY}/${IMAGE_NAME}@$DIGEST" /app/komari version --json |
+              jq -e --arg tag "$TAG" --arg hash "$HASH" '.version == $tag and .hash == $hash'
+          done
 
   publish-update-manifest:
+    if: github.event_name == 'release'
     needs: [prepare, build-and-attach-binaries]
     runs-on: ubuntu-latest
     permissions:
@@ -322,8 +314,12 @@ jobs:
           gh release upload "$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   update-release-notes:
+    if: github.event_name == 'release'
     needs: [prepare, build-and-push-docker, publish-update-manifest]
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
     steps:
       - name: Generate release notes
         env:
@@ -331,3 +327,63 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
         run: gh workflow run generate-release-notes.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$VERSION"
+
+  verify-previous-release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [prepare, build-and-push-docker]
+    uses: ./.github/workflows/self-update-integration.yml
+    with:
+      previous_tag: ${{ needs.prepare.outputs.previous }}
+      candidate_tag: ${{ needs.prepare.outputs.version }}
+      image_digest: ${{ needs.build-and-push-docker.outputs.digest }}
+
+  publish-stable:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [prepare, build-and-push-docker, verify-previous-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: komari-*-*
+          path: release-assets
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Stage and publish complete signed assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_HASH: ${{ needs.prepare.outputs.version_hash }}
+          PREVIOUS: ${{ needs.prepare.outputs.previous }}
+          DIGEST: ${{ needs.build-and-push-docker.outputs.digest }}
+          REQUIRE_UPDATE_SIGNATURE: '1'
+          KOMARI_UPDATE_SIGNING_KEY: ${{ secrets.KOMARI_UPDATE_SIGNING_KEY }}
+          KOMARI_UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.KOMARI_UPDATE_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" == "$PREVIOUS" ]]
+          bash scripts/release/check-stable.sh "$VERSION" "$GITHUB_SHA" "$RUNNER_TEMP/pins.json"
+          jq --arg img "$DIGEST" --arg old "$PREVIOUS" '. + {image_digest:$img,upgrade_from:$old}' "$RUNNER_TEMP/pins.json" > release-assets/release-pins.json
+          (cd release-assets && sha256sum komari-linux-* komari-windows-* release-pins.json > SHA256SUMS)
+          node scripts/release/update-manifest.mjs release-assets
+          test "$(wc -c < release-assets/komari-update.json.sig)" -eq 64
+          node scripts/release/update-manifest.mjs --verify release-assets
+          test "$(find release-assets -maxdepth 1 -type f -name 'komari-linux-*' | wc -l)" -eq 5
+          test "$(find release-assets -maxdepth 1 -type f -name 'komari-windows-*.exe' | wc -l)" -eq 3
+          printf '<!-- komari-version-hash: %s -->\n\nVerified upgrade from %s. See release-pins.json for exact sources.\n\nDev: peer-IP evidence, QGA audit and forensic archives. Third-party plugin compatibility is experimental. Latency alerts are not included.\n' "$VERSION_HASH" "$PREVIOUS" > notes.md
+          gh release create "$VERSION" release-assets/* --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
+          lib=third_party/komari-proto/scripts/ci
+          node "$lib/stable-release.cjs" draft komari "$GITHUB_SHA" "$VERSION" release-assets/*
+          bash "$lib/publish-stable-image.sh" "$VERSION" "${REGISTRY}/${IMAGE_NAME}" "$DIGEST"
+          test "$(node "$lib/stable-release.cjs" latest komari "$GITHUB_SHA" SHA256SUMS komari-update.json komari-update.json.sig release-pins.json)" = "$VERSION"

@@ -324,8 +324,7 @@ jobs:
 
           # 快照说明只列提交记录。基线取最近一个正式版标签；排除自动化提交
           # （回程 BGP 规则更新每天多次，会淹没真实改动）。
-          # 保留 komari-version-hash 标记：release.yml、rebuild-release.yml、
-          # publish-stable-release.yml 和 generate-release-notes.yml 都从
+          # 保留 komari-version-hash 标记：release.yml 和 generate-release-notes.yml 都从
           # release body 里解析它。
           base_tag="$(git tag --list --merged HEAD --sort=-creatordate \
             | grep -vE '^Snapshot-' | head -n 1 || true)"
