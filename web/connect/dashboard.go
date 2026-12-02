@@ -32,8 +32,8 @@ type dashboardService struct {
 
 func (s *dashboardService) GetDashboardSummary(ctx context.Context, req *connect.Request[adminv1.GetDashboardSummaryRequest]) (*connect.Response[adminv1.GetDashboardSummaryResponse], error) {
 	key := dashboardReadKey(ctx, req.Msg)
-	message, err := cachedMetricRead(ctx, "summary:"+key, func() (proto.Message, error) {
-		response, err := s.getDashboardSummary(ctx, req)
+	message, err := cachedMetricRead(ctx, "summary:"+key, func(loadCtx context.Context) (proto.Message, error) {
+		response, err := s.getDashboardSummary(loadCtx, req)
 		if err != nil {
 			return nil, err
 		}
@@ -86,8 +86,8 @@ func (s *dashboardService) getDashboardSummary(ctx context.Context, req *connect
 
 func (s *dashboardService) GetDashboardCharts(ctx context.Context, req *connect.Request[adminv1.GetDashboardChartsRequest]) (*connect.Response[adminv1.GetDashboardChartsResponse], error) {
 	key := trafficledger.BeijingDay(time.Now()).Format(time.DateOnly) + ":" + dashboardReadKey(ctx, req.Msg)
-	message, err := cachedMetricRead(ctx, "charts:"+key, func() (proto.Message, error) {
-		response, err := s.getDashboardCharts(ctx, req)
+	message, err := cachedMetricRead(ctx, "charts:"+key, func(loadCtx context.Context) (proto.Message, error) {
+		response, err := s.getDashboardCharts(loadCtx, req)
 		if err != nil {
 			return nil, err
 		}

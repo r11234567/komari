@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-fix[1-9][0-9]*)?$`)
 	hashPattern    = regexp.MustCompile(`^[A-Za-z0-9]{7}$`)
 )
 

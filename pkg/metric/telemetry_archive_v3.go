@@ -6,23 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // A v3 extent is ordinary point JSONL inside a checksummed zstd frame. Its
 // bounded footer provides selection and count; there is no nested SHA footer.
 func (t *Telemetry) visitScalarArchiveFrame(ctx context.Context, seg telemetrySegment, input io.Reader, visit func(telemetryRecord) error) error {
-	decoder, err := zstd.NewReader(input, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(4<<20), zstd.WithDecoderMaxWindow(2<<20))
+	decoder, err := scalarArchiveDecoders.get(input)
 	if err != nil {
 		return err
 	}
-	defer decoder.Close()
+	defer scalarArchiveDecoders.put(decoder)
 	scanner := bufio.NewScanner(io.LimitReader(decoder, telemetryFramePlainLimit+1))
 	scanner.Buffer(make([]byte, 8192), 64<<10)
 	var count, last int64
 	ordinal := -1
 	plain := 0
+	var auditRecord telemetryRecord
+	var auditPoint Point
 	for scanner.Scan() {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -32,9 +32,20 @@ func (t *Telemetry) visitScalarArchiveFrame(ctx context.Context, seg telemetrySe
 			return errors.New("archive frame exceeds plain byte limit")
 		}
 		var record telemetryRecord
-		if err = json.Unmarshal(scanner.Bytes(), &record); err != nil {
+		target := &record
+		if visit == nil {
+			// Reuse the point only for validation. Visitors can retain the record,
+			// so the general read path must keep each row independent.
+			auditPoint = Point{}
+			auditRecord = telemetryRecord{Point: &auditPoint}
+			// An absent point must still be rejected. Decode its presence via a
+			// zero value check after decoding (Point.Validate rejects it).
+			target = &auditRecord
+		}
+		if err = json.Unmarshal(scanner.Bytes(), target); err != nil {
 			return err
 		}
+		record = *target
 		if record.Kind != "point" || record.Point == nil || record.Ordinal < 0 || record.Ingest < seg.First || record.Ingest > seg.Last || record.Ingest < last || (record.Ingest == last && record.Ordinal <= ordinal) {
 			return errors.New("invalid archive point order")
 		}

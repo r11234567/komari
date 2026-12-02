@@ -6,7 +6,7 @@ output=${3:-}
 gate=third_party/komari-proto/scripts/ci/stable-release.cjs
 [[ -f "$gate" ]] || { echo "Pin the published stable Proto gitlink first (see docs/development/release.md)." >&2; exit 1; }
 node "$gate" main komari "$source_sha" build.yml codeql.yml
-node "$gate" new-version komari "$tag"
+node scripts/release/panel-stable.cjs new-version "$tag"
 [[ "$(git rev-parse HEAD)" == "$source_sha" ]]
 proto=$(git rev-parse HEAD:third_party/komari-proto)
 web=$(git rev-parse HEAD:third_party/komari-web)

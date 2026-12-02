@@ -40,7 +40,7 @@ func TestMetricQueryCachePreservesExactWindow(t *testing.T) {
 			storeMetricQueryMessage(connectMetricQueryKey(ctx, base), response(base), time.Now())
 			q := request(start.Add(tc.start), end.Add(tc.end))
 			loaded := false
-			got, err := cachedMetricRead(ctx, connectMetricQueryKey(ctx, q), func() (proto.Message, error) {
+			got, err := cachedMetricRead(ctx, connectMetricQueryKey(ctx, q), func(context.Context) (proto.Message, error) {
 				loaded = true
 				return response(q), nil
 			})
@@ -77,8 +77,8 @@ func TestMetricQueryCacheByteBudgetAndReplacement(t *testing.T) {
 	if _, ok := cachedMetricQueryMessage("large", now); ok {
 		t.Fatal("oversized response cached")
 	}
-	message := &metricsv1.QueryMetricsResponse{Series: []*metricsv1.MetricsSeries{{Metric: strings.Repeat("x", 1<<20)}}}
-	for i := 0; i < 40; i++ {
+	message := &metricsv1.QueryMetricsResponse{Series: []*metricsv1.MetricsSeries{{Metric: strings.Repeat("x", connectMetricQueryCacheEntryBytes-128)}}}
+	for i := 0; i < connectMetricQueryCacheLimit+10; i++ {
 		storeMetricQueryMessage(fmt.Sprint(i), message, now)
 		connectMetricQueryCache.Lock()
 		size := connectMetricQueryCache.bytes
@@ -101,32 +101,45 @@ func TestMetricQueryCacheByteBudgetAndReplacement(t *testing.T) {
 	_, _ = cachedMetricQueryMessage("replace", now.Add(connectMetricCacheTTL))
 }
 
-func TestMetricQueryFollowerCanCancelWithoutWaitingForSharedRead(t *testing.T) {
+func TestMetricQueryLeaderCancellationDoesNotCancelFollower(t *testing.T) {
 	resetMetricQueryCache(t)
-	parent, cancel := context.WithCancel(context.Background())
-	ctx := &metricCancellationContext{Context: parent, reached: make(chan struct{})}
+	first, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req := connect.NewRequest(&metricsv1.QueryMetricsRequest{})
-	key := connectMetricQueryKey(ctx, req.Msg)
-	started, release := make(chan struct{}), make(chan struct{})
-	leader := connectMetricQueryFlight.DoChan(key, func() (any, error) { close(started); <-release; return &metricsv1.QueryMetricsResponse{}, nil })
-	defer func() { close(release); <-leader }()
+	second := &metricCancellationContext{Context: context.Background(), reached: make(chan struct{})}
+	started, release := make(chan struct{}), make(chan struct{}, 1)
+	defer close(release)
+	firstDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
+	load := func(ctx context.Context) (proto.Message, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return &metricsv1.QueryMetricsResponse{}, nil
+		}
+	}
+	go func() { _, err := cachedMetricRead(first, "shared-cancel", load); firstDone <- err }()
 	<-started
-	done := make(chan error, 1)
-	go func() { _, err := (&metricsService{}).QueryMetrics(ctx, req); done <- err }()
+	go func() { _, err := cachedMetricRead(second, "shared-cancel", load); secondDone <- err }()
 	select {
-	case <-ctx.reached:
+	case <-second.reached:
 	case <-time.After(time.Second):
-		t.Fatal("query did not join shared read")
+		t.Fatal("follower did not join the shared read")
 	}
 	cancel()
+	if err := <-firstDone; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("leader cancel result: %v", err)
+	}
+	// Allow the shared read to finish without closing the deferred channel twice.
+	release <- struct{}{}
 	select {
-	case err := <-done:
-		if connect.CodeOf(err) != connect.CodeCanceled {
-			t.Fatalf("cancel result: %v", err)
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("first caller cancelled the follower: %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("cancelled follower waited for shared read")
+		t.Fatal("follower did not finish")
 	}
 }
 
@@ -145,45 +158,47 @@ func resetMetricQueryCache(t *testing.T) {
 	t.Helper()
 	connectMetricQueryCache.Lock()
 	connectMetricQueryCache.items = nil
+	connectMetricQueryCache.bytes = 0
 	connectMetricQueryCache.Unlock()
 	t.Cleanup(func() {
 		connectMetricQueryCache.Lock()
 		connectMetricQueryCache.items = nil
+		connectMetricQueryCache.bytes = 0
 		connectMetricQueryCache.Unlock()
 	})
 }
 
-// A cached dashboard read is handed to every caller that asks for the same
-// window inside the TTL. Sharing one connect.Response would share its header
-// and trailer maps, so a single interceptor writing a header would turn a
-// popular query into a concurrent map write. Only the message may be shared.
-func TestCachedMetricQueryGivesEachCallerItsOwnResponse(t *testing.T) {
+func TestCachedMetricQueryDecodesIndependentMessages(t *testing.T) {
 	resetMetricQueryCache(t)
 	now := time.Now()
-	message := &metricsv1.QueryMetricsResponse{}
+	message := &metricsv1.QueryMetricsResponse{Series: []*metricsv1.MetricsSeries{{Metric: "cpu"}}}
 	storeMetricQueryMessage("window", message, now)
 
 	first, ok := cachedMetricQueryMessage("window", now)
-	if !ok {
-		t.Fatal("a freshly stored entry must be readable")
+	if !ok || !proto.Equal(first, message) {
+		t.Fatal("cache did not preserve the response")
 	}
+	first.Series[0].Metric = "changed"
 	second, ok := cachedMetricQueryMessage("window", now)
-	if !ok {
-		t.Fatal("a cached entry must stay readable within its TTL")
+	if !ok || !proto.Equal(second, message) {
+		t.Fatal("one caller changed a subsequent cached response")
 	}
-	if first != message || second != message {
-		t.Fatal("callers must observe the cached message itself")
-	}
+}
 
-	firstResponse := connect.NewResponse(first)
-	secondResponse := connect.NewResponse(second)
-	if firstResponse == secondResponse {
-		t.Fatal("callers must not share one connect.Response")
+func TestMetricQueryCacheExpiresWithoutFurtherReads(t *testing.T) {
+	resetMetricQueryCache(t)
+	storeMetricQueryMessage("idle", &metricsv1.QueryMetricsResponse{}, time.Now().Add(-connectMetricCacheTTL))
+	deadline := time.Now().Add(connectMetricCacheCleanupInterval + 2*time.Second)
+	for time.Now().Before(deadline) {
+		connectMetricQueryCache.Lock()
+		size := connectMetricQueryCache.bytes
+		connectMetricQueryCache.Unlock()
+		if size == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	firstResponse.Header().Set("X-Trace", "first")
-	if got := secondResponse.Header().Get("X-Trace"); got != "" {
-		t.Fatalf("header written by one caller leaked to another: %q", got)
-	}
+	t.Fatal("expired entries still retain memory without a subsequent read")
 }
 
 func TestCachedMetricQueryExpiresAtTTL(t *testing.T) {
@@ -205,8 +220,7 @@ func TestCachedMetricQueryExpiresAtTTL(t *testing.T) {
 func TestMetricQueryCacheStaysBounded(t *testing.T) {
 	resetMetricQueryCache(t)
 	now := time.Now()
-	// Entries that are still live cannot be evicted one by one, so the map is
-	// dropped wholesale rather than growing without limit.
+	// A full cache must stay bounded even if all entries are still live.
 	for i := 0; i < connectMetricQueryCacheLimit+16; i++ {
 		storeMetricQueryMessage(string(rune(i))+"-live", &metricsv1.QueryMetricsResponse{}, now)
 	}

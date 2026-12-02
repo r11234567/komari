@@ -15,8 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 type telemetryRecord struct {
@@ -352,11 +350,11 @@ func (t *Telemetry) visitArchiveStream(ctx context.Context, seg telemetrySegment
 	}
 	compressedHash := sha256.New()
 	compressed := io.TeeReader(input, compressedHash)
-	zr, err := zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(16<<20), zstd.WithDecoderMaxWindow(8<<20))
+	zr, err := legacyArchiveDecoders.get(compressed)
 	if err != nil {
 		return err
 	}
-	defer zr.Close()
+	defer legacyArchiveDecoders.put(zr)
 	// Bound the complete decoded stream as well as each JSONL record.
 	scanner := bufio.NewScanner(io.LimitReader(zr, max(t.cfg.SegmentBytes, 64<<20)*4+(1<<20)))
 	scanner.Buffer(make([]byte, 32<<10), 64<<10)
