@@ -24,7 +24,14 @@ type TrafficSample struct {
 	Interfaces map[string]TrafficCounters `json:"interfaces"`
 	GapStart   int64                      `json:"gap_start,omitempty"`
 	Cutover    int64                      `json:"cutover,omitempty"`
+	// Derived by the panel and persisted with the stream, never set by RPC.
+	ZeroBaselines map[string]uint8 `json:"zero_baselines,omitempty"`
 }
+
+const (
+	zeroSent uint8 = 1 << iota
+	zeroReceived
+)
 
 func (t *Telemetry) TrafficSampleWindow() time.Duration { return t.cfg.MaxLateness }
 
@@ -88,7 +95,7 @@ func (t *Telemetry) prepareTraffic(ctx context.Context, tx *sql.Tx, b *Telemetry
 			return false, err
 		}
 	}
-	traffic, err := measuredTraffic(prior, sample, sameStream)
+	traffic, err := measuredTraffic(prior, &sample, sameStream)
 	if err != nil {
 		return false, err
 	}
@@ -127,8 +134,14 @@ func (t *Telemetry) prepareTraffic(ctx context.Context, tx *sql.Tx, b *Telemetry
 	return false, err
 }
 
-func measuredTraffic(prior, sample TrafficSample, sameStream bool) (TelemetryTraffic, error) {
+func measuredTraffic(prior TrafficSample, sample *TrafficSample, sameStream bool) (TelemetryTraffic, error) {
 	traffic := TelemetryTraffic{Dedicated: true, HasDelta: true, ObservedAt: sample.Observed, GapStart: sample.GapStart}
+	sample.ZeroBaselines = nil
+	markGap := func() {
+		if prior.Observed != 0 && (traffic.GapStart == 0 || prior.Observed < traffic.GapStart) {
+			traffic.GapStart = prior.Observed
+		}
+	}
 	if sameStream && prior.Observed != 0 {
 		traffic.Start = prior.Observed
 	}
@@ -136,9 +149,17 @@ func measuredTraffic(prior, sample TrafficSample, sameStream bool) (TelemetryTra
 	continuous := sameStream && prior.BootID == sample.BootID && (sample.BootID != "" || prior.Booted == sample.Booted)
 	if reboot {
 		traffic.Start = sample.Booted
-		traffic.GapStart = prior.Observed
+		markGap()
 	} else if prior.Observed != 0 && !continuous {
-		traffic.GapStart = prior.Observed
+		markGap()
+	}
+	if continuous {
+		for id := range prior.Interfaces {
+			if _, found := sample.Interfaces[id]; !found {
+				markGap()
+				break
+			}
+		}
 	}
 	for id, now := range sample.Interfaces {
 		if id == "" || len(id) > 128 || now.Sent < 0 || now.Received < 0 {
@@ -153,7 +174,26 @@ func measuredTraffic(prior, sample TrafficSample, sameStream bool) (TelemetryTra
 				delta = now
 			}
 		} else if previous, found := prior.Interfaces[id]; continuous && found {
-			delta = TrafficCounters{Sent: now.Sent - previous.Sent, Received: now.Received - previous.Received}
+			pending := prior.ZeroBaselines[id]
+			sent, sentPending := trafficDirectionDelta(previous.Sent, now.Sent, pending&zeroSent != 0)
+			received, receivedPending := trafficDirectionDelta(previous.Received, now.Received, pending&zeroReceived != 0)
+			delta = TrafficCounters{Sent: sent, Received: received}
+			var next uint8
+			if sentPending {
+				next |= zeroSent
+			}
+			if receivedPending {
+				next |= zeroReceived
+			}
+			if next != 0 {
+				if sample.ZeroBaselines == nil {
+					sample.ZeroBaselines = make(map[string]uint8)
+				}
+				sample.ZeroBaselines[id] = next
+			}
+			if next != 0 || pending != 0 {
+				markGap()
+			}
 		}
 		if traffic.Start > 0 {
 			// Even a 1 Tb/s link can only transfer this many bytes in the
@@ -162,11 +202,11 @@ func measuredTraffic(prior, sample TrafficSample, sameStream bool) (TelemetryTra
 			limit := int64(min(elapsed, 48*time.Hour).Seconds()*125_000_000_000) + 125_000_000_000
 			if delta.Sent < 0 || delta.Sent > limit {
 				delta.Sent = 0
-				traffic.GapStart = prior.Observed
+				markGap()
 			}
 			if delta.Received < 0 || delta.Received > limit {
 				delta.Received = 0
-				traffic.GapStart = prior.Observed
+				markGap()
 			}
 		}
 		if !addTrafficCounters(&traffic.DeltaUp, &traffic.DeltaDown, delta) {
@@ -174,6 +214,17 @@ func measuredTraffic(prior, sample TrafficSample, sameStream bool) (TelemetryTra
 		}
 	}
 	return traffic, nil
+}
+
+// A zero after a nonzero reading is ambiguous: it can be a real reset or an
+// adapter returning a placeholder during wake. Do not book the first positive
+// counter as traffic when it could be the entire previous counter lifetime.
+// A fresh interface that starts at zero, with no regression, is unaffected.
+func trafficDirectionDelta(previous, current int64, pending bool) (int64, bool) {
+	if pending || (current == 0 && previous != 0) {
+		return 0, current == 0
+	}
+	return current - previous, false
 }
 
 func addTrafficCounters(up, down *int64, counters TrafficCounters) bool {

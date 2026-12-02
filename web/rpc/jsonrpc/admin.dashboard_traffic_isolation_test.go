@@ -110,6 +110,8 @@ func TestDashboardBillingTodayUsesPerNodeRulesAndCalibration(t *testing.T) {
 	daily := summarizeDashboardTrafficToday(nodes, usage, adjustments, "2026-11-28")
 	summary := summarizeDashboardTraffic(nodes, nil, usage, nil, adjustments, now, 5)
 	require.Equal(t, int64(175), daily.FleetBillable)
+	require.Equal(t, int64(135), summary.TodayUp)
+	require.Equal(t, int64(640), summary.TodayDown)
 	require.Equal(t, daily.FleetBillable, summary.TodayBillable)
 	require.Equal(t, daily.FleetBillable, summary.Daily[len(summary.Daily)-1].Billable)
 	maxNode, _ := daily.Node("max")

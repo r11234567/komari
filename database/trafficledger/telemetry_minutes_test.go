@@ -48,6 +48,31 @@ func minuteEvent(db *gorm.DB, id int64, client string, at time.Time, delta int64
 	return ApplyTelemetry(context.Background(), db, metric.TelemetryTrafficEvent{StoreID: "minute-contract", IngestID: id, Source: client, Observed: at, Received: at, Traffic: metric.TelemetryTraffic{HasDelta: true, DeltaUp: delta, DeltaDown: delta * 2}})
 }
 
+func TestTelemetryTrendOmitsUnplacedBytesWithoutChangingBilling(t *testing.T) {
+	trafficBackends(t, func(t *testing.T, db *gorm.DB) {
+		start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+		wake := start.Add(15 * time.Minute)
+		end := wake.Add(30 * time.Second)
+		require.NoError(t, minuteEvent(db, 1, "client-a", start, 10))
+		require.NoError(t, ApplyTelemetry(t.Context(), db, metric.TelemetryTrafficEvent{
+			StoreID: "minute-contract", IngestID: 2, Source: "client-a", Observed: wake, Received: wake,
+			Traffic: metric.TelemetryTraffic{HasDelta: true, Start: start.UnixNano(), DeltaUp: 2_500_000_000, DeltaDown: 3_100_000_000},
+		}))
+		require.NoError(t, minuteEvent(db, 3, "client-a", end, 30))
+		ids := []string{"client-a"}
+		var info TelemetryReadInfo
+		_, groups, err := telemetryUsageBatch(t.Context(), db, ids, start, end, 15*time.Minute, &info, true)
+		require.NoError(t, err)
+		require.True(t, info.UnplacedTraffic)
+		require.Len(t, groups["client-a"], 2)
+		require.Equal(t, Usage{Up: 10, Down: 20}, groups["client-a"][0].Usage)
+		require.Equal(t, Usage{Up: 30, Down: 60}, groups["client-a"][1].Usage)
+		daily, err := ReadDailyUsage(t.Context(), db, end, "")
+		require.NoError(t, err)
+		require.Equal(t, Usage{Up: 2_500_000_040, Down: 3_100_000_080}, daily["client-a"])
+	})
+}
+
 func TestTelemetryMinuteRealDriverIntervalsAndFixedEndpoints(t *testing.T) {
 	trafficBackends(t, func(t *testing.T, db *gorm.DB) {
 		at := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)

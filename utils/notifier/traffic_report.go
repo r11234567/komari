@@ -203,7 +203,7 @@ func sendTrafficReport(daily, weekly, monthly, currentDaily bool) (TrafficReport
 		var usage trafficUsage
 		var err error
 		if currentDaily {
-			usage, err = trafficledger.AdjustedMetricUsage(ctx, db, target.client.UUID, start, end)
+			usage, err = trafficledger.AdjustedCurrentDayUsage(ctx, db, target.client.UUID, end)
 		} else {
 			usage, err = trafficledger.AdjustedLedgerUsage(ctx, db, target.client.UUID, ledgerStart, ledgerEnd)
 		}
@@ -296,7 +296,7 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 	}
 	parts := make([]string, 0, 3)
 	if includeTraffic {
-		parts = append(parts, "上行 "+humanBytes(usage.Up), "下行 "+humanBytes(usage.Down))
+		parts = append(parts, "上行 "+trafficReportBytes(usage.Up), "下行 "+trafficReportBytes(usage.Down))
 	}
 	if includeBilling && client.Price > 0 {
 		rule := strings.ToLower(strings.TrimSpace(client.TrafficLimitType))
@@ -306,12 +306,25 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 			rule = "max"
 		}
 		used := computeUsedByType(rule, usage.Up, usage.Down)
-		parts = append(parts, fmt.Sprintf("计费流量 %s（%s）", humanBytes(used), rule))
+		parts = append(parts, fmt.Sprintf("计费流量 %s（%s）", trafficReportBytes(used), rule))
 	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("%s %s：%s", name, suffix, strings.Join(parts, "，"))
+}
+
+// Use the same decimal units as the dashboard and Traffic Monitoring.
+func trafficReportBytes(value int64) string {
+	for _, tier := range [...]struct {
+		divisor int64
+		unit    string
+	}{{1_000_000_000_000, "TB"}, {1_000_000_000, "GB"}, {1_000_000, "MB"}, {1_000, "kB"}} {
+		if value >= tier.divisor {
+			return fmt.Sprintf("%.2f %s", float64(value)/float64(tier.divisor), tier.unit)
+		}
+	}
+	return fmt.Sprintf("%d B", value)
 }
 
 // getClientTrafficInRange 查询某客户端在指定时间段内的上下行流量增量。

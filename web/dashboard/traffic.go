@@ -146,6 +146,10 @@ func loadTrafficTrendSnapshot(ctx context.Context, ids []string, now time.Time, 
 			return result, nil
 		}
 	}
+	if info.UnplacedTraffic && result.Coverage == "complete" {
+		result.Coverage = "partial"
+		result.Warning = "traffic_unplaced_after_gap"
+	}
 	pending, pendingErr := metricstore.TelemetryTrafficPending(ctx)
 	if pendingErr != nil {
 		return nil, pendingErr

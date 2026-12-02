@@ -629,6 +629,29 @@ func AdjustedMetricUsage(ctx context.Context, db *gorm.DB, clientID string, star
 	return applySignedUsage(raw, adjustment), nil
 }
 
+// AdjustedCurrentDayUsage uses the same open-day ledger and calibration as
+// the dashboard. Legacy installations still derive usage from metric history.
+func AdjustedCurrentDayUsage(ctx context.Context, db *gorm.DB, clientID string, now time.Time) (Usage, error) {
+	day := BeijingDay(now)
+	if !metricstore.TelemetryEnabled() {
+		return AdjustedMetricUsage(ctx, db, clientID, day.UTC(), now.UTC())
+	}
+	var usage Usage
+	err := WithTelemetryReadSnapshot(ctx, db, func(tx *gorm.DB) error {
+		raw, err := ReadDailyUsage(ctx, tx, day, clientID)
+		if err != nil {
+			return err
+		}
+		adjustment, err := rangeAdjustment(ctx, tx, clientID, day, day.AddDate(0, 0, 1))
+		if err != nil {
+			return err
+		}
+		usage = ApplyAdjustment(raw[clientID], adjustment)
+		return nil
+	})
+	return usage, err
+}
+
 func AdjustedLedgerUsage(ctx context.Context, db *gorm.DB, clientID string, startDay, endDay time.Time) (Usage, error) {
 	raw, err := SumRange(ctx, db, clientID, startDay, endDay)
 	if err != nil {
