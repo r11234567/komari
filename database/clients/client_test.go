@@ -10,6 +10,7 @@ import (
 
 	"github.com/komari-monitor/komari/database/agentcredentials"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -46,13 +47,46 @@ func TestGetClientBasicInfoUsesConfiguredOrder(t *testing.T) {
 	assert.Equal(t, DeploymentDeliveryFailed, clients[2].DeploymentStatus)
 }
 
-func TestNewClientDefaultsTrafficLimitTypeToSum(t *testing.T) {
+func TestNewClientLeavesTrafficCountingRuleUnset(t *testing.T) {
 	now := time.Date(2026, 8, 7, 0, 0, 0, 0, time.UTC)
 	client := newClient("client-new", "token-new", "New Server", now)
 
-	assert.Equal(t, "sum", client.TrafficLimitType)
+	assert.Empty(t, client.TrafficLimitType)
 	assert.Equal(t, now, client.CreatedAt)
 	assert.Equal(t, now, client.UpdatedAt)
+}
+
+func TestTrafficBillingRequiresExplicitRuleWhenEnablingQuota(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "quota.db")), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	require.NoError(t, db.AutoMigrate(&models.Client{}))
+	client := models.Client{UUID: "legacy", Token: "legacy-token", Price: 9, TrafficLimitType: "max"}
+	require.NoError(t, db.Create(&client).Error)
+	fresh := newClient("new", "new-token", "New", time.Now())
+	require.NoError(t, db.Create(&fresh).Error)
+	require.NoError(t, db.First(&fresh, "uuid = ?", fresh.UUID).Error)
+	require.Empty(t, fresh.TrafficLimitType)
+
+	for _, step := range []struct {
+		fields map[string]any
+		want   string
+	}{
+		{map[string]any{"traffic_limit": int64(100)}, ""},
+		{map[string]any{"traffic_limit_type": " MAX "}, "max"},
+		{map[string]any{"traffic_limit": int64(120)}, "max"},
+		{map[string]any{"traffic_limit": int64(0)}, ""},
+		{map[string]any{"traffic_limit": int64(120), "traffic_limit_type": "down"}, "down"},
+		{map[string]any{"traffic_limit_type": ""}, ""},
+	} {
+		step.fields["uuid"] = client.UUID
+		require.NoError(t, saveClient(db, step.fields))
+		var stored models.Client
+		require.NoError(t, db.First(&stored, "uuid = ?", client.UUID).Error)
+		assert.Equal(t, step.want, trafficledger.TrafficCountingRule(stored), "%v", step.fields)
+	}
 }
 
 func TestSaveClientKeepsExistingTrafficLimitTypeWhenOmitted(t *testing.T) {

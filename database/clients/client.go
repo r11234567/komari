@@ -422,7 +422,6 @@ func newClient(clientUUID, token, name string, now time.Time) models.Client {
 		UUID:                   clientUUID,
 		Token:                  token,
 		Name:                   name,
-		TrafficLimitType:       "sum",
 		CreatedAt:              now,
 		UpdatedAt:              now,
 	}
@@ -630,6 +629,9 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 			return err
 		}
 		updates["traffic_limit_type"] = normalized
+	} else if limit, ok := updates["traffic_limit"].(int64); ok && limit > 0 && existing.TrafficLimit <= 0 {
+		// A legacy node without a quota may still carry the old default rule.
+		updates["traffic_limit_type"] = ""
 	}
 	if value, exists := updates["region_override"]; exists {
 		override, ok := value.(string)

@@ -30,7 +30,7 @@ func TestDashboardTrafficFailuresAreIndependent(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(trafficledger.TelemetryModels()...))
 			now := time.Date(2026, 11, 11, 5, 25, 0, 0, time.UTC)
 			today := trafficledger.BeijingDay(now)
-			client := models.Client{UUID: "node", Token: "fixture", TrafficLimitType: "sum", Price: 1}
+			client := models.Client{UUID: "node", Token: "fixture", TrafficLimit: 1000, TrafficLimitType: "sum"}
 			require.NoError(t, db.Create(&client).Error)
 			for i, at := range []time.Time{today.Add(-time.Minute), today.Add(time.Minute)} {
 				require.NoError(t, trafficledger.ApplyTelemetry(t.Context(), db, metric.TelemetryTrafficEvent{StoreID: "isolation", Source: client.UUID, IngestID: int64(i + 1), Observed: at, Received: at, Traffic: metric.TelemetryTraffic{HasDelta: true, DeltaUp: int64(i+1) * 10, DeltaDown: int64(i+1) * 20}}))
@@ -97,29 +97,37 @@ func TestDashboardTrafficFailuresAreIndependent(t *testing.T) {
 func TestDashboardBillingTodayUsesPerNodeRulesAndCalibration(t *testing.T) {
 	now := time.Date(2026, 11, 27, 16, 1, 0, 0, time.UTC)
 	nodes := []models.Client{
-		{UUID: "max", Price: 1, TrafficLimitType: "max"},
-		{UUID: "min", Price: 1, TrafficLimitType: "min"},
-		{UUID: "up", Price: 1, TrafficLimitType: "up"},
-		{UUID: "free", TrafficLimitType: "sum"},
+		{UUID: "max", TrafficLimit: 1000, TrafficLimitType: "max"},
+		{UUID: "min", TrafficLimit: 1000, TrafficLimitType: "min"},
+		{UUID: "up", TrafficLimit: 1000, TrafficLimitType: "up"},
+		{UUID: "unlimited", Price: 1, TrafficLimitType: "max"},
+		{UUID: "no-rule", Price: 1, TrafficLimit: 1000},
+		{UUID: "invalid-rule", Price: 1, TrafficLimit: 1000, TrafficLimitType: "legacy"},
 	}
 	usage := map[string]trafficledger.Usage{
 		"max": {Up: 100, Down: 90}, "min": {Up: 5, Down: 200},
-		"up": {Up: 30, Down: 300}, "free": {Up: 9_000, Down: 9_000},
+		"up": {Up: 30, Down: 300}, "unlimited": {Up: 9_000, Down: 9_000},
+		"no-rule": {Up: 100, Down: 200}, "invalid-rule": {Up: 100, Down: 200},
 	}
 	adjustments := map[string]trafficledger.SignedUsage{"max\x002026-11-28": {Down: 50}, "up\x002026-11-27": {Up: 60}}
 	daily := summarizeDashboardTrafficToday(nodes, usage, adjustments, "2026-11-28")
 	summary := summarizeDashboardTraffic(nodes, nil, usage, nil, adjustments, now, 5)
 	require.Equal(t, int64(175), daily.FleetBillable)
-	require.Equal(t, int64(135), summary.TodayUp)
-	require.Equal(t, int64(640), summary.TodayDown)
+	require.Equal(t, int64(9335), summary.TodayUp)
+	require.Equal(t, int64(10040), summary.TodayDown)
 	require.Equal(t, daily.FleetBillable, summary.TodayBillable)
 	require.Equal(t, daily.FleetBillable, summary.Daily[len(summary.Daily)-1].Billable)
 	maxNode, _ := daily.Node("max")
 	require.Equal(t, int64(140), maxNode.Billable)
 	require.Equal(t, trafficledger.Usage{Up: 100, Down: 90}, maxNode.Raw)
-	free, _ := daily.Node("free")
-	require.False(t, free.Included)
-	require.Equal(t, int64(0), free.Billable)
+	for _, id := range []string{"unlimited", "no-rule", "invalid-rule"} {
+		node, found := daily.Node(id)
+		require.True(t, found)
+		require.False(t, node.Included)
+		require.Zero(t, node.Billable)
+		require.Equal(t, usage[id], node.Raw)
+	}
+	require.Len(t, summary.Ranking, 3)
 	_, found := daily.Node("absent")
 	require.False(t, found)
 }
