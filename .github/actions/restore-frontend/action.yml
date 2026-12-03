@@ -17,11 +17,14 @@ runs:
 
     - name: Extract frontend artifact
       shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
         set -euxo pipefail
         rm -rf web/public/systemUI web/public/bundledThemes/default
         mkdir -p web/public
-        tar -xzf "$RUNNER_TEMP/frontend-artifact/${{ inputs.artifact-name }}.tar.gz" -C web/public
+        # Reading from stdin keeps tar from interpreting a Windows drive letter as a remote host.
+        tar -xzf - -C web/public < "$RUNNER_TEMP/frontend-artifact/$ARTIFACT_NAME.tar.gz"
         grep -F '/system-assets/' web/public/systemUI/dist/index.html
         grep -F '/assets/' web/public/bundledThemes/default/dist/index.html
         test -f web/public/systemUI/dist/source.json
