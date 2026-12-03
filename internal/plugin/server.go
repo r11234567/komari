@@ -139,7 +139,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			params := callParams(vm, args)
 			promise, resolve, reject := vm.NewPromise()
 			go func() {
-				if handled, result, rpcErr := m.legacyCPUCall(inst, method, params); handled {
+				if handled, result, rpcErr := m.legacyAgentTaskCall(inst, method, params); handled {
 					host.RunOnLoop(func(vm *moejs.Runtime) {
 						if rpcErr != nil {
 							_ = reject(engine.ObjectValue(jsRPCError(vm, rpcErr)))

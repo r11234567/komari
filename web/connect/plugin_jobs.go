@@ -130,12 +130,20 @@ func (s *pluginJobService) GetPluginJobTargets(ctx context.Context, req *connect
 		return nil, connectError(connect.CodeInternal, errors.New("could not list Agents"))
 	}
 	response := &pluginjobv1.GetPluginJobTargetsResponse{PackageSha256: digest, Revision: revision}
+	tasks := plugin.PluginJobTasks(req.Msg.PluginId, digest)
 	for _, node := range nodes {
-		availability, approved := plugin.PluginJobs.Status(node.UUID, req.Msg.PluginId, digest)
-		response.Targets = append(response.Targets, &pluginjobv1.PluginJobTarget{
-			AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID),
-			Availability: availability, LocallyApproved: approved,
-		})
+		target := &pluginjobv1.PluginJobTarget{AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID)}
+		for _, task := range tasks {
+			availability, approved := plugin.PluginJobs.Status(node.UUID, req.Msg.PluginId, digest, task.ID)
+			target.Tasks = append(target.Tasks, &pluginjobv1.PluginJobTaskStatus{
+				Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved,
+			})
+		}
+		if len(target.Tasks) > 0 {
+			target.Availability = target.Tasks[0].Availability
+			target.LocallyApproved = target.Tasks[0].LocallyApproved
+		}
+		response.Targets = append(response.Targets, target)
 	}
 	result := connect.NewResponse(response)
 	result.Header().Set("Cache-Control", "no-store")

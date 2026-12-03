@@ -11,12 +11,12 @@ import (
 
 	"github.com/google/uuid"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const MaxPluginJobTargets = 128
-const pluginJobDuration = 15 * time.Second
 const pluginJobRetention = 2 * time.Minute
 const maxPluginJobs = 128
 
@@ -51,6 +51,7 @@ type pluginJobBatch struct {
 	pluginID   string
 	digest     string
 	generation uint64
+	task       pluginjob.Task
 	created    time.Time
 	jobs       map[string]*PluginJob
 	rejected   map[string]pluginjobv1.JobOutcome
@@ -67,13 +68,19 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	default:
 		return nil, errors.New("invalid plugin availability")
 	}
-	type grantKey struct{ pluginID, digest string }
+	if len(req.SupportedTasks) > MaxPluginJobTargets {
+		return nil, errors.New("too many advertised plugin tasks")
+	}
+	type grantKey struct {
+		pluginID, digest string
+		task             pluginjobv1.PluginTask
+	}
 	seen := make(map[grantKey]bool, len(req.Grants))
 	for _, grant := range req.Grants {
-		key := grantKey{grant.GetPluginId(), grant.GetPackageSha256()}
+		key := grantKey{grant.GetPluginId(), grant.GetPackageSha256(), grant.GetTask()}
 		id, err := hex.DecodeString(grant.GetGrantId())
 		if err != nil || len(id) != 16 || !validShort(key.pluginID) || !validDigest(key.digest) || seen[key] ||
-			grant.GetTask() != pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE || len(grant.ProtoReflect().GetUnknown()) != 0 {
+			!supportsAgentTask(req, key.task) || len(grant.ProtoReflect().GetUnknown()) != 0 {
 			return nil, errors.New("invalid or duplicate local plugin approval")
 		}
 		seen[key] = true
@@ -108,28 +115,43 @@ func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent) {
 	close(agent.Closed)
 }
 
-func (q *PluginJobQueue) Status(agentID, short, digest string) (pluginjobv1.Availability, bool) {
+func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjobv1.PluginTask) (pluginjobv1.Availability, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	agent := q.agents[agentID]
 	if agent == nil {
 		return pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, false
 	}
-	return agent.Request.Availability, findPluginGrant(agent, short, digest) != nil
+	if agent.Request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(agent.Request, task) {
+		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
+	}
+	return agent.Request.Availability, findPluginGrant(agent, short, digest, task) != nil
 }
 
-func findPluginGrant(agent *PluginJobAgent, short, digest string) *pluginjobv1.PluginGrant {
+func supportsAgentTask(req *pluginjobv1.LeasePluginJobsRequest, task pluginjobv1.PluginTask) bool {
+	if len(req.SupportedTasks) == 0 {
+		// The first Agent implementation advertised only the CPU probe.
+		return task == pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
+	}
+	return task != pluginjobv1.PluginTask_PLUGIN_TASK_UNSPECIFIED && slices.Contains(req.SupportedTasks, task)
+}
+
+func findPluginGrant(agent *PluginJobAgent, short, digest string, task pluginjobv1.PluginTask) *pluginjobv1.PluginGrant {
 	for _, grant := range agent.Request.Grants {
-		if grant.PluginId == short && grant.PackageSha256 == digest {
+		if grant.PluginId == short && grant.PackageSha256 == digest && grant.Task == task {
 			return grant
 		}
 	}
 	return nil
 }
 
-func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, generation uint64, targets, denied []string) (string, error) {
+func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, generation uint64, task pluginjob.Task, params []byte, targets, denied []string) (string, error) {
 	if len(targets)+len(denied) == 0 || len(targets) > MaxPluginJobTargets || len(denied) > maxLegacyCPUInventory || generation == 0 {
 		return "", errors.New("invalid plugin job targets")
+	}
+	template := &pluginjobv1.PluginLease{}
+	if err := task.DecodeParameters(template, params); err != nil {
+		return "", err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -146,7 +168,10 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 		return "", errors.New("plugin job queue is full")
 	}
 	batchID := uuid.NewString()
-	batch := &pluginJobBatch{short, digest, generation, now, map[string]*PluginJob{}, map[string]pluginjobv1.JobOutcome{}}
+	batch := &pluginJobBatch{
+		pluginID: short, digest: digest, generation: generation, task: task, created: now,
+		jobs: make(map[string]*PluginJob), rejected: make(map[string]pluginjobv1.JobOutcome),
+	}
 	for _, node := range denied {
 		batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 	}
@@ -156,7 +181,7 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
 		}
-		grant := findPluginGrant(agent, short, digest)
+		grant := findPluginGrant(agent, short, digest, task.ID)
 		if grant == nil {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
@@ -169,13 +194,13 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
 			continue
 		}
-		deadline := now.Add(pluginJobDuration)
+		deadline := now.Add(task.Timeout)
 		runCtx, cancel := context.WithDeadline(ctx, deadline)
-		job := &PluginJob{Ctx: runCtx, cancel: cancel, Done: make(chan struct{}), Lease: &pluginjobv1.PluginLease{
-			AgentId: node, StreamChallenge: agent.Request.StreamChallenge, JobId: uuid.NewString(), LeaseId: uuid.NewString(),
-			Grant: proto.CloneOf(grant), RuntimeGeneration: generation, Deadline: timestamppb.New(deadline),
-			Parameters: &pluginjobv1.PluginLease_CpuStealSample{CpuStealSample: &pluginjobv1.CpuStealSampleRequest{}},
-		}}
+		lease := proto.CloneOf(template)
+		lease.AgentId, lease.StreamChallenge = node, agent.Request.StreamChallenge
+		lease.JobId, lease.LeaseId = uuid.NewString(), uuid.NewString()
+		lease.Grant, lease.RuntimeGeneration, lease.Deadline = proto.CloneOf(grant), generation, timestamppb.New(deadline)
+		job := &PluginJob{Ctx: runCtx, cancel: cancel, Done: make(chan struct{}), Lease: lease}
 		agent.active, batch.jobs[node] = job, job
 		agent.Jobs <- job
 	}
@@ -226,10 +251,12 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 	}
 	switch report.Outcome {
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED:
-		sample := report.GetCpuStealSample()
-		if sample == nil || sample.ObservedAt == nil || sample.ObservedAt.CheckValid() != nil ||
-			sample.TotalTicks == 0 || sample.StealTicks > sample.TotalTicks {
-			return errors.New("invalid CPU steal result")
+		task, ok := pluginjob.ByID(job.Lease.Grant.Task)
+		if !ok {
+			return errors.New("unknown plugin task")
+		}
+		if _, valid := task.Result(report); !valid {
+			return errors.New("invalid plugin task result")
 		}
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED,
 		pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED, pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED:

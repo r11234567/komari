@@ -23,7 +23,7 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	t.Cleanup(func() { PluginJobs = originalQueue })
 
 	archive := writePluginZip(t, map[string]string{
-		"komari-plugin.json": `{"name":"Sample","short":"v2-sample","version":"1","apiVersion":2,"agentTasks":["cpuSteal.sample"]}`,
+		"komari-plugin.json": `{"name":"Sample","short":"v2-sample","version":"1","apiVersion":2,"agentTasks":["cpuSteal.sample","ipqa.readSnapshot"]}`,
 		"script.js": `const {agentJobs} = require('@komari/plugin-sdk');
 			let task;
 			function load() {}
@@ -33,8 +33,19 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 			}
 			function verifyResult() {
 				const result = agentJobs.get(task.id);
-				return result.status === 'succeeded' && result.sample.totalTicks === '50' &&
-					result.sample.stealTicks === '2' && result.nodeId === 'selected';
+				if (result.status !== 'succeeded' || result.sample.totalTicks !== '50' ||
+					result.sample.stealTicks !== '2' || result.nodeId !== 'selected') throw new Error("CPU result mismatch");
+				return true;
+			}
+			function queueIPQA(node, params) {
+				task = agentJobs.create({type:'ipqa.readSnapshot', nodeId: node, params});
+				return !!task.id;
+			}
+			function verifyIPQA(status) {
+				const result = agentJobs.get(task.id);
+				if (result.type !== 'ipqa.readSnapshot' || result.status !== status) throw new Error("IPQA status mismatch");
+				if (status === 'succeeded' && !JSON.parse(result.snapshot.snapshotJson).healthy) throw new Error("IPQA result mismatch");
+				return true;
 			}`,
 	})
 	staged, err := InstallOrStageZip(archive, "upload", "", "", "test")
@@ -49,19 +60,34 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	inst := global.instanceFor(staged.Short)
 	require.NotNil(t, inst)
 
-	attach := func(node, digest string) *PluginJobAgent {
-		agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+	cpuTask := pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
+	ipqaTask := pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT
+	attach := func(node, digest string, grantIPQA bool) *PluginJobAgent {
+		request := &pluginjobv1.LeasePluginJobsRequest{
 			AgentId: node, StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
 			Grants: []*pluginjobv1.PluginGrant{{PluginId: staged.Short, PackageSha256: digest,
-				Task: pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE, GrantId: strings.Repeat("1", 32)}},
-		})
+				Task: cpuTask, GrantId: strings.Repeat("1", 32)}},
+		}
+		if grantIPQA {
+			request.SupportedTasks = []pluginjobv1.PluginTask{cpuTask, ipqaTask}
+			request.Grants = append(request.Grants, &pluginjobv1.PluginGrant{
+				PluginId: staged.Short, PackageSha256: digest, Task: ipqaTask, GrantId: strings.Repeat("2", 32),
+			})
+		}
+		agent, err := PluginJobs.Attach(request)
 		require.NoError(t, err)
 		t.Cleanup(func() { PluginJobs.Detach(agent) })
 		return agent
 	}
-	allowed := attach("selected", staged.Digest)
-	unselected := attach("unselected", staged.Digest)
-	missing := attach("missing", strings.Repeat("a", 64))
+	allowed := attach("selected", staged.Digest, false)
+	unselected := attach("unselected", staged.Digest, true)
+	missing := attach("missing", strings.Repeat("a", 64), false)
+	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaTask)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, availability)
+	require.False(t, approved)
+	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
+	require.Empty(t, allowed.Jobs)
+	require.NoError(t, inst.runtime.Call("verifyIPQA", "denied"))
 	require.Error(t, inst.runtime.Call("queueSample", "unselected"))
 	require.NoError(t, inst.runtime.Call("queueSample", "missing"))
 	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
@@ -88,9 +114,25 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NoError(t, inst.runtime.Call("verifyResult"))
 
 	PluginJobs.Detach(allowed)
-	allowed = attach("selected", staged.Digest)
-	_, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, []string{"selected"}, nil)
-	require.NoError(t, err)
+	allowed = attach("selected", staged.Digest, true)
+	require.Error(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{"path": "/etc/passwd"}))
+	require.Empty(t, allowed.Jobs)
+	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
+	job = <-allowed.Jobs
+	require.Equal(t, ipqaTask, job.Lease.Grant.Task)
+	require.NotNil(t, job.Lease.GetIpqaReadSnapshot())
+	wrong = proto.CloneOf(report)
+	wrong.JobId, wrong.LeaseId = job.Lease.JobId, job.Lease.LeaseId
+	require.Error(t, PluginJobs.Report(wrong), "an IPQA lease cannot accept a CPU result")
+	wrong.Result = &pluginjobv1.ReportPluginJobRequest_IpqaReadSnapshot{IpqaReadSnapshot: &pluginjobv1.IpqaReadSnapshotResult{
+		ObservedAt: timestamppb.Now(), SnapshotJson: `{"healthy":true}`,
+	}}
+	require.NoError(t, PluginJobs.Report(wrong))
+	require.NoError(t, inst.runtime.Call("verifyIPQA", "succeeded"))
+
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, false)
+	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
 	job = <-allowed.Jobs
 	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, nil, 1, approve))
 	require.Equal(t, 1, authCalls, "permission removal must stay available without fresh 2FA")
@@ -114,7 +156,7 @@ func TestOriginalCPUPluginPackageSelectsOnlyTheAuditedAdapter(t *testing.T) {
 	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
 	inst := global.instanceFor(cpuStealPluginID)
 	require.NotNil(t, inst)
-	require.True(t, inst.legacyCPU)
+	require.NotNil(t, inst.agentAdapter)
 
 	_, err = cpuCompatibilityCall(inst, "admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand + " "})
 	require.Error(t, err)
@@ -125,7 +167,7 @@ func TestOriginalCPUPluginPackageSelectsOnlyTheAuditedAdapter(t *testing.T) {
 	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "failed"}}, result)
 	_, err = cpuCompatibilityCall(inst, "admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
 	require.Error(t, err)
-	require.False(t, legacyCPUAdapter(staged.Short, []byte("modified code")))
+	require.Nil(t, matchLegacyAgentAdapter(staged.Short, []byte("modified code")))
 }
 
 func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {

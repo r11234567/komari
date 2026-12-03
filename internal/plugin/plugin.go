@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,7 +121,7 @@ type Manager struct {
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
 	generation           uint64
-	legacyCPU            bool
+	agentAdapter         *legacyAgentAdapter
 	mu                   sync.RWMutex
 	info                 models.Plugin
 	dir                  string
@@ -315,7 +314,7 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return fmt.Errorf("read plugin entry %s: %w", info.Entry, err)
 	}
-	v2AgentJobs := info.APIVersion == 2 && slices.Contains(info.AgentTasks, cpuStealTask)
+	v2AgentJobs := info.APIVersion == 2 && len(info.AgentTasks) != 0
 	if v2AgentJobs {
 		digest := m.stateStore().get(short).ApprovedPackageDigest
 		review, err := readPackage(digest)
@@ -329,7 +328,7 @@ func (m *Manager) load(short string) error {
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), legacyCPU: legacyCPUAdapter(short, script), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	inst := &Instance{generation: runtimeGeneration.Add(1), agentAdapter: matchLegacyAgentAdapter(short, script), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()

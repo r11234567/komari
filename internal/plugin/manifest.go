@@ -10,6 +10,7 @@ import (
 
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/datadir"
+	"github.com/r11234567/komari-proto/pluginjob"
 )
 
 // urlSchemeRE matches a leading URL scheme such as "http:" or "javascript:",
@@ -49,8 +50,8 @@ func validateManifest(info *models.Plugin) error {
 			return fmt.Errorf("agentTasks requires apiVersion 2")
 		}
 	case 2:
-		if len(info.AgentTasks) > 1 || (len(info.AgentTasks) == 1 && info.AgentTasks[0] != cpuStealTask) {
-			return fmt.Errorf("unsupported V2 Agent task declaration")
+		if _, err := manifestPluginTasks(info.AgentTasks); err != nil {
+			return err
 		}
 		if info.Permissions.AllowSystemRPC || info.Permissions.AllowHooks || info.Permissions.AllowHTMLInject {
 			return fmt.Errorf("V2 plugins cannot declare legacy system RPC, hooks or HTML injection")
@@ -82,6 +83,20 @@ func validateManifest(info *models.Plugin) error {
 		}
 	}
 	return nil
+}
+
+func manifestPluginTasks(names []string) ([]pluginjob.Task, error) {
+	tasks := make([]pluginjob.Task, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		task, ok := pluginjob.ByName(name)
+		if !ok || seen[name] {
+			return nil, fmt.Errorf("unsupported or duplicate V2 Agent task %q", name)
+		}
+		seen[name] = true
+		tasks = append(tasks, task)
+	}
+	return tasks, nil
 }
 
 // validatePage checks one declared plugin page. Type and visibility default

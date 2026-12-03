@@ -5,25 +5,36 @@ import (
 	"slices"
 
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 )
 
 var ErrPluginJobPackage = errors.New("plugin task support requires an approved compatible package")
 var ErrPluginJobTargetConflict = errors.New("package or target selection changed")
 
-const cpuStealPluginID = "cpu-steal-monitor"
-const cpuStealPackageSHA256 = "efc52ba54e6c94564f05d529511dc19bd8d8c7af0ff11783a15285db85773e1e"
-const cpuStealTask = "cpuSteal.sample"
-
 func supportsPluginJobs(short, digest string) bool {
+	return len(PluginJobTasks(short, digest)) != 0
+}
+
+func PluginJobTasks(short, digest string) []pluginjob.Task {
 	if len(short) > 64 {
-		return false
+		return nil
 	}
-	if short == cpuStealPluginID && digest == cpuStealPackageSHA256 {
-		return true
+	if adapter := legacyAdapterFor(short, digest); adapter != nil {
+		tasks := make([]pluginjob.Task, 0, len(adapter.tasks))
+		for _, id := range adapter.tasks {
+			if task, known := pluginjob.ByID(id); known {
+				tasks = append(tasks, task)
+			}
+		}
+		return tasks
 	}
 	review, err := readPackage(digest)
-	return err == nil && !review.Revoked && review.ApprovedAt != nil && review.Plugin.Short == short &&
-		review.Plugin.APIVersion == 2 && validDigest(review.EntrySHA256) && slices.Contains(review.Plugin.AgentTasks, cpuStealTask)
+	if err != nil || review.Revoked || review.ApprovedAt == nil || review.Plugin.Short != short ||
+		review.Plugin.APIVersion != 2 || !validDigest(review.EntrySHA256) {
+		return nil
+	}
+	tasks, _ := manifestPluginTasks(review.Plugin.AgentTasks)
+	return tasks
 }
 
 func PluginJobTargets(short string) (digest string, targets []string, revision uint64, err error) {
@@ -83,5 +94,6 @@ func pluginJobStillAuthorized(lease *pluginjobv1.PluginLease) bool {
 		return false
 	}
 	digest, targets, _, err := PluginJobTargets(short)
-	return err == nil && digest == lease.Grant.PackageSha256 && slices.Contains(targets, lease.AgentId)
+	return err == nil && digest == lease.Grant.PackageSha256 && slices.Contains(targets, lease.AgentId) &&
+		slices.ContainsFunc(PluginJobTasks(short, digest), func(task pluginjob.Task) bool { return task.ID == lease.Grant.Task })
 }

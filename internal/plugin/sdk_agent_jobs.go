@@ -1,8 +1,9 @@
 package plugin
 
 import (
+	"encoding/json"
 	"errors"
-	"strconv"
+	"slices"
 	"time"
 
 	"github.com/Calcium-Ion/moejs"
@@ -10,6 +11,8 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/native"
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Instance) {
@@ -30,12 +33,27 @@ func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Insta
 		}
 		bind("create", func(args []moejs.Value) (any, error) {
 			var input map[string]any
-			if err := native.ExportTo(vm, moejs.Arg(args, 0), &input); err != nil || len(args) != 1 || len(input) != 2 {
+			if err := native.ExportTo(vm, moejs.Arg(args, 0), &input); err != nil || len(args) != 1 {
 				return nil, errors.New("create requires a task type and an Agent ID")
 			}
-			target, ok := input["nodeId"].(string)
-			if !ok || input["type"] != cpuStealTask {
+			for key := range input {
+				if key != "nodeId" && key != "type" && key != "params" {
+					return nil, errors.New("unknown plugin task request field")
+				}
+			}
+			target, targetOK := input["nodeId"].(string)
+			name, _ := input["type"].(string)
+			task, taskOK := pluginjob.ByName(name)
+			if !targetOK || !taskOK || !slices.Contains(inst.info.AgentTasks, name) {
 				return nil, errors.New("unsupported plugin task")
+			}
+			params := []byte("{}")
+			if raw, exists := input["params"]; exists {
+				var err error
+				params, err = json.Marshal(raw)
+				if err != nil {
+					return nil, errors.New("invalid plugin task parameters")
+				}
 			}
 			digest, selected, _, err := PluginJobTargets(inst.info.Short)
 			if err != nil {
@@ -43,7 +61,7 @@ func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Insta
 			}
 			for _, node := range selected {
 				if node == target {
-					id, err := PluginJobs.submit(inst.ctx, inst.info.Short, digest, inst.generation, []string{target}, nil)
+					id, err := PluginJobs.submit(inst.ctx, inst.info.Short, digest, inst.generation, task, params, []string{target}, nil)
 					return map[string]any{"id": id}, err
 				}
 			}
@@ -73,21 +91,26 @@ func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, 
 		return nil, errors.New("plugin task not found")
 	}
 	for node, status := range batch.rejected {
-		return map[string]any{"id": id, "nodeId": node, "status": pluginOutcome(status)}, nil
+		return map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "status": pluginOutcome(status)}, nil
 	}
 	for node, job := range batch.jobs {
-		result := map[string]any{"id": id, "nodeId": node, "status": "pending"}
+		result := map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "status": "pending"}
 		if job.done == nil && cancel {
 			job.cancel()
 			result["status"] = "cancelling"
 		}
 		if job.done != nil {
 			result["status"] = pluginOutcome(job.done.Outcome)
-			if sample := job.done.GetCpuStealSample(); sample != nil {
-				result["sample"] = map[string]any{
-					"totalTicks": strconv.FormatUint(sample.TotalTicks, 10), "stealTicks": strconv.FormatUint(sample.StealTicks, 10),
-					"observedAt": sample.ObservedAt.AsTime().UTC().Format(time.RFC3339Nano),
+			if value, ok := batch.task.Result(job.done); ok {
+				encoded, err := (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(value)
+				if err != nil {
+					return nil, err
 				}
+				var decoded map[string]any
+				if err := json.Unmarshal(encoded, &decoded); err != nil {
+					return nil, err
+				}
+				result[batch.task.ResultKey] = decoded
 			}
 		}
 		return result, nil
