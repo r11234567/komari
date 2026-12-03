@@ -48,7 +48,7 @@ jobs:
           cache-dependency-path: |
             go.sum
             e2e-agent/go.sum
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - name: Verify all protocol and source revisions

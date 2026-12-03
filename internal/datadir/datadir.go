@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 )
@@ -127,14 +126,20 @@ func Resolve(path string) string {
 }
 
 func SyncDirectory(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(syncDirectoryHandle(d), d.Close())
+}
+
+// SyncRootDirectory flushes a directory resolved within an open root.
+func SyncRootDirectory(root *os.Root, path string) error {
+	dir, err := root.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncDirectoryHandle(dir), dir.Close())
 }
 
 // ResolveSQLite keeps URI options and escapes the replacement path.

@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 type telemetryRecord struct {
@@ -136,16 +138,10 @@ func (t *Telemetry) ArchiveNext(ctx context.Context) (bool, error) {
 	// Persist newly created directory entries all the way up to the volume
 	// root. Syncing only the leaf would not make its parents crash durable.
 	parent := "."
-	if errors.Is(dirErr, os.ErrNotExist) {
+	if errors.Is(dirErr, os.ErrNotExist) || seg.State == "writing" {
 		for _, component := range strings.Split(filepath.ToSlash(dir), "/") {
-			d, e := t.root.Open(parent)
-			if e != nil {
-				return false, e
-			}
-			e = d.Sync()
-			d.Close()
-			if e != nil {
-				return false, e
+			if err := datadir.SyncRootDirectory(t.root, parent); err != nil {
+				return false, err
 			}
 			parent = filepath.Join(parent, component)
 		}

@@ -6,9 +6,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 // RollbackLegacy prepares a separate SQL file for the previous reader while
@@ -184,22 +187,15 @@ func (t *Telemetry) RollbackLegacy(ctx context.Context, destination string, obse
 	if err = target.Close(); err != nil {
 		return err
 	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
+	}
 	if err = os.Link(path, destination); err != nil {
 		return err
 	}
-	file, err := os.Open(destination)
-	if err != nil {
-		return err
-	}
-	err = file.Sync()
-	file.Close()
-	if err != nil {
-		return err
-	}
-	directory, err := os.Open(filepath.Dir(destination))
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
+	return datadir.SyncDirectory(filepath.Dir(destination))
 }

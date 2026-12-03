@@ -85,6 +85,9 @@ func TestTelemetryExportSnapshotFramesHotColdAndFixedWatermark(t *testing.T) {
 		}
 	}
 	// The frozen files retain ownership even when live files are removed.
+	if e = tel.Close(); e != nil {
+		t.Fatal(e)
+	}
 	if e = os.RemoveAll(tel.cfg.ArchiveDirectory); e != nil {
 		t.Fatal(e)
 	}

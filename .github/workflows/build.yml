@@ -19,6 +19,28 @@ jobs:
       - uses: ./.github/actions/build-frontend
         with:
           artifact-name: komari-frontend
+  windows-storage:
+    needs: frontend
+    name: Windows archive and SQLite cleanup
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .go-version
+      - uses: ./.github/actions/restore-frontend
+      - name: Exercise archive publication and history RPC
+        run: |
+          gcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags metric_legacy_fixture -count=1 -timeout=8m ./pkg/metric ./web/rpc/jsonrpc ./web/backup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -timeout=3m ./web/connect -run '^TestUsageAlertDeliveredOnceThroughJavascript$'
   core:
     needs: frontend
     name: Go tests, formatting and release policy
@@ -32,7 +54,7 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: .go-version
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - name: Check manual descriptions and concurrent edits
@@ -211,7 +233,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: .go-version
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - name: Check local protocol dependency and bump regressions

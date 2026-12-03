@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 // ExpireArchiveNext removes one fully handed-off immutable file. The catalog
@@ -92,14 +94,8 @@ func (t *Telemetry) ExpireArchiveNext(ctx context.Context, now time.Time, retent
 		if err = t.root.Remove(path); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
-		d, e := t.root.Open(filepath.Dir(path))
-		if e != nil {
-			return false, e
-		}
-		e = d.Sync()
-		d.Close()
-		if e != nil {
-			return false, e
+		if err := datadir.SyncRootDirectory(t.root, filepath.Dir(path)); err != nil {
+			return false, err
 		}
 	}
 	if err = t.fault("expire-after-remove"); err != nil {
