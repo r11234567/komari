@@ -73,6 +73,7 @@ func MountPublicRoutes(r *gin.Engine, decorateTheme func(*http.Request, []byte) 
 func MountPanelRoutes(r *gin.Engine) func() error {
 	registerHealthRoute(r)
 	registerPanelAuthAndSystemRoutes(r)
+	plugin.MountLegacyAvailabilityAdminRoutes(r)
 	// System UI status/session/readiness probes needed on the Panel origin.
 	r.GET("/api/me", jsonRpc.Bind("public:getMe", jsonRpc.WithRaw()))
 	r.GET("/api/public", jsonRpc.Bind("public:getPublicSettings"))

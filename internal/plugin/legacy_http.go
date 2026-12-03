@@ -68,9 +68,14 @@ func isLegacyIPQARoute(method, pattern string) bool {
 }
 
 func reservedLegacyHTTPRoute(inst *Instance, method, pattern string) bool {
+	if inst.legacyRPC != nil && slices.Contains(legacyAdminPages[inst.info.Short].httpRoutes, method+" "+pattern) {
+		return true
+	}
 	switch inst.info.Short {
 	case "api":
 		return legacyOpenAPIInstance(inst) && isLegacyOpenAPIPath(method, pattern)
+	case legacyAvailabilityShort:
+		return legacyAvailabilityInstance(inst) && isLegacyAvailabilityRoute(method, pattern)
 	case "ipqa-alert-report":
 		return legacyIPQAInstance(inst) && isLegacyIPQARoute(method, pattern)
 	case "mjpeg":

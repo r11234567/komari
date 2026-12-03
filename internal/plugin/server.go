@@ -79,6 +79,10 @@ import (
 func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.Registry, inst *Instance) {
 	registry.RegisterNativeModule("server", func(vm *moejs.Runtime, module *engine.Object) {
 		exports := vm.Realm().NewObject()
+		var legacyPresenceOnline moejs.Value
+		if inst.info.Short == legacyCloudflareShort && inst.legacyRPC != nil {
+			bindLegacyCloudflareConfig(vm, exports)
+		}
 		_ = native.Function(vm, exports, "route", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			method := strings.ToUpper(strings.TrimSpace(native.String(vm, moejs.Arg(args, 0))))
 			path := native.String(vm, moejs.Arg(args, 1))
@@ -192,12 +196,29 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.hook requires a function handler")
 			}
+			if legacyAvailabilityInstance(inst) && matcher != nil && !matcher.prefix && matcher.path == "/api/clients/v2/rpc" {
+				switch hookKind(kind) {
+				case hookWSConnect:
+					legacyPresenceOnline = fn
+					return moejs.Undefined(), nil
+				case hookWSMessage:
+					return moejs.Undefined(), nil
+				case hookWSClose:
+					if engine.IsCallable(legacyPresenceOnline) {
+						observeLegacyAvailability(host, legacyPresenceOnline, fn)
+						return moejs.Undefined(), nil
+					}
+				}
+			}
 			m.registerHook(inst.info.Short, hookKind(kind), fn, matcher)
 			return moejs.Undefined(), nil
 		})
 		_ = native.Function(vm, exports, "injectHTML", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			if !inst.info.Permissions.AllowHTMLInject {
 				return moejs.Undefined(), native.TypeError(vm, "server.injectHTML requires the \"HTML inject\" permission (allowHTMLInject)")
+			}
+			if inst.legacyRPC != nil && inst.legacyRPC.iframeOnly {
+				return moejs.Undefined(), nil
 			}
 			m.registerInject(inst.info.Short, native.String(vm, moejs.Arg(args, 0)), native.String(vm, moejs.Arg(args, 1)))
 			return moejs.Undefined(), nil

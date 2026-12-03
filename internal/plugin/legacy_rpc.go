@@ -3,6 +3,9 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +27,9 @@ type legacyRPCPolicy struct {
 	notify     *legacyNotificationBudget
 	clients    bool
 	loadRules  bool
+	ddnsNodes  bool
+	iframeOnly bool
+	presence   bool
 }
 
 var legacyRPCPackages = map[string]legacyRPCPolicy{
@@ -31,15 +37,27 @@ var legacyRPCPackages = map[string]legacyRPCPolicy{
 		zip: "99147d93bff3f5123a5cb86539a023a41332c770da529d23c57bd0683eaba125", entry: "019f8e004e47d03236c3fc189894dacd64ea57d0befd9433172567af04a6d8a0",
 		clients: true, reads: []string{"common:getNodesLatestStatus", "public:getPingRecords", "public:getPublicPingTasks", "public:getPublicSettings", "public:getRecordsByUUID", "public:getVersion"},
 	},
+	"availability-history": {
+		zip: "7c333a361305ea61275127e0e7498eab533eae6e3ffde9b32dc77408d19d4ebf", entry: "1696221be24405ccb9e08cc09abf42f35c59ce791876a1c24e65c6a231f3f62f",
+		presence: true,
+	},
+	"cf-ddns": {
+		zip: "2fcd38b71bcccaec19a4ed4d7bb281835ee8adaf043813a4852db18b017383d1", entry: "fa80ddec3a42e48073e8ec9dc2c343146cc1153d819ed30e0ba9e2e19e899ebc",
+		ddnsNodes: true, reads: []string{"common:getNodesLatestStatus"},
+	},
+	legacyCloudflareShort: {
+		zip: "7ecba07a0d8dda6d30785e02aa1fe573126dd4c089cd3021ccb1a8845fa3844b", entry: "02d241d7a41799d287ab6dff42f13e3d078483f29e903891b8715ca0dc1478d4",
+	},
 	"domain-watch": {
 		zip: "e0e34b976c912335bd5bdf1ed295c9d32eb49e19762ebc866020d893979e5284", entry: "32e5fd6595fbce7dd54181fde23a362c55d383d0d8a4edc19315d8919cc26cb9",
+		iframeOnly: true,
 	},
 	"ipqa-alert-report": {zip: legacyIPQAZIP, entry: legacyIPQAEntry},
 	"komari-daily-weekly-reports": {
 		zip: "c94d48d47fbf3e4ef3f3e1b6376ac2901e69f3961b6baef0bf524db4b425c826", entry: "ea1bae0dd85e717ba130e3fb320562ed034188e91ca793261ef61527cec7aa4d",
 		reads: []string{"common:getNodes", "common:getNodesLatestStatus", "public:getPingMetricStats", "public:queryMetrics"},
 	},
-	"komari-traffic-pool": {
+	legacyTrafficPoolShort: {
 		zip: "7db46fe2637819b583b8fc8f876502dc823f398711363eb31e37c978f3a99077", entry: "0921a0351ca487d636a9b080c26d09a8d7263af0554fefe66c3a659778139a51",
 		reads: []string{"common:getNodes", "public:queryMetrics"},
 	},
@@ -57,12 +75,25 @@ var legacyRPCPackages = map[string]legacyRPCPolicy{
 	},
 }
 
+func (p *legacyRPCPolicy) httpClient(short string, timeout time.Duration) *http.Client {
+	if p == nil || (short != "cf-ddns" && short != "domain-watch" && short != legacyCloudflareShort) {
+		return nil
+	}
+	return &http.Client{Timeout: timeout, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if short == "domain-watch" && len(via) < 4 && next.URL.Scheme == "https" && next.URL.User == nil && next.URL.Host == via[0].URL.Host {
+			return nil
+		}
+		return errors.New("plugin provider redirect is outside the approved scope")
+	}}
+}
+
 func matchLegacyRPCPolicy(short, digest string, script []byte) *legacyRPCPolicy {
 	policy, ok := legacyRPCPackages[short]
 	if !ok || digest != policy.zip || receiptDigest(short) != digest || scriptSHA256(script) != policy.entry {
 		return nil
 	}
-	if short != "api" && short != "mjpeg" {
+	switch short {
+	case "cf-ddns", "domain-watch", "ipqa-alert-report", "komari-daily-weekly-reports", "komari-traffic-pool", "load-notification", "traffic-report":
 		policy.notify = &legacyNotificationBudget{}
 	}
 	return &policy
@@ -74,6 +105,20 @@ func (p *legacyRPCPolicy) entrySource(short string, script []byte) string {
 		// The upstream bundle defaults the rule to max even without a quota.
 		// Keep the old field name and report the validated value from the host.
 		return strings.Replace(source, "traffic_limit_type: c.traffic_limit_type || 'max'", "traffic_limit_type: c.traffic_limit_type || ''", 1)
+	}
+	if p != nil && short == legacyTrafficPoolShort {
+		return legacyTrafficPoolEntry(source)
+	}
+	if p != nil && short == legacyCloudflareShort {
+		return legacyCloudflareEntryEdits.Replace(source)
+	}
+	if p != nil && p.presence {
+		return strings.Replace(source,
+			"const summary = calculateAvailabilitySummary(events, uuids, windowStart, now);",
+			`const allowed = new Set(await server.call("compat:visibleAvailabilityNodes"));
+      const visibleEvents = events.filter(ev => ev.type === "observer_gap" || allowed.has(ev.nodeUuid));
+      const selected = uuids.length ? uuids.filter(uuid => allowed.has(uuid)) : Array.from(allowed);
+      const summary = calculateAvailabilitySummary(selected.length ? visibleEvents : visibleEvents.filter(ev => ev.type === "observer_gap"), selected, windowStart, now);`, 1)
 	}
 	return source
 }
@@ -120,6 +165,21 @@ func (p *legacyRPCPolicy) call(ctx context.Context, inst *Instance, method strin
 	}
 	request := rpc.NewRequest(nil, method, params)
 	switch {
+	case inst.info.Short == legacyTrafficPoolShort && method == "compat:trafficPoolCycle":
+		result, err := legacyTrafficPoolCycle(ctx, request)
+		return true, result, err
+	case p.presence && method == "compat:visibleAvailabilityNodes":
+		var ids []string
+		if err := dbcore.GetDBInstance().WithContext(ctx).Model(&models.Client{}).Where("hidden = ?", false).Limit(maxLegacyCPUInventory+1).Pluck("uuid", &ids).Error; err != nil || len(ids) > maxLegacyCPUInventory {
+			return true, nil, rpc.MakeError(rpc.Unavailable, "availability inventory unavailable", nil)
+		}
+		return true, ids, nil
+	case p.ddnsNodes && method == "common:getNodes":
+		result, err := legacyDDNSNodes(request)
+		return true, result, err
+	case inst.info.Short == legacyCloudflareShort && method == "admin:listClients":
+		result, err := legacyCloudflareClients(request)
+		return true, result, err
 	case slices.Contains(p.reads, method):
 		principal := rpc.NewAnonymousPrincipal()
 		if !rpc.HasMethod(method) || !rpc.CheckPrincipal(principal, method) || rpc.IsPluginMethod(method) {
@@ -143,6 +203,47 @@ func (p *legacyRPCPolicy) call(ctx context.Context, inst *Instance, method strin
 	default:
 		return false, nil, nil
 	}
+}
+
+func legacyCloudflareClients(req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	result, rpcErr := legacyDDNSNodes(req)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	nodes := result.(map[string]map[string]string)
+	rows := make([]map[string]string, 0, len(nodes))
+	for id, node := range nodes {
+		node["uuid"] = id
+		rows = append(rows, node)
+	}
+	return rows, nil
+}
+
+func legacyDDNSNodes(req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if params, _ := req.Params.(map[string]any); req.Params != nil && (params == nil || len(params) > 0) {
+		return nil, rpc.MakeError(rpc.InvalidParams, "DNS source inventory expects no parameters", nil)
+	}
+	var nodes []models.Client
+	if err := dbcore.GetDBInstance().Select("uuid", "name", "ipv4", "ipv6").Where("hidden = ?", false).Limit(maxLegacyCPUInventory + 1).Find(&nodes).Error; err != nil || len(nodes) > maxLegacyCPUInventory {
+		return nil, rpc.MakeError(rpc.Unavailable, "DNS source inventory unavailable", nil)
+	}
+	visible := make(map[string]map[string]string, len(nodes))
+	for _, node := range nodes {
+		visible[node.UUID] = map[string]string{"name": node.Name, "ipv4": legacyDNSAddress(node.IPv4, false), "ipv6": legacyDNSAddress(node.IPv6, true)}
+	}
+	return visible, nil
+}
+
+func legacyDNSAddress(value string, ipv6 bool) string {
+	ip, err := netip.ParseAddr(value)
+	if err != nil || ip.Zone() != "" {
+		return ""
+	}
+	ip = ip.Unmap()
+	if ip.Is6() != ipv6 || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return ""
+	}
+	return ip.String()
 }
 
 func legacyVisibleClientList(req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

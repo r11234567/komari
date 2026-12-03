@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	_ "embed"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -81,7 +82,18 @@ func requirePluginAdministrator(c *gin.Context) bool {
 // directory inside a sandboxed origin without session cookie access.
 func ServePluginFile(c *gin.Context) {
 	name := strings.TrimPrefix(c.Param("filepath"), "/")
-	if name == "admin.html" && serveLegacyBridgedPage(c, c.Param("short"), name) {
+	short := c.Param("short")
+	if plugin.HasLegacyAdminPage(short, name) && serveLegacyBridgedPage(c, short, name) {
+		return
+	}
+	if script, handled := plugin.LegacyCloudflarePageScript(short, name); handled {
+		if script == nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/javascript; charset=utf-8", script)
 		return
 	}
 	security.ServeSandboxedPluginPage(c, plugin.OpenAdminPageFile, true)
@@ -101,7 +113,7 @@ func serveLegacyBridgedPage(c *gin.Context, short, name string) bool {
 	if err != nil || len(document) > maxPage {
 		return false
 	}
-	generation, token := plugin.LegacyAdminPageSession(short, name, document)
+	generation, token, routes, document := plugin.LegacyAdminPageSession(short, name, document)
 	if generation == 0 {
 		return false
 	}
@@ -113,10 +125,11 @@ func serveLegacyBridgedPage(c *gin.Context, short, name string) bool {
 	if first := bytes.IndexByte(document, '>'); first >= 0 && strings.EqualFold(strings.TrimSpace(string(document[:first])), "<!doctype html") {
 		index = first + 1
 	}
-	bootstrap := `<script data-generation="` + strconv.FormatUint(generation, 10) + `" data-session="` + token + `">` + legacyPageBootstrap + `</script>`
+	bootstrap := `<script data-generation="` + strconv.FormatUint(generation, 10) + `" data-session="` + token +
+		`" data-routes="` + html.EscapeString(strings.Join(routes, "\n")) + `">` + legacyPageBootstrap + `</script>`
 	page := bytes.Join([][]byte{document[:index], []byte(bootstrap), document[index:]}, nil)
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'self'")
+	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'self'; connect-src 'none'")
 	c.Header("Cache-Control", "no-store")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", page)
 	return true
@@ -144,23 +157,37 @@ func CallPluginPageBridge(c *gin.Context) {
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var payload struct {
-		Short      string             `json:"short"`
-		File       string             `json:"file"`
-		Generation string             `json:"generation"`
-		Token      string             `json:"token"`
-		Request    rpc.JsonRpcRequest `json:"request"`
+		Short      string              `json:"short"`
+		File       string              `json:"file"`
+		Generation string              `json:"generation"`
+		Token      string              `json:"token"`
+		Request    *rpc.JsonRpcRequest `json:"request"`
+		HTTP       *struct {
+			Method string `json:"method"`
+			Target string `json:"target"`
+			Body   string `json:"body"`
+		} `json:"http"`
 	}
 	if err := c.ShouldBindJSON(&payload); err != nil {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
 	generation, err := strconv.ParseUint(payload.Generation, 10, 64)
-	if err != nil || generation == 0 || payload.Request.Validate() != nil {
+	if err != nil || generation == 0 || (payload.Request == nil) == (payload.HTTP == nil) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	result, rpcErr := plugin.CallLegacyAdminPage(c.Request.Context(), payload.Short, payload.File, generation, payload.Token, &payload.Request)
 	c.Header("Cache-Control", "no-store")
+	if payload.HTTP != nil {
+		request := payload.HTTP
+		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, generation, payload.Token, request.Method, request.Target, request.Body)
+		return
+	}
+	if payload.Request.Validate() != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	result, rpcErr := plugin.CallLegacyAdminPage(c.Request.Context(), payload.Short, payload.File, generation, payload.Token, payload.Request)
 	if rpcErr != nil {
 		c.JSON(http.StatusOK, rpc.ErrorResponse(payload.Request.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data))
 		return

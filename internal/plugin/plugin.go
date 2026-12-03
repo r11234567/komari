@@ -338,8 +338,12 @@ func (m *Manager) load(short string) error {
 			return err
 		}
 	}
-	if info.APIVersion != 2 && info.Permissions.AllowSystemRPC {
+	if info.APIVersion != 2 {
 		inst.legacyRPC = matchLegacyRPCPolicy(short, m.stateStore().get(short).ApprovedPackageDigest, script)
+		if short == legacyCloudflareShort && inst.legacyRPC == nil {
+			instCancel()
+			return errors.New("Cloudflare DDNS requires the reviewed, zone-scoped compatibility package")
+		}
 	}
 	inst.prepareLegacyAdminPage()
 	m.mu.Lock()
@@ -379,6 +383,13 @@ func (m *Manager) load(short string) error {
 				m.registerPluginV2Module(registry, inst)
 			}
 		},
+	}
+	opts.HTTPClient = inst.legacyRPC.httpClient(short, opts.Timeout)
+	if opts.HTTPClient != nil {
+		opts.AllowPrivateNet = false
+	}
+	if inst.legacyRPC != nil && short == legacyCloudflareShort {
+		opts.RequireLoader = inst.legacyCloudflareLoader
 	}
 	if v2AgentJobs {
 		opts.RequireLoader = func(string) ([]byte, error) {

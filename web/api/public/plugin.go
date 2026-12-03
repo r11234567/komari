@@ -10,7 +10,7 @@ import (
 // (visibility=public). It is reachable without authentication; the plugin
 // must be enabled and the requested file must be listed as a public page.
 func ServePluginFile(c *gin.Context) {
-	if plugin.ServeLegacyIPQARead(c) {
+	if plugin.ServeLegacyIPQARead(c) || plugin.ServeLegacyAvailabilityRead(c) {
 		return
 	}
 	security.ServeSandboxedPluginPage(c, plugin.OpenPublicFile, false)

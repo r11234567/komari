@@ -77,6 +77,27 @@ before, updates replace the code directory; persistent data belongs in
 Approved same-origin scripts remain trusted code. This is not a sandbox for an
 approved malicious plugin or protection from a fully compromised panel process.
 
+## Reviewed V1 packages
+
+Open a compatible administration page from its entry in the panel. The
+isolated iframe uses the current interactive session and can call only the
+operations approved for that package version. Reload the page after updating
+or reloading the plugin. Domain Watch provides its test notification button in
+the Whois Lookup page.
+
+Traffic Pool offers **节点计费流量** for the sum of the selected nodes' current
+billable usage. Set a positive monthly quota and a counting rule on each node
+that should contribute. Raw upload, download and combined modes retain the
+pool's own accumulation and manual adjustment settings. For billed usage,
+adjust each node's accounting through the panel's traffic calibration.
+
+For Cloudflare DDNS 1.0.1, enter a Cloudflare Zone ID and an API Token limited to
+that zone with permission to read the zone and edit DNS. Save the rules in the
+plugin page and select the nodes that supply the addresses. The plugin encrypts
+these settings in `__storageDir__/scoped-config.sealed` with the panel's
+configuration key. Enter a new token and recreate rules when migrating from the
+old account-email and Global API Key settings.
+
 ## Migration and limits
 
 Permission-only historical approvals do not silently become package approvals.
