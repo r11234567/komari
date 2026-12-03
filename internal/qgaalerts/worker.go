@@ -21,12 +21,14 @@ func Enqueue(ctx context.Context, db *gorm.DB, node, id, op string, observed, no
 	if u, e := uuid.Parse(id); e != nil || u.String() != id {
 		return errors.New("invalid event ID")
 	}
-	if (op != "exec_requested" && op != "file_open_requested" && op != "coverage_limited" && op != "helper_unavailable") || observed.Before(now.Add(-10*time.Minute)) || observed.After(now.Add(time.Minute)) {
+	if (op != "exec_requested" && op != "exec_status_requested" && op != "file_open_requested" && op != "coverage_limited" && op != "helper_unavailable") || observed.Before(now.Add(-10*time.Minute)) || observed.After(now.Add(time.Minute)) {
 		return errors.New("invalid operation or time")
 	}
-	row := models.QGAOperation{Node: node, ID: id, Operation: op, Minute: observed.Unix() / 60, ObservedAt: observed, ReceivedAt: now, NextAttempt: now}
+	// Status queries are common after an execution request. Retain them in
+	// history without sending a second notification for the same activity.
+	row := models.QGAOperation{Node: node, ID: id, Operation: op, Minute: observed.Unix() / 60, ObservedAt: observed, ReceivedAt: now, NextAttempt: now, Completed: op == "exec_status_requested"}
 	res := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-	if res.Error == nil && res.RowsAffected > 0 {
+	if res.Error == nil && res.RowsAffected > 0 && !row.Completed {
 		select {
 		case Wake <- struct{}{}:
 		default:
@@ -85,7 +87,7 @@ func Run(ctx context.Context, db *gorm.DB, warn func(error)) {
 	for ctx.Err() == nil {
 		now := time.Now().UTC()
 		if now.After(cleanup) {
-			if e := db.WithContext(ctx).Where("received_at < ?", now.Add(-7*24*time.Hour)).Delete(&models.QGAOperation{}).Error; e != nil {
+			if e := db.WithContext(ctx).Where("received_at < ?", now.Add(-retention)).Delete(&models.QGAOperation{}).Error; e != nil {
 				warn(e)
 			}
 			cleanup = now.Add(time.Hour)
