@@ -174,6 +174,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	admin.RegisterCredentialLifecycleRoutes(g)
 	admin.RegisterPprofRoutes(g)
 	closeExports := admin.RegisterHistoryExportRoutes(g)
+	g.GET("/qga/operations", admin.ListQGAOperations)
 
 	// --- 二进制/流/重定向类，保留 REST handler ---
 	g.GET("/download/backup", api.RequireSensitive2FA(), admin.DownloadBackup)
