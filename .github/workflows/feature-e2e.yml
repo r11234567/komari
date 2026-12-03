@@ -55,7 +55,7 @@ jobs:
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Resolve runner paths after the job has acquired a runner
@@ -207,7 +207,7 @@ jobs:
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Resolve runner paths after the job has acquired a runner

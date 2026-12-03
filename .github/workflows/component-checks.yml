@@ -14,7 +14,7 @@ jobs:
           submodules: recursive
       - name: Restore the generated frontend
         uses: ./.github/actions/restore-frontend
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - uses: actions/setup-node@v7

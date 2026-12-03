@@ -60,7 +60,7 @@ jobs:
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Set isolated fixture paths
