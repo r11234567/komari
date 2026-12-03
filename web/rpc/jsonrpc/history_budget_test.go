@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/connection"
 )
@@ -54,13 +52,8 @@ func TestLegacyHistoryWindowValidation(t *testing.T) {
 }
 
 func TestLongHistorySaturationLeavesNormalQueryAvailable(t *testing.T) {
-	ctx := context.Background()
-	if err := config.Set(metricstore.MetricDBDSNKey, filepath.Join(t.TempDir(), "metrics.db")); err != nil {
-		t.Fatalf("configure metrics: %v", err)
-	}
-	if err := metricstore.Reload(ctx); err != nil {
-		t.Fatalf("reload metrics: %v", err)
-	}
+	ctx := t.Context()
+	useTestMetricStore(t)
 
 	for range cap(longCompatibilityHistorySlots) {
 		release, err := acquireLongCompatibilityHistory(ctx, 7*24*time.Hour)

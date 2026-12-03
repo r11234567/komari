@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 // TelemetryCompactResult records the independent rollback material and the
@@ -67,12 +69,7 @@ func (t *Telemetry) CompactSQLite(ctx context.Context, destination, backupDirect
 		if !entry.IsDir() {
 			return nil
 		}
-		d, e := os.Open(path)
-		if e != nil {
-			return e
-		}
-		defer d.Close()
-		return d.Sync()
+		return datadir.SyncDirectory(path)
 	}); err != nil {
 		return result, err
 	}
@@ -264,24 +261,13 @@ func (t *Telemetry) CompactSQLite(ctx context.Context, destination, backupDirect
 	if err != nil {
 		return result, err
 	}
-	bd, err := os.Open(backupDirectory)
-	if err != nil {
-		return result, err
-	}
-	err = bd.Sync()
-	bd.Close()
-	if err != nil {
+	if err = datadir.SyncDirectory(backupDirectory); err != nil {
 		return result, err
 	}
 	if err = os.Link(path, destination); err != nil {
 		return result, err
 	}
-	d, err := os.Open(filepath.Dir(destination))
-	if err != nil {
-		return result, err
-	}
-	defer d.Close()
-	return result, d.Sync()
+	return result, datadir.SyncDirectory(filepath.Dir(destination))
 }
 
 func (t *Telemetry) compactSeriesKeys(ctx context.Context, tx *sql.Tx) error {

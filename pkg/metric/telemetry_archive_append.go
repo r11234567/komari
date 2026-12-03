@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 const telemetryArchiveFileLimit = 64 << 20
@@ -101,15 +103,10 @@ func (t *Telemetry) appendArchive(ctx context.Context, seg telemetrySegment, par
 	if err = out.Sync(); err != nil {
 		return seg, err
 	}
-	if created {
-		d, e := t.root.Open(filepath.Dir(path))
-		if e != nil {
-			return seg, e
-		}
-		e = d.Sync()
-		d.Close()
-		if e != nil {
-			return seg, e
+	if prefix == 0 {
+		// The file may already exist after an interrupted first publication.
+		if err := datadir.SyncRootDirectory(t.root, filepath.Dir(path)); err != nil {
+			return seg, err
 		}
 	}
 	return seg, nil

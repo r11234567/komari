@@ -1,7 +1,6 @@
 package jsonrpc
 
 import (
-	"context"
 	"encoding/json"
 	"path/filepath"
 	"reflect"
@@ -11,7 +10,7 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -77,16 +76,27 @@ func TestFilterVisiblePingTaskClientsStripsHiddenUUIDs(t *testing.T) {
 	}
 }
 
+func useTestMetricStore(t *testing.T) {
+	t.Helper()
+	store, err := metric.Open(t.Context(), metric.SQLite(filepath.Join(t.TempDir(), "metrics.db")))
+	if err != nil {
+		t.Fatalf("open test metric store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close test metric store: %v", err)
+		}
+	})
+	if err := metricstore.EnsureBuiltinMetricDefinitions(t.Context(), store); err != nil {
+		t.Fatalf("register test metrics: %v", err)
+	}
+	t.Cleanup(metricstore.SwapStoreForTest(store))
+}
+
 func TestCommonGetRecordsPingStatisticsInvariantToMaxCount(t *testing.T) {
-	ctx := context.Background()
-	tmpDir := t.TempDir()
+	ctx := t.Context()
+	useTestMetricStore(t)
 	db := dbcore.GetDBInstance()
-	if err := config.Set(metricstore.MetricDBDSNKey, filepath.Join(tmpDir, "metrics.db")); err != nil {
-		t.Fatalf("set metric_db_dsn: %v", err)
-	}
-	if err := metricstore.Reload(ctx); err != nil {
-		t.Fatalf("metricstore.Reload: %v", err)
-	}
 
 	clientUUID := "node-ping-stats-1"
 	_ = db.Where("uuid = ?", clientUUID).Delete(&models.Client{}).Error

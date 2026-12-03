@@ -19,6 +19,26 @@ jobs:
       - uses: ./.github/actions/build-frontend
         with:
           artifact-name: komari-frontend
+  windows-storage:
+    needs: frontend
+    name: Windows archive and SQLite cleanup
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .go-version
+      - uses: ./.github/actions/restore-frontend
+      - name: Exercise archive publication and history RPC
+        run: |
+          gcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags metric_legacy_fixture -count=1 -timeout=8m ./pkg/metric ./web/rpc/jsonrpc ./web/backup
   core:
     needs: frontend
     name: Go tests, formatting and release policy
