@@ -52,6 +52,8 @@ func applyClientDisplayFields(client *models.Client, now time.Time) bool {
 	}
 	if client.RegionOverride != "" {
 		client.Region = client.RegionOverride
+	} else if region := projectedRegion(client.UUID, client.Name); region != "" {
+		client.Region = region
 	}
 	return changed
 }

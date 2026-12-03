@@ -31,10 +31,12 @@ func TestPluginRPCRegistrationAndLifecycle(t *testing.T) {
 		"script.js": `
 			const server = require("server");
 			function load() {
-				server.registerRPC("rpctest:echo", (params) => {
+				server.registerRPC("rpctest:echo", async (params) => {
+					await Promise.resolve();
 					return { echo: params ? params.msg : "empty" };
 				});
-				server.registerRPC("rpctest:error", (params) => {
+				server.registerRPC("rpctest:error", async (params) => {
+					await Promise.resolve();
 					const err = new Error("custom plugin error");
 					err.code = -32001;
 					err.data = { detail: "something failed" };

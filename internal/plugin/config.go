@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
@@ -68,6 +69,22 @@ func SaveConfiguration(short string, data map[string]any) error {
 	if data == nil {
 		data = map[string]any{}
 	}
+	var regionInstance *Instance
+	var regionRules *legacyRegionRules
+	if short == legacyRegionPlugin {
+		packageMu.Lock()
+		defer packageMu.Unlock()
+		regionInstance = global.instanceFor(short)
+		if regionInstance != nil {
+			values := maps.Clone(data)
+			mergeConfigurationDefaults(values, managedconfig.Items(regionInstance.info.Configuration))
+			var err error
+			regionRules, err = compileLegacyRegionRules(values)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("marshal plugin configuration: %w", err)
@@ -77,6 +94,9 @@ func SaveConfiguration(short string, data map[string]any) error {
 		Assign(models.PluginConfiguration{Short: short, Data: string(raw)}).
 		FirstOrCreate(&models.PluginConfiguration{}).Error; err != nil {
 		return fmt.Errorf("save plugin configuration: %w", err)
+	}
+	if regionInstance != nil {
+		regionInstance.legacyRegions.Store(regionRules)
 	}
 	return nil
 }

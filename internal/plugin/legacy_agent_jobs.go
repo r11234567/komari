@@ -14,6 +14,7 @@ type legacyAgentAdapter struct {
 	tasks       []pluginjobv1.PluginTask
 	methods     []string
 	call        func(*Instance, string, any) (any, error)
+	entrySource func(string) (string, error)
 }
 
 var legacyAgentAdapters []legacyAgentAdapter
@@ -24,6 +25,12 @@ func init() {
 		tasks:   []pluginjobv1.PluginTask{pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE},
 		methods: []string{"common:getNodes", "public:getPublicSettings", "admin:exec", "admin:getTaskResultsByTaskId"},
 		call:    cpuCompatibilityCall,
+	}, {
+		packageID: "ipqa-alert-report", digest: legacyIPQAZIP, entryDigest: legacyIPQAEntry,
+		tasks:       []pluginjobv1.PluginTask{pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT},
+		methods:     []string{"common:getNodes", "public:getPublicSettings", "compat:ipqaReadSnapshot", "compat:ipqaReadResult"},
+		call:        ipqaCompatibilityCall,
+		entrySource: legacyIPQASource,
 	}}
 }
 

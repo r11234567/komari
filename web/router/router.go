@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/api/admin"
 	"github.com/komari-monitor/komari/web/api/client"
@@ -43,6 +44,7 @@ func legacyRemoteCompatEnabled() bool {
 func Register(r *gin.Engine) func() error {
 	registerHealthRoute(r)
 	registerPublicReadRoutes(r)
+	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 	registerPanelAuthAndSystemRoutes(r)
 	registerAgentRoutes(r)
 	closeExports := registerAdminRoutes(r)
@@ -95,6 +97,7 @@ func registerHealthRoute(r *gin.Engine) {
 // registerPublicReadRoutes mounts public read-only compatibility endpoints and
 // the bounded native visitor-event endpoint.
 func registerPublicReadRoutes(r *gin.Engine) {
+	plugin.MountLegacyOpenAPIRoutes(r)
 	r.GET("/share", security.RedeemTempShare)
 	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
 	r.POST("/api/public/visitor-event", jsonRpc.RecordVisitorEventHTTP)
@@ -168,6 +171,7 @@ func registerAgentRoutes(r *gin.Engine) {
 
 // registerAdminRoutes 管理员路由。除二进制/流类外全部经 Bind 绑定到 admin: 命名空间方法。
 func registerAdminRoutes(r *gin.Engine) func() error {
+	plugin.MountLegacyIPQAAdminRoutes(r, admin.RequireLegacyPluginOrigin)
 	g := r.Group("/api/admin", api.RequireRole(api.RoleAdmin))
 	// dashboard 读取已迁移到 komari.admin.v1.DashboardService。admin:getDashboard*
 	// 方法仍在 /api/rpc2 上注册，供未改造的第三方主题使用，但不再有 REST 桥接路由。
@@ -316,6 +320,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	// komari.admin.v1.MaintenanceService；对应 admin:* 方法仍在 /api/rpc2 上保留。
 
 	g.GET("/plugin-icon/:short/*filepath", admin.ServePluginIcon)
+	g.POST("/plugin-page/bridge", admin.CallPluginPageBridge)
 	pluginGroup := g.Group("/plugin")
 	{
 		pluginGroup.GET("/list", jsonRpc.Bind("admin:listPlugins"))

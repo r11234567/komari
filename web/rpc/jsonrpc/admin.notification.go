@@ -1,12 +1,10 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
-	"strings"
 
 	"github.com/komari-monitor/komari/database"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -128,29 +126,7 @@ func adminSendNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, *rp
 // Official plugins pass {event: EventMessage}; this fork also accepted a flat
 // EventMessage. Keep both contracts without guessing from notification text.
 func bindNotificationEvent(req *rpc.JsonRpcRequest) (models.EventMessage, error) {
-	var envelope struct {
-		Event json.RawMessage `json:"event"`
-	}
-	invalid := errors.New("Invalid notification parameters: expected {event: {...}} or a flat event object")
-	if err := req.BindParams(&envelope); err != nil {
-		return models.EventMessage{}, invalid
-	}
-	var event models.EventMessage
-	raw := bytes.TrimSpace(envelope.Event)
-	if len(raw) > 0 && raw[0] == '{' {
-		if err := json.Unmarshal(raw, &event); err != nil {
-			return models.EventMessage{}, invalid
-		}
-	} else if err := req.BindParams(&event); err != nil {
-		return models.EventMessage{}, invalid
-	}
-	if strings.TrimSpace(event.Event) == "" {
-		return models.EventMessage{}, errors.New("Notification event name is required")
-	}
-	if event.Kind == "" {
-		event.Kind = messageSender.KindForEvent(event.Event)
-	}
-	return event, nil
+	return messageSender.BindLegacyNotification(req)
 }
 
 func adminAddLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

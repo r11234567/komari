@@ -3,6 +3,7 @@ package plugin
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,7 +75,13 @@ func validateManifest(info *models.Plugin) error {
 	if !filepath.IsLocal(info.Entry) {
 		return fmt.Errorf("plugin entry %q must be a relative path inside the plugin directory", info.Entry)
 	}
-	if info.Icon != "" && !filepath.IsLocal(info.Icon) {
+	if info.APIVersion != 2 && strings.HasPrefix(info.Icon, "https://") {
+		if icon, err := url.Parse(info.Icon); err == nil && icon.Hostname() != "" && icon.User == nil {
+			// V1 catalogs may ship remote artwork. Use the default local icon.
+			info.Icon = ""
+		}
+	}
+	if info.Icon != "" && (!filepath.IsLocal(info.Icon) || urlSchemeRE.MatchString(info.Icon)) {
 		return fmt.Errorf("plugin icon %q must be a relative path inside the plugin directory", info.Icon)
 	}
 	for i := range info.Pages {

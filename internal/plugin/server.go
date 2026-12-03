@@ -139,41 +139,19 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			params := callParams(vm, args)
 			promise, resolve, reject := vm.NewPromise()
 			go func() {
-				if handled, result, rpcErr := m.legacyAgentTaskCall(inst, method, params); handled {
-					host.RunOnLoop(func(vm *moejs.Runtime) {
-						if rpcErr != nil {
-							_ = reject(engine.ObjectValue(jsRPCError(vm, rpcErr)))
-						} else {
-							_ = resolve(native.From(vm, result))
-						}
-					})
-					return
-				}
-				meta, authErr := m.authorizePluginRPC(inst, method)
-				if authErr != nil {
-					host.RunOnLoop(func(vm *moejs.Runtime) {
-						_ = reject(engine.ObjectValue(jsRPCError(vm, authErr)))
-					})
-					return
-				}
 				baseCtx := inst.ctx
 				if baseCtx == nil {
 					baseCtx = context.Background()
 				}
 				bounded, cancel := context.WithTimeout(baseCtx, host.Timeout())
 				defer cancel()
-				ctx := rpc.NewContextWithMeta(bounded, meta)
-				resp := rpc.CallWithContext(ctx, nil, method, params)
+				result, rpcErr := m.callPluginHost(bounded, inst, method, params)
 				host.RunOnLoop(func(vm *moejs.Runtime) {
-					if resp == nil {
-						_ = reject(native.GoError(vm, errors.New("RPC returned nil response")))
+					if rpcErr != nil {
+						_ = reject(engine.ObjectValue(jsRPCError(vm, rpcErr)))
 						return
 					}
-					if resp.Error != nil {
-						_ = reject(engine.ObjectValue(jsRPCError(vm, resp.Error)))
-						return
-					}
-					result, err := normalizeRPCValue(resp.Result)
+					result, err := normalizeRPCValue(result)
 					if err != nil {
 						_ = reject(native.GoError(vm, err))
 						return
@@ -374,6 +352,9 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 	}
 	inst.handlers[key] = handler
 	inst.mu.Unlock()
+	if reservedLegacyHTTPRoute(inst, method, path) {
+		return nil // mounted on the production routers at startup
+	}
 	if slotExists {
 		return nil // gin slot from an earlier load stays; the handler slot is refreshed
 	}
@@ -385,7 +366,7 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 			err = fmt.Errorf("register route %s %s: %v", method, path, r)
 		}
 	}()
-	m.engine.Handle(method, path, m.routeHandler(short))
+	m.engine.Handle(method, path, m.routeHandler(short, key, nil))
 	m.routes[short][key] = true
 	return nil
 }
@@ -393,14 +374,13 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 // routeHandler bridges one gin request into the plugin event loop. The
 // handler receives (req, res); the response is written once res.end() runs
 // or the runtime timeout elapses.
-func (m *Manager) routeHandler(short string) gin.HandlerFunc {
+func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		inst := m.instanceFor(short)
-		if inst == nil {
+		if inst == nil || (allowed != nil && (!allowed(inst) || inst.ctx.Err() != nil)) {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		key := c.Request.Method + " " + c.FullPath()
 		inst.mu.RLock()
 		handler := inst.handlers[key]
 		host := inst.host
@@ -541,6 +521,12 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 				return
 			case <-c.Request.Context().Done():
 				state.seal()
+				return
+			case <-inst.ctx.Done():
+				state.seal()
+				if !committed {
+					writeFinal(http.StatusNotFound, nil)
+				}
 				return
 			case <-idle.C:
 				state.seal()

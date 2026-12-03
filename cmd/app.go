@@ -770,7 +770,7 @@ func (a *App) BuildRouter() error {
 			WithTrustedOrigins(flags.EffectivePublicOrigin(), flags.EffectivePanelOrigin())
 		r.Use(cors.Middleware())
 		r.Use(backup.RejectMutationsWhileRestarting())
-		r.Use(api.APIAuthenticationMiddleware())
+		r.Use(api.APIAuthenticationMiddleware(plugin.OwnsLegacyOpenAPIRoute))
 		r.Use(api.IdentityMiddleware())
 		rateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 		r.Use(rateLimiter.Middleware())
@@ -780,8 +780,8 @@ func (a *App) BuildRouter() error {
 
 		closeExports := router.Register(r)
 		a.addCleanup("history-export-queue", func(context.Context) error { return closeExports() })
-		// Retain plug-in initialization and its non-HTTP services while keeping
-		// third-party handlers off the shared browser origin.
+		// The router mounts only audited compatibility endpoints on this origin.
+		// Keep dynamically registered third-party handlers on a detached engine.
 		plugin.Init(gin.New())
 		if err := plugin.LoadAll(); err != nil {
 			logger.ErrorArgs("server", "Failed to load some plugins:", err)

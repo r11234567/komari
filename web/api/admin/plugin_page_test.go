@@ -2,15 +2,19 @@ package admin
 
 import (
 	"archive/zip"
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/internal/plugin"
+	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,5 +84,85 @@ func TestAdminServePluginFileEnforcesManifestSandboxAndEnableState(t *testing.T)
 		bRec := httptest.NewRecorder()
 		r.ServeHTTP(bRec, httptest.NewRequest(http.MethodGet, "/api/admin/plugin/adm-page"+blocked, nil))
 		require.Equalf(t, http.StatusNotFound, bRec.Code, "expected 404 for %s, got %d (%s)", blocked, bRec.Code, strings.TrimSpace(bRec.Body.String()))
+	}
+}
+
+func TestOriginalV1AdminPagesUseOnlyTheirApprovedBridgeMethods(t *testing.T) {
+	directory := os.Getenv("KOMARI_TEST_MARKET_DIR")
+	if directory == "" {
+		t.Skip("set KOMARI_TEST_MARKET_DIR to the audited market release fixtures")
+	}
+	require.NoError(t, plugin.CloseAll())
+	oldDir, oldStorage := plugin.DataDir, plugin.StorageDir
+	plugin.DataDir, plugin.StorageDir = t.TempDir(), t.TempDir()
+	t.Cleanup(func() {
+		_ = plugin.CloseAll()
+		plugin.DataDir, plugin.StorageDir = oldDir, oldStorage
+	})
+	plugin.Init(gin.New())
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		if c.GetHeader("X-Test-Admin") == "yes" {
+			c.Set("principal", rpc.NewUserPrincipal("synthetic-admin"))
+		}
+	})
+	engine.GET("/api/admin/plugin/:short/*filepath", ServePluginFile)
+	engine.POST("/api/admin/plugin-page/bridge", CallPluginPageBridge)
+	const host = "http://example.com"
+	session := regexp.MustCompile(`data-generation="([0-9]+)" data-session="([A-Z2-7]+)"`)
+	for _, pkg := range []struct{ short, version string }{
+		{"load-notification", "0.2.1"}, {"komari-traffic-pool", "1.0.0"},
+	} {
+		t.Run(pkg.short, func(t *testing.T) {
+			staged, err := plugin.InstallOrStageZip(filepath.Join(directory, pkg.short+".zip"), "market fixture", pkg.short, pkg.version, "test")
+			require.NoError(t, err)
+			require.NoError(t, plugin.DecidePackage(pkg.short, staged.Digest, "", "activate", "test", func(plugin.PackageReview) error { return nil }))
+			pageRequest := httptest.NewRequest(http.MethodGet, host+"/api/admin/plugin/"+pkg.short+"/admin.html", nil)
+			pageRequest.Header.Set("X-Test-Admin", "yes")
+			page := httptest.NewRecorder()
+			engine.ServeHTTP(page, pageRequest)
+			require.Equal(t, http.StatusOK, page.Code)
+			require.NotContains(t, page.Header().Get("Content-Security-Policy"), "allow-same-origin")
+			matches := session.FindStringSubmatch(page.Body.String())
+			require.Len(t, matches, 3)
+			call := func(admin bool, origin, file, token, method string) (int, *rpc.JsonRpcError) {
+				body, err := json.Marshal(map[string]any{
+					"short": pkg.short, "file": file, "generation": matches[1], "token": token,
+					"request": rpc.NewRequest(42, method, nil),
+				})
+				require.NoError(t, err)
+				request := httptest.NewRequest(http.MethodPost, host+"/api/admin/plugin-page/bridge", bytes.NewReader(body))
+				request.Header.Set("Origin", origin)
+				request.Header.Set("Content-Type", "application/json")
+				if admin {
+					request.Header.Set("X-Test-Admin", "yes")
+				}
+				result := httptest.NewRecorder()
+				engine.ServeHTTP(result, request)
+				if result.Code != http.StatusOK {
+					return result.Code, nil
+				}
+				var response rpc.JsonRpcResponse
+				require.NoError(t, json.Unmarshal(result.Body.Bytes(), &response))
+				require.Equal(t, float64(42), response.ID)
+				return result.Code, response.Error
+			}
+			const file = "admin.html"
+			getState := "plugin:" + pkg.short + ":getState"
+			status, failure := call(true, host, file, matches[2], getState)
+			require.Equal(t, http.StatusOK, status)
+			require.Nil(t, failure)
+			status, _ = call(false, host, file, matches[2], getState)
+			require.Equal(t, http.StatusUnauthorized, status)
+			status, _ = call(true, "null", file, matches[2], getState)
+			require.Equal(t, http.StatusForbidden, status)
+			_, failure = call(true, host, file, "bad-token", getState)
+			require.Equal(t, rpc.PermissionDenied, failure.Code)
+			_, failure = call(true, host, file, matches[2], "admin:exec")
+			require.Equal(t, rpc.PermissionDenied, failure.Code)
+			require.NoError(t, plugin.Reload(pkg.short))
+			_, failure = call(true, host, file, matches[2], getState)
+			require.Equal(t, rpc.Unavailable, failure.Code)
+		})
 	}
 }

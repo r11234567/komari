@@ -120,6 +120,9 @@ type Manager struct {
 
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
+	legacyRPC            *legacyRPCPolicy
+	legacyPageToken      string
+	legacyRegions        atomic.Pointer[legacyRegionRules]
 	generation           uint64
 	agentAdapter         *legacyAgentAdapter
 	mu                   sync.RWMutex
@@ -329,13 +332,28 @@ func (m *Manager) load(short string) error {
 
 	instCtx, instCancel := context.WithCancel(context.Background())
 	inst := &Instance{generation: runtimeGeneration.Add(1), agentAdapter: matchLegacyAgentAdapter(short, script), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	if short == legacyRegionPlugin {
+		if err := inst.prepareLegacyRegionProjection(script, m.stateStore().get(short).ApprovedPackageDigest); err != nil {
+			instCancel()
+			return err
+		}
+	}
+	if info.APIVersion != 2 && info.Permissions.AllowSystemRPC {
+		inst.legacyRPC = matchLegacyRPCPolicy(short, m.stateStore().get(short).ApprovedPackageDigest, script)
+	}
+	inst.prepareLegacyAdminPage()
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()
+		instCancel()
 		return fmt.Errorf("plugin %q is already loaded", short)
 	}
 	m.instances[short] = inst
 	m.mu.Unlock()
+	if short == legacyRegionPlugin {
+		_, _ = logs.Write([]byte("[plugin] loaded audited region projection\n"))
+		return nil
+	}
 
 	storageDir := filepath.Join(datadir.Resolve(StorageDir), short)
 	if err := os.MkdirAll(storageDir, 0755); err != nil {
@@ -367,7 +385,15 @@ func (m *Manager) load(short string) error {
 			return nil, errors.New("bundle V2 Agent plugin code into the approved entry")
 		}
 	}
-	rt, err := jsruntime.New(string(script), opts)
+	source := inst.legacyRPC.entrySource(short, script)
+	if inst.agentAdapter != nil && inst.agentAdapter.entrySource != nil {
+		source, err = inst.agentAdapter.entrySource(source)
+		if err != nil {
+			m.dropInstance(short, inst)
+			return err
+		}
+	}
+	rt, err := jsruntime.New(source, opts)
 	if err != nil {
 		m.dropInstance(short, inst)
 		return fmt.Errorf("initialize plugin %q: %w", short, err)

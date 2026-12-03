@@ -46,7 +46,17 @@ sudo komari-host authorize-plugin-job --manifest "$manifest" \
 
 Agent 以 Linux root 服务运行以读取安装信任和本机审批。执行任务时，沙箱中的进程使用受限 UID 和 GID。两个任务都使用独立的下发流，并且沙箱关闭网络。
 
-IPQA 当前使用节点管理员准备的 JSON 快照。把需共享的对象写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。任务只接收这个固定文件的数据。节点应使用原子替换更新快照。旧版 IPQA 插件的告警和历史归档流程需要自己的 V1 转译。
+IPQA 使用节点管理员生成的 JSON 快照。将文件写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。生成方应在同一目录写临时文件并以原子替换发布，确保 Agent 每次读取完整快照。
+
+原版 `ipqa-alert-report` 0.2.6 使用 `version: 1` 的快照。`alerts` 接受 RFC 3339 时间、`INFO`、`WARNING` 或 `CRITICAL` 等级以及 `v4` 或 `v6`。`archives` 中的文件名使用 `YYYY-MM-DD_HHMMSS.json` 格式，`report` 填写允许面板读取的 IPQA 归档 JSON 对象。同一协议下的归档使用唯一文件名。旧插件按北京时间解释日期，读取目录和批量取档均使用同一份已返回的快照。
+
+```json
+{
+  "version": 1,
+  "alerts": [{"time": "2026-12-03T00:05:00Z", "level": "WARNING", "message": "IPQA alert", "protocol": "v4"}],
+  "archives": [{"protocol": "v4", "filename": "2026-12-03_080000.json", "modifiedAt": "2026-12-03T00:00:00Z", "report": {}}]
+}
+```
 
 ## 扩展注册任务
 

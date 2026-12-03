@@ -116,26 +116,43 @@ func legacyCPURequestedTargets(raw any) ([]string, bool) {
 }
 
 func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string) (any, error) {
+	return q.legacySnapshotResults(inst, digest, id, pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE, func(report *pluginjobv1.ReportPluginJobRequest) (string, error) {
+		if sample := report.GetCpuStealSample(); sample != nil {
+			return fmt.Sprintf("STEALV1 %d %d", sample.TotalTicks, sample.StealTicks), nil
+		}
+		return "", errors.New("CPU steal sample unavailable")
+	})
+}
+
+func (q *PluginJobQueue) legacySnapshotResults(inst *Instance, digest, id string, task pluginjobv1.PluginTask, render func(*pluginjobv1.ReportPluginJobRequest) (string, error)) (any, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	batch := q.batches[id]
 	if batch == nil || batch.pluginID != inst.info.Short || batch.digest != digest || batch.generation != inst.generation ||
-		batch.task.ID != pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE ||
-		time.Since(batch.created) >= pluginJobRetention {
+		batch.task.ID != task || time.Since(batch.created) >= pluginJobRetention {
+		q.mu.Unlock()
 		return nil, errors.New("plugin task not found")
 	}
 	rows := make([]any, 0, len(batch.jobs)+len(batch.rejected))
 	for node := range batch.rejected {
 		rows = append(rows, map[string]any{"client": node, "status": "failed"})
 	}
+	reports := make(map[string]*pluginjobv1.ReportPluginJobRequest, len(batch.jobs))
 	for node, job := range batch.jobs {
-		if job.done == nil {
-			continue
+		if job.done != nil {
+			reports[node] = job.done
 		}
+	}
+	q.mu.Unlock()
+	for node, report := range reports {
 		row := map[string]any{"client": node, "status": "failed"}
-		if sample := job.done.GetCpuStealSample(); job.done.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED && sample != nil {
-			row["status"] = "completed"
-			row["result"] = fmt.Sprintf("STEALV1 %d %d", sample.TotalTicks, sample.StealTicks)
+		if report.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED {
+			result, err := render(report)
+			if err == nil {
+				row["status"] = "completed"
+				row["result"] = result
+			} else {
+				row["error"] = err.Error()
+			}
 		}
 		rows = append(rows, row)
 	}
