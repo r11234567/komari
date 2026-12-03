@@ -316,6 +316,7 @@ func TestSplitPublicAndPanelListenersEnforceHardBoundaries(t *testing.T) {
 		{http.MethodGet, "/bind"},
 		{http.MethodPost, "/api/login"},
 		{http.MethodGet, "/api/admin/settings/"},
+		{http.MethodGet, "/api/admin/qga/operations"},
 		{http.MethodPost, "/komari.exec.v1.ExecutionService/CreateExecution"},
 		{http.MethodPost, "/komari.enrollment.v1.EnrollmentAdminService/ListPendingEnrollments"},
 		{http.MethodPost, "/komari.metrics.v1.MetricsService/SubmitMetrics"},
@@ -328,6 +329,20 @@ func TestSplitPublicAndPanelListenersEnforceHardBoundaries(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("Public listener %s %s = %d, want 404", item.method, item.path, rec.Code)
 		}
+	}
+
+	const qgaHistoryPath = "/api/admin/qga/operations"
+	anonymousQGA := httptest.NewRecorder()
+	panelEngine.ServeHTTP(anonymousQGA, httptest.NewRequest(http.MethodGet, qgaHistoryPath, nil))
+	if anonymousQGA.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous panel QGA history status=%d, want 401", anonymousQGA.Code)
+	}
+	qgaReq := httptest.NewRequest(http.MethodGet, qgaHistoryPath, nil)
+	qgaReq.AddCookie(&http.Cookie{Name: security.SessionCookieName, Value: session})
+	qga := httptest.NewRecorder()
+	panelEngine.ServeHTTP(qga, qgaReq)
+	if qga.Code != http.StatusOK || qga.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("admin QGA history status=%d cache=%q", qga.Code, qga.Header().Get("Cache-Control"))
 	}
 
 	// 2. Public Listener ignores administrator session cookies on RPC2 and Connect reads.
