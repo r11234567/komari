@@ -70,6 +70,14 @@ func cleanupOrphanedClientData(db *gorm.DB) error {
 		if err := cleanupOrphanedPingLossNotifications(tx); err != nil {
 			return err
 		}
+		if tx.Migrator().HasTable(&models.PingLatencyNotification{}) {
+			if err := tx.Where(`
+				NOT EXISTS (SELECT 1 FROM clients WHERE clients.uuid = ping_latency_notifications.client)
+				OR NOT EXISTS (SELECT 1 FROM ping_tasks WHERE ping_tasks.id = ping_latency_notifications.task_id)
+			`).Delete(&models.PingLatencyNotification{}).Error; err != nil {
+				return fmt.Errorf("delete orphaned ping latency rules: %w", err)
+			}
+		}
 		if err := tx.Where(`
 			NOT EXISTS (SELECT 1 FROM clients WHERE clients.uuid = task_results.client)
 			OR NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.task_id = task_results.task_id)
