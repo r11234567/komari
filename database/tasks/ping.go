@@ -83,6 +83,11 @@ func deletePingTaskRows(db *gorm.DB, ids []uint) error {
 		if err := tx.Where("task_id IN ?", ids).Delete(&models.PingLossNotification{}).Error; err != nil {
 			return err
 		}
+		if tx.Migrator().HasTable(&models.PingLatencyNotification{}) {
+			if err := tx.Where("task_id IN ?", ids).Delete(&models.PingLatencyNotification{}).Error; err != nil {
+				return err
+			}
+		}
 
 		result := tx.Where("id IN ?", ids).Delete(&models.PingTask{})
 		if result.Error != nil {
@@ -97,25 +102,53 @@ func deletePingTaskRows(db *gorm.DB, ids []uint) error {
 
 // EditPingTask 批量更新延迟监测任务配置。
 func EditPingTask(tasks []*models.PingTask) error {
-	db := dbcore.GetDBInstance()
-	for _, task := range tasks {
-		task.Clients = normalizePingClients(task.Clients)
-		// 使用 map 显式更新，避免 GORM struct Updates 跳过 false/0/空切片等零值。
-		updates := map[string]interface{}{
-			"name":        task.Name,
-			"clients":     task.Clients,
-			"all_clients": task.DefaultOn,
-			"type":        task.Type,
-			"target":      task.Target,
-			"interval":    task.Interval,
-		}
-		result := db.Model(&models.PingTask{}).Where("id = ?", task.Id).Updates(updates)
-		if result.RowsAffected == 0 {
-			return gorm.ErrRecordNotFound
-		}
+	if err := editPingTasks(dbcore.GetDBInstance(), tasks, time.Now().UTC()); err != nil {
+		return err
 	}
-	ReloadPingSchedule()
-	return nil
+	return ReloadPingSchedule()
+}
+
+func editPingTasks(db *gorm.DB, tasks []*models.PingTask, now time.Time) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, task := range tasks {
+			var previous models.PingTask
+			if err := tx.Take(&previous, task.Id).Error; err != nil {
+				return err
+			}
+			probeChanged := previous.Type != task.Type || previous.Target != task.Target
+			task.Clients = normalizePingClients(task.Clients)
+			// 使用 map 显式更新，避免 GORM struct Updates 跳过 false/0/空切片等零值。
+			updates := map[string]interface{}{
+				"name":        task.Name,
+				"clients":     task.Clients,
+				"all_clients": task.DefaultOn,
+				"type":        task.Type,
+				"target":      task.Target,
+				"interval":    task.Interval,
+			}
+			if err := tx.Model(&previous).Updates(updates).Error; err != nil {
+				return err
+			}
+			rules := tx.Model(&models.PingLatencyNotification{}).Where("task_id = ?", task.Id)
+			removed := rules.Session(&gorm.Session{})
+			if len(task.Clients) > 0 {
+				removed = removed.Where("client NOT IN ?", []string(task.Clients))
+			}
+			if err := removed.Delete(&models.PingLatencyNotification{}).Error; err != nil {
+				return err
+			}
+			if probeChanged {
+				reset := models.NewPingLatencyState().UpdateValues()
+				reset["revision"] = gorm.Expr("revision + 1")
+				reset["probe_since"] = now
+				reset["learn_since"] = now
+				if err := rules.Updates(reset).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // normalizePingClients 保持 clients 字段序列化为 JSON 数组，避免空值变成 null。

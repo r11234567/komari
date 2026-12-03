@@ -119,7 +119,7 @@ jobs:
           if [ -d ci-artifacts ]; then mv ci-artifacts "$RUNNER_TEMP/credentials-ci-artifacts"; fi
           mkdir -p ci-artifacts
       - name: Official plugin payload compatibility, routing, channels, batching and policy changes
-        run: bash scripts/ci/run-audit-check.sh lite-alerts bash scripts/ci/run-go-tests.sh -race ./utils/messageSender/... ./utils/notifier ./internal/plugin
+        run: bash scripts/ci/run-audit-check.sh lite-alerts bash scripts/ci/run-go-tests.sh -race ./utils/messageSender/... ./utils/notifier ./internal/plugin ./database/tasks
           ./web/rpc/jsonrpc ./pkg/config
         env:
           GOMAXPROCS: '2'

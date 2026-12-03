@@ -102,6 +102,7 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 			"traffic policy versions":         &models.TrafficPolicyVersion{},
 			"traffic calibration cutoffs":     &models.TrafficCalibrationCutoff{},
 			"ping loss notifications":         &models.PingLossNotification{},
+			"ping latency notifications":      &models.PingLatencyNotification{},
 			"task results":                    &models.TaskResult{},
 			"installation baseline":           &models.ClientConfigBaseline{},
 			"deployment profile":              &models.ClientDeploymentProfile{},
