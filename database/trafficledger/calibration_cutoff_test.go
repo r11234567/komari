@@ -20,7 +20,7 @@ func TestCutoffCalibrationSettlesPendingEventsOnBothSides(t *testing.T) {
 	pool.SetMaxOpenConns(1)
 	cutoff := time.Date(2026, 11, 15, 15, 30, 0, 0, time.UTC)
 	now := cutoff.Add(5 * time.Minute)
-	client := models.Client{UUID: "cutoff-node", Token: "cutoff-token", TrafficResetDay: intPointer(1), TrafficLimitType: "max"}
+	client := models.Client{UUID: "cutoff-node", Token: "cutoff-token", TrafficResetDay: intPointer(1), TrafficLimit: 1000, TrafficLimitType: "max"}
 	require.NoError(t, db.Create(&client).Error)
 	store, release, err := metricstore.AcquireStore(ctx)
 	require.NoError(t, err)

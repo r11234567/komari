@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -21,7 +22,7 @@ type legacyTrafficClient struct {
 	Name             string
 	Region           string
 	TrafficLimit     int64
-	TrafficLimitType string
+	TrafficLimitType string `gorm:"type:varchar(10);default:'max'"`
 	TrafficResetDay  *int
 }
 
@@ -131,13 +132,25 @@ func TestLegacyClientTableMigratesResetAllowanceAndRegionOverride(t *testing.T) 
 		UUID: "legacy-node", Token: "legacy-token", Name: "Legacy", Region: "US",
 		TrafficLimit: 1024, TrafficLimitType: "max", TrafficResetDay: &day,
 	}).Error)
+	require.NoError(t, db.Create(&legacyTrafficClient{UUID: "no-quota", Token: "no-quota-token"}).Error)
 
 	require.NoError(t, db.AutoMigrate(&models.Client{}))
 	var migrated models.Client
 	require.NoError(t, db.First(&migrated, "uuid = ?", "legacy-node").Error)
 	assert.Equal(t, "Legacy", migrated.Name)
 	assert.Equal(t, int64(1024), migrated.TrafficLimit)
+	assert.Equal(t, "max", trafficledger.TrafficCountingRule(migrated))
 	assert.Empty(t, migrated.RegionOverride)
 	assert.Zero(t, migrated.TrafficResetAllowance)
 	assert.Empty(t, migrated.TrafficResetCycle)
+
+	var unlimited models.Client
+	require.NoError(t, db.First(&unlimited, "uuid = ?", "no-quota").Error)
+	assert.Equal(t, "max", unlimited.TrafficLimitType)
+	assert.Empty(t, trafficledger.TrafficCountingRule(unlimited))
+
+	require.NoError(t, db.Exec("INSERT INTO clients (uuid, token) VALUES (?, ?)", "new-node", "new-token").Error)
+	var fresh models.Client
+	require.NoError(t, db.First(&fresh, "uuid = ?", "new-node").Error)
+	assert.Empty(t, fresh.TrafficLimitType)
 }

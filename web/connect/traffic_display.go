@@ -16,7 +16,7 @@ func browserTrafficAccounting(client models.Client, report *legacyv1.Report, val
 	result := &browserv1.TrafficAccounting{
 		ResetTime:     trafficreset.FormatClock(schedule.Hour, schedule.Minute, schedule.Second),
 		ResetTimezone: schedule.Timezone,
-		CountingType:  trafficledger.NormalizedCountingType(client.TrafficLimitType),
+		CountingType:  trafficledger.TrafficCountingRule(client),
 	}
 	if client.TrafficResetDay != nil {
 		day := int32(*client.TrafficResetDay)

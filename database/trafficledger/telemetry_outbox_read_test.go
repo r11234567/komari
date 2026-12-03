@@ -55,7 +55,7 @@ func TestTelemetryForegroundDoesNotDrain128Or129Reports(t *testing.T) {
 			pending, err := metricstore.TelemetryTrafficPending(ctx)
 			require.NoError(t, err)
 			require.True(t, pending)
-			client := models.Client{UUID: "client-a", TrafficResetDay: intPointer(1), TrafficLimitType: "sum"}
+			client := models.Client{UUID: "client-a", TrafficResetDay: intPointer(1), TrafficLimit: 1000, TrafficLimitType: "sum"}
 			_, err = CalibrateCurrentCycle(ctx, db, client, Usage{Up: 1, Down: 2}, "test", time.Now().UTC())
 			require.ErrorIs(t, err, ErrCalibrationCatchingUp)
 			_, err = CalibrateBillableCycle(ctx, db, client, 3, "test", time.Now().UTC())
@@ -91,7 +91,7 @@ func TestTelemetryForegroundDoesNotDrain128Or129Reports(t *testing.T) {
 func TestCalibrationOnlyWaitsForItsOwnTraffic(t *testing.T) {
 	ctx := context.Background()
 	db := openCalibrationOutbox(t, "calibration-source")
-	client := models.Client{UUID: "client-b", Token: "token-b", TrafficResetDay: intPointer(1), TrafficLimitType: "sum"}
+	client := models.Client{UUID: "client-b", Token: "token-b", TrafficResetDay: intPointer(1), TrafficLimit: 1000, TrafficLimitType: "sum"}
 	require.NoError(t, db.Create(&client).Error)
 	at := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
 	now := at.Add(30 * time.Second)

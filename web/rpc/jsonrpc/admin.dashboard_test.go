@@ -313,11 +313,11 @@ func TestDashboardPacketLossHonorsEveryTopLimit(t *testing.T) {
 	}
 }
 
-func TestSummarizeDashboardTrafficExcludesFreeClientsFromBilling(t *testing.T) {
+func TestSummarizeDashboardTrafficExcludesUnlimitedClientsFromBilling(t *testing.T) {
 	now := time.Date(2026, 7, 31, 8, 0, 0, 0, time.UTC)
 	clients := []models.Client{
-		{UUID: "a", Price: 10, TrafficLimitType: "sum"},
-		{UUID: "b", Price: 0, TrafficLimitType: "max"},
+		{UUID: "a", TrafficLimit: 200, TrafficLimitType: "sum"},
+		{UUID: "b", Price: 10, TrafficLimitType: "max"},
 	}
 	rows := make([]models.TrafficDailyLedger, 0, 2*(trafficledger.DashboardHistoryDays-1))
 	today := trafficledger.BeijingDay(now)
@@ -337,17 +337,17 @@ func TestSummarizeDashboardTrafficExcludesFreeClientsFromBilling(t *testing.T) {
 	if !summary.HistoryReady {
 		t.Fatal("complete dashboard history reported as incomplete")
 	}
-	if summary.TodayUp != 100 || summary.TodayDown != 40 || summary.TodayBillable != 140 {
+	if summary.TodayUp != 120 || summary.TodayDown != 120 || summary.TodayBillable != 140 {
 		t.Fatalf("unexpected today totals: %#v", summary)
 	}
-	assert.Equal(t, []string{"a", "b"}, []string{summary.Ranking[0].UUID, summary.Ranking[1].UUID})
+	require.Len(t, summary.Ranking, 1)
+	assert.Equal(t, "a", summary.Ranking[0].UUID)
 	assert.Equal(t, int64(140), summary.Ranking[0].Billable)
-	assert.Equal(t, int64(80), summary.Ranking[1].Billable)
 	if got := summary.Daily[0].Billable; got != 30 {
 		t.Fatalf("historical billable = %d, want 30", got)
 	}
-	assert.Equal(t, int64(10), summary.Daily[0].Up)
-	assert.Equal(t, int64(20), summary.Daily[0].Down)
+	assert.Equal(t, int64(40), summary.Daily[0].Up)
+	assert.Equal(t, int64(25), summary.Daily[0].Down)
 	if len(summary.Daily) != trafficledger.DashboardHistoryDays {
 		t.Fatalf("daily points = %d, want %d", len(summary.Daily), trafficledger.DashboardHistoryDays)
 	}
@@ -385,7 +385,7 @@ func TestSummarizeDashboardTrafficUsesCalibratedDailyAndIntervalValues(t *testin
 	yesterday := today.AddDate(0, 0, -1).Format(time.DateOnly)
 	todayKey := today.Format(time.DateOnly)
 	summary := summarizeDashboardTraffic(
-		[]models.Client{{UUID: "a", Price: 1, TrafficLimitType: "sum"}},
+		[]models.Client{{UUID: "a", TrafficLimit: 200, TrafficLimitType: "sum"}},
 		[]models.TrafficDailyLedger{{Client: "a", Day: yesterday, UpBytes: 100, DownBytes: 200}},
 		map[string]trafficledger.Usage{"a": {Up: 10, Down: 20}},
 		dashboardTrafficTrendFixture(now, trafficledger.Usage{Up: 10, Down: 20}),

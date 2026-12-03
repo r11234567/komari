@@ -86,7 +86,7 @@ func SaveTrafficCutoff(ctx context.Context, db *gorm.DB, client models.Client, c
 		}
 		rawBefore := Usage{Up: snapshot.Raw.Up - after.Up, Down: snapshot.Raw.Down - after.Down}
 		if targetTotal != nil {
-			if countingType != NormalizedCountingType(client.TrafficLimitType) {
+			if countingType == "" || countingType != TrafficCountingRule(client) {
 				return fmt.Errorf("traffic counting method changed")
 			}
 			target, err = CalibrationTargetsForTotal(countingType, rawBefore, *targetTotal)

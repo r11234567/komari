@@ -116,7 +116,8 @@ func TestComputeUsedByType(t *testing.T) {
 	assert.Equal(t, int64(30), computeUsedByType("min", 30, 70))
 	assert.Equal(t, int64(70), computeUsedByType("max", 30, 70))
 	// 未知类型默认取较大值
-	assert.Equal(t, int64(70), computeUsedByType("unknown", 30, 70))
+	assert.Zero(t, computeUsedByType("unknown", 30, 70))
+	assert.Zero(t, computeUsedByType("", 30, 70))
 }
 
 func TestFormatTrafficReportLineSeparatesDirections(t *testing.T) {
@@ -140,7 +141,7 @@ func TestCurrentDailyTrafficReportRangeUsesBeijingMidnightThroughNow(t *testing.
 }
 
 func TestFormatTrafficReportLineSupportsBillingAndCombinedContent(t *testing.T) {
-	client := models.Client{Name: "server-a", Price: 10, TrafficLimitType: "sum"}
+	client := models.Client{Name: "server-a", TrafficLimit: 10_000, TrafficLimitType: "sum"}
 	usage := trafficUsage{Up: 1024, Down: 2 * 1024}
 
 	assert.Equal(t,
@@ -155,7 +156,7 @@ func TestFormatTrafficReportLineSupportsBillingAndCombinedContent(t *testing.T) 
 
 func TestFormatTrafficReportLineIgnoresResetQuotaFields(t *testing.T) {
 	client := models.Client{
-		Name: "server-a", Price: 10, TrafficLimitType: "max",
+		Name: "server-a", TrafficLimit: 10_000, TrafficLimitType: "max",
 		TrafficResetAllowance: 1024, TrafficResetCycle: "2026-08-01",
 	}
 	line := formatTrafficReportLine(client, "period", trafficUsage{Up: 1024, Down: 2 * 1024}, false, true)
@@ -163,24 +164,24 @@ func TestFormatTrafficReportLineIgnoresResetQuotaFields(t *testing.T) {
 	assert.NotContains(t, line, "3.07 kB")
 }
 
-func TestFormatTrafficReportLineExcludesBillingForFreeClients(t *testing.T) {
-	client := models.Client{Name: "free-server", Price: 0, TrafficLimitType: "sum"}
+func TestFormatTrafficReportLineExcludesBillingWithoutConfiguredQuota(t *testing.T) {
+	client := models.Client{Name: "unlimited-server", Price: 10, TrafficLimitType: "max", TrafficResetAllowance: 10_000}
 	usage := trafficUsage{Up: 1024, Down: 2 * 1024}
 
 	assert.Empty(t, formatTrafficReportLine(client, "昨日流量", usage, false, true))
 	assert.Equal(t,
-		"free-server 昨日流量：上行 1.02 kB，下行 2.05 kB",
+		"unlimited-server 昨日流量：上行 1.02 kB，下行 2.05 kB",
 		formatTrafficReportLine(client, "昨日流量", usage, true, true),
 	)
 }
 
-func TestTrafficReportTargetContentRequiresTrafficOrPaidBilling(t *testing.T) {
-	freeBillingOnly := trafficReportTarget{
-		client:       models.Client{Price: 0},
+func TestTrafficReportTargetContentRequiresTrafficOrConfiguredQuota(t *testing.T) {
+	unlimitedBillingOnly := trafficReportTarget{
+		client:       models.Client{Price: 1, TrafficLimitType: "max"},
 		notification: models.TrafficReportNotification{IncludeBilling: true},
 	}
-	paidBillingOnly := trafficReportTarget{
-		client:       models.Client{Price: 1},
+	configuredBillingOnly := trafficReportTarget{
+		client:       models.Client{TrafficLimit: 1000, TrafficLimitType: "down"},
 		notification: models.TrafficReportNotification{IncludeBilling: true},
 	}
 	freeTraffic := trafficReportTarget{
@@ -188,8 +189,8 @@ func TestTrafficReportTargetContentRequiresTrafficOrPaidBilling(t *testing.T) {
 		notification: models.TrafficReportNotification{IncludeTraffic: true, IncludeBilling: true},
 	}
 
-	assert.False(t, freeBillingOnly.hasReportContent())
-	assert.True(t, paidBillingOnly.hasReportContent())
+	assert.False(t, unlimitedBillingOnly.hasReportContent())
+	assert.True(t, configuredBillingOnly.hasReportContent())
 	assert.True(t, freeTraffic.hasReportContent())
 }
 
