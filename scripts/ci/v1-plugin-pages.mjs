@@ -29,7 +29,8 @@ const parent = `<!doctype html><div id="root"></div><script type="module">
   function App() {
     const { iframe, nonce } = useLegacyPluginPageBridge(short, file);
     return nonce ? h('iframe', { ref: iframe, sandbox: 'allow-scripts allow-forms allow-modals',
-      style: { width: '100%', height: '900px' }, src: '/api/admin/plugin/'+short+'/'+file+'#komariBridge='+nonce }) : null;
+      style: { width: '100%', height: 'calc(100vh - 96px)', border: 0 },
+      src: '/api/admin/plugin/'+short+'/'+file+'#komariBridge='+nonce }) : null;
   }
   createRoot(document.getElementById('root')).render(h(App));
 </script>`;
@@ -93,6 +94,9 @@ try {
       const request = response.request().postDataJSON();
       return target ? request.http?.method === method && request.http?.target.startsWith(target)
         : request.request?.method === `plugin:${short}:${method}`;
+    }).catch(error => {
+      const operations = calls.map(call => call.request?.method ?? call.http?.method);
+      throw new Error(`${short}: waiting for ${method}${target ? ` ${target}` : ""}; bridge operations: ${operations.join(", ")}; page errors: ${errors.join(", ")}`, { cause: error });
     });
 
     if (short === "domain-watch") {
