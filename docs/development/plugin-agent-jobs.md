@@ -46,3 +46,14 @@ function cancelSample(id) {
 3. 撤权时可直接取消节点选择，或在目标主机撤销该包的本机许可。升级或回滚包后重新核对摘要并选择目标。
 
 签名租约绑定 Agent、独立流、插件短名与包摘要、本机批准 ID、运行代次和期限。Agent 持久记录签名 nonce 后执行。断线关闭租约，已接受的任务不会用原 ID 重新派发。
+
+## 验证已审阅的旧包
+
+将审阅时保存的市场 ZIP 放在本机测试目录，用 `KOMARI_TEST_MARKET_DIR` 指定该目录。将 `KOMARI_TEST_LEGACY_CPU_ZIP` 指向其中的 CPU Steal Monitor 0.2.3 ZIP。
+
+```sh
+go test ./internal/plugin -run '^TestOriginal(Notification|Email|CPU)' -count=1 -v
+go test ./internal/plugin ./web/connect -run 'TestPluginJob' -count=1 -v
+```
+
+上述用例用真实旧包验证六个渠道的注册与停用，向本机 HTTP 或 SMTP 服务投递测试消息，并检查 SMTP 的 STARTTLS 升级。SMTP 测试在独立进程启用测试证书信任。Agent 独立授权、目标范围、撤权和签名租约分别在服务端测试和 Linux 沙箱中检查。
