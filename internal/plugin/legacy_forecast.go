@@ -169,7 +169,7 @@ func ServeLegacyForecast(c *gin.Context, short, file string, admin bool) bool {
 		return false
 	}
 	if file == "overview" && !admin {
-		global.routeHandler(short, "GET "+legacyForecastOverview, func(inst *Instance) bool { return inst.legacyRPC != nil })(c)
+		global.routeHandler(short, "GET "+legacyForecastOverview, func(inst *Instance) bool { return inst.legacy != nil })(c)
 		return true
 	}
 	if (admin && file != "pages/admin.html") || (!admin && file != "pages/public.html") {
@@ -202,7 +202,7 @@ func ServeLegacyForecast(c *gin.Context, short, file string, admin bool) bool {
 	recorder := httptest.NewRecorder()
 	request, _ := gin.CreateTestContext(recorder)
 	request.Request = httptest.NewRequestWithContext(c.Request.Context(), http.MethodGet, legacyForecastOverview, nil)
-	global.routeHandler(short, "GET "+legacyForecastOverview, func(inst *Instance) bool { return inst.legacyRPC != nil })(request)
+	global.routeHandler(short, "GET "+legacyForecastOverview, func(inst *Instance) bool { return inst.legacy != nil })(request)
 	data := recorder.Body.Bytes()
 	if !json.Valid(data) || len(data) > 4<<20 {
 		data = []byte(`{"ok":false}`)

@@ -98,9 +98,9 @@ func TestOriginalV1TrafficPoolRawCountersAcrossResetAndMissingSamples(t *testing
 	data, err := io.ReadAll(entry)
 	require.NoError(t, err)
 	require.NoError(t, entry.Close())
-	policy := legacyRPCPackages[legacyTrafficPoolShort]
+	policy := legacyTestAdapter(t, legacyTrafficPoolShort)
 	require.Equal(t, policy.entry, scriptSHA256(data))
-	source := policy.entrySource(legacyTrafficPoolShort, data)
+	source := legacyTestEntry(t, policy, data)
 	const importServer = `const server = require("server");`
 	require.Contains(t, source, importServer)
 	source = strings.Replace(source, importServer, `

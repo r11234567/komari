@@ -3,7 +3,6 @@ package plugin
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,24 +160,7 @@ func bindLegacyCloudflareConfig(vm *moejs.Runtime, exports *engine.Object) {
 	})
 }
 
-// LegacyCloudflarePageScript replaces the UI labels after verifying the asset.
-func LegacyCloudflarePageScript(short, file string) ([]byte, bool) {
-	if short != legacyCloudflareShort || file != "web/app.js" {
-		return nil, false
-	}
-	inst, _ := legacyAdminPage(short, "web/index.html")
-	if inst == nil {
-		return nil, false
-	}
-	asset, err := OpenAdminPageFile(short, file)
-	if err != nil {
-		return nil, true
-	}
-	defer asset.Close()
-	data, err := io.ReadAll(io.LimitReader(asset, 512<<10))
-	if err != nil || scriptSHA256(data) != "44f1b952af35a09ae03ca93d72acfb5a28524dfe07136d46b4aaaadda2accc07" {
-		return nil, true
-	}
+func legacyCloudflareScriptSource(data []byte) []byte {
 	source := strings.Replace(string(data), `, "X-Komari-DDNS-CSRF": current.csrf`, "", 1)
-	return []byte(legacyCloudflarePageEdits.Replace(source)), true
+	return []byte(legacyCloudflarePageEdits.Replace(source))
 }

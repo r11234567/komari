@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/stretchr/testify/require"
@@ -156,7 +157,7 @@ func TestOriginalCPUPluginPackageSelectsOnlyTheAuditedAdapter(t *testing.T) {
 	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
 	inst := global.instanceFor(cpuStealPluginID)
 	require.NotNil(t, inst)
-	require.NotNil(t, inst.agentAdapter)
+	require.NotNil(t, inst.legacy.agent)
 
 	_, err = cpuCompatibilityCall(inst, "admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand + " "})
 	require.Error(t, err)
@@ -167,7 +168,9 @@ func TestOriginalCPUPluginPackageSelectsOnlyTheAuditedAdapter(t *testing.T) {
 	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "failed"}}, result)
 	_, err = cpuCompatibilityCall(inst, "admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
 	require.Error(t, err)
-	require.Nil(t, matchLegacyAgentAdapter(staged.Short, []byte("modified code")))
+	adapter, err := legacyCompatibility.match(models.Plugin{Short: staged.Short}, staged.Digest, receiptDigest(staged.Short), []byte("modified code"))
+	require.NoError(t, err)
+	require.Nil(t, adapter)
 }
 
 func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {

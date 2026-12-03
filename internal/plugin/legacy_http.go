@@ -24,7 +24,7 @@ func OwnsLegacyOpenAPIRoute(method, pattern string) bool {
 		return false
 	}
 	inst := global.instanceFor("api")
-	return inst != nil && inst.legacyRPC != nil && inst.ctx.Err() == nil
+	return inst != nil && inst.legacy != nil && inst.ctx.Err() == nil
 }
 
 // MountLegacyOpenAPIRoutes reserves immutable slots. Activating a plugin only
@@ -43,12 +43,12 @@ func MountLegacyOpenAPIRoutes(engine *gin.Engine) {
 	}
 }
 
-func legacyOpenAPIInstance(inst *Instance) bool { return inst.legacyRPC != nil }
+func legacyOpenAPIInstance(inst *Instance) bool { return inst.legacy != nil }
 
 const legacyIPQAPath = "/api/plugin/ipqa-alert-report"
 
 func legacyIPQAInstance(inst *Instance) bool {
-	return inst.agentAdapter != nil && inst.agentAdapter.digest == legacyIPQAZIP
+	return inst.legacy != nil && inst.legacy.agent != nil && inst.legacy.zip == legacyIPQAZIP
 }
 
 func isLegacyIPQARoute(method, pattern string) bool {
@@ -68,30 +68,21 @@ func isLegacyIPQARoute(method, pattern string) bool {
 }
 
 func reservedLegacyHTTPRoute(inst *Instance, method, pattern string) bool {
-	if inst.legacyRPC != nil && slices.Contains(legacyAdminPages[inst.info.Short].httpRoutes, method+" "+pattern) {
-		return true
+	if inst.legacy == nil {
+		return false
 	}
-	switch inst.info.Short {
-	case "api":
-		return legacyOpenAPIInstance(inst) && isLegacyOpenAPIPath(method, pattern)
-	case legacyAvailabilityShort:
-		return legacyAvailabilityInstance(inst) && isLegacyAvailabilityRoute(method, pattern)
-	case legacyForecastShort:
-		return inst.legacyRPC != nil && method == http.MethodGet && pattern == legacyForecastOverview
-	case legacyUsageReportsShort:
-		return inst.legacyRPC != nil && (method == http.MethodGet && pattern == legacyUsageReportsPath+"/export" ||
-			method == http.MethodPost && pattern == legacyUsageReportsPath+"/events")
-	case "ipqa-alert-report":
-		return legacyIPQAInstance(inst) && isLegacyIPQARoute(method, pattern)
-	case "mjpeg":
-		return legacyMJPEGInstance(inst) && method == http.MethodGet && pattern == legacyMJPEGPath
+	key := method + " " + pattern
+	for _, page := range inst.legacy.pages {
+		if slices.Contains(page.httpRoutes, key) {
+			return true
+		}
 	}
-	return false
+	return inst.legacy.reserveRoute != nil && inst.legacy.reserveRoute(method, pattern)
 }
 
 const legacyMJPEGPath = "/api/mjpeg_live"
 
-func legacyMJPEGInstance(inst *Instance) bool { return inst.legacyRPC != nil }
+func legacyMJPEGInstance(inst *Instance) bool { return inst.legacy != nil }
 
 // ServeLegacyMJPEG uses the audited renderer when enabled. The native handler
 // owns the route and its stream concurrency limit in both listener modes.

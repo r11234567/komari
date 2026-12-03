@@ -89,28 +89,18 @@ func ServePluginFile(c *gin.Context) {
 	if plugin.HasLegacyAdminPage(short, name) && serveLegacyBridgedPage(c, short, name) {
 		return
 	}
-	if asset, mime, handled := plugin.LegacyAdminPageAsset(short, name); handled {
+	if asset, mime, public, handled := plugin.LegacyAdminPageAsset(short, name); handled {
 		if asset == nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		if !requirePluginAdministrator(c) {
+		if !public && !requirePluginAdministrator(c) {
 			return
 		}
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
 		c.Header("Cache-Control", "no-store")
 		c.Data(http.StatusOK, mime, asset)
-		return
-	}
-	if script, handled := plugin.LegacyCloudflarePageScript(short, name); handled {
-		if script == nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Cache-Control", "no-store")
-		c.Data(http.StatusOK, "text/javascript; charset=utf-8", script)
 		return
 	}
 	security.ServeSandboxedPluginPage(c, plugin.OpenAdminPageFile, true)

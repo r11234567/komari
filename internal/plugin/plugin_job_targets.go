@@ -19,9 +19,9 @@ func PluginJobTasks(short, digest string) []pluginjob.Task {
 	if len(short) > 64 {
 		return nil
 	}
-	if adapter := legacyAdapterFor(short, digest); adapter != nil {
-		tasks := make([]pluginjob.Task, 0, len(adapter.tasks))
-		for _, id := range adapter.tasks {
+	if adapter := legacyCompatibility.byRelease[legacyAdapterKey{short, digest}]; adapter != nil && adapter.agent != nil {
+		tasks := make([]pluginjob.Task, 0, len(adapter.agent.tasks))
+		for _, id := range adapter.agent.tasks {
 			if task, known := pluginjob.ByID(id); known {
 				tasks = append(tasks, task)
 			}

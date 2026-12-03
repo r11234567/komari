@@ -79,6 +79,13 @@ approved malicious plugin or protection from a fully compromised panel process.
 
 ## Reviewed V1 packages
 
+V1 plugins can use shared runtime APIs such as notification channel
+registration without a release adapter. With an approved system RPC
+capability, `server.call` can also read site metadata and the guest monitoring
+projection on public sites. Private sites keep the shared bridge limited to
+login-page metadata. Package-specific legacy behavior uses the host adapter
+interface described in the [V1 development guide](../../development/plugin-v1-compatibility.md).
+
 The compatibility catalog is pinned to `komari-monitor/plugin-market` commit
 `987d3f48754461a6583d637fda2842c17fee18b0`. The original archives are verified by
 SHA-256. Some older package entry points are adapted by digest so they can use

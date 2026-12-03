@@ -81,14 +81,7 @@ var legacyUsageReportsPageEdits = strings.NewReplacer(
 
 // LegacyEmbeddedAdminPage extracts the original report controls from the
 // reviewed configuration text. LegacyAdminPageSession checks the HTML digest.
-func LegacyEmbeddedAdminPage(short, file string) []byte {
-	if short != legacyUsageReportsShort || file != legacyUsageReportsPage {
-		return nil
-	}
-	inst, _ := legacyAdminPage(short, file)
-	if inst == nil {
-		return nil
-	}
+func legacyUsageReportsEmbeddedPage(inst *Instance) []byte {
 	for _, item := range managedconfig.Items(inst.info.Configuration) {
 		name, _ := item.Name.(string)
 		if item.Type != "textbox" || !strings.HasPrefix(name, "<iframe ") {
@@ -103,7 +96,7 @@ func LegacyEmbeddedAdminPage(short, file string) []byte {
 	return nil
 }
 
-func legacyUsageReportsInstance(inst *Instance) bool { return inst.legacyRPC != nil }
+func legacyUsageReportsInstance(inst *Instance) bool { return inst.legacy != nil }
 
 func legacyReportNodes(ctx context.Context) ([]models.Client, *rpc.JsonRpcError) {
 	configuration, err := GetConfiguration(legacyUsageReportsShort)

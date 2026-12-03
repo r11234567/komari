@@ -60,8 +60,10 @@ func TestOriginalV1APIProjectsVisibleNodesAndExplicitTrafficRules(t *testing.T) 
 	require.NoError(t, DecidePackage("api", staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
 	inst := global.instanceFor("api")
 	require.NotNil(t, inst)
-	require.NotNil(t, inst.legacyRPC)
-	require.Nil(t, matchLegacyRPCPolicy("api", staged.Digest, []byte("modified entry")))
+	require.NotNil(t, inst.legacy)
+	adapter, err := legacyCompatibility.match(models.Plugin{Short: "api"}, staged.Digest, receiptDigest("api"), []byte("modified entry"))
+	require.NoError(t, err)
+	require.Nil(t, adapter)
 
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil))
@@ -153,7 +155,7 @@ func TestOriginalV1MJPEGStreamsFromTheReservedRoute(t *testing.T) {
 	staged, err := InstallOrStageZip(filepath.Join(dir, "mjpeg.zip"), "market fixture", "mjpeg", "1.1.0", "test")
 	require.NoError(t, err)
 	require.NoError(t, DecidePackage("mjpeg", staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
-	require.NotNil(t, global.instanceFor("mjpeg").legacyRPC)
+	require.NotNil(t, global.instanceFor("mjpeg").legacy)
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -200,9 +202,9 @@ func TestLegacyLoadRuleMigrationQueriesOnlyVisibleRules(t *testing.T) {
 		"sql":      "SELECT id, name, clients, metric, threshold, ratio, interval, last_notified\n FROM load_notifications ORDER BY id ASC",
 		"limit":    10_000,
 	}
-	policy := legacyRPCPackages["load-notification"]
-	inst := &Instance{info: models.Plugin{Short: "load-notification"}}
-	handled, result, rpcErr := policy.call(context.Background(), inst, "admin:dbQuery", params)
+	policy := legacyTestAdapter(t, "load-notification")
+	inst := &Instance{info: models.Plugin{Short: "load-notification", Permissions: models.PluginPermissions{AllowSystemRPC: true}}}
+	handled, result, rpcErr := policy.rpc.call(context.Background(), inst, "admin:dbQuery", params)
 	require.True(t, handled)
 	require.Nil(t, rpcErr)
 	data := result.(map[string]any)["rows"].([][]any)
@@ -210,7 +212,7 @@ func TestLegacyLoadRuleMigrationQueriesOnlyVisibleRules(t *testing.T) {
 	require.Equal(t, "shareable", data[0][1])
 	require.Equal(t, []string{visible.UUID}, data[0][2])
 	params["sql"] = "SELECT token FROM clients"
-	_, _, rpcErr = policy.call(context.Background(), inst, "admin:dbQuery", params)
+	_, _, rpcErr = policy.rpc.call(context.Background(), inst, "admin:dbQuery", params)
 	require.NotNil(t, rpcErr)
 	require.Equal(t, rpc.PermissionDenied, rpcErr.Code)
 }

@@ -69,10 +69,7 @@ func compileLegacyRegionRules(values map[string]any) (*legacyRegionRules, error)
 	return rules, nil
 }
 
-func (inst *Instance) prepareLegacyRegionProjection(script []byte, digest string) error {
-	if digest != legacyRegionZIP || receiptDigest(inst.info.Short) != digest || scriptSHA256(script) != legacyRegionEntry {
-		return errors.New("region override package does not match the audited release")
-	}
+func (inst *Instance) prepareLegacyRegionProjection() error {
 	values, err := GetConfiguration(inst.info.Short)
 	if err != nil {
 		return err

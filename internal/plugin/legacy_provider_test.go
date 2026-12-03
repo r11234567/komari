@@ -48,9 +48,9 @@ func TestOriginalV1LoadNotificationRetainsAlertAcrossMissingSamples(t *testing.T
 	data, err := io.ReadAll(entry)
 	require.NoError(t, err)
 	require.NoError(t, entry.Close())
-	policy := legacyRPCPackages[short]
+	policy := legacyTestAdapter(t, short)
 	require.Equal(t, policy.entry, scriptSHA256(data))
-	source := strings.ReplaceAll(policy.entrySource(short, data), "import_plugin_sdk.server", "fixtureServer")
+	source := strings.ReplaceAll(legacyTestEntry(t, policy, data), "import_plugin_sdk.server", "fixtureServer")
 	const marker = `  (0, import_plugin_sdk.definePlugin)({`
 	require.Contains(t, source, marker)
 	source = strings.Replace(source, marker, `  let sample = 92;
@@ -110,9 +110,9 @@ func TestOriginalV1CFDDNSWritesOnlyMatchingRecordsOnThreeProviders(t *testing.T)
 	data, err := io.ReadAll(entry)
 	require.NoError(t, err)
 	require.NoError(t, entry.Close())
-	policy := legacyRPCPackages[short]
+	policy := legacyTestAdapter(t, short)
 	require.Equal(t, policy.entry, scriptSHA256(data))
-	source := policy.entrySource(short, data)
+	source := legacyTestEntry(t, policy, data)
 	const marker = `  (0, import_plugin_sdk.definePlugin)({`
 	require.Contains(t, source, marker)
 	source = strings.Replace(source, marker, `  globalThis.verify = async function () {
@@ -127,7 +127,7 @@ func TestOriginalV1CFDDNSWritesOnlyMatchingRecordsOnThreeProviders(t *testing.T)
 `+marker, 1)
 	const recordID = "aabbccddeeff00112233445566778899"
 	var cfWrites, dnsWrites, hwWrites atomic.Int64
-	client := policy.httpClient(short, 4*time.Second)
+	client := policy.rpc.httpClient(4 * time.Second)
 	client.Transport = pluginTestTransport(func(req *http.Request) (*http.Response, error) {
 		reply := func(body string) (*http.Response, error) { return pluginProviderFixture(req, 200, body), nil }
 		var body map[string]any
@@ -216,8 +216,8 @@ func TestOriginalV1CloudflareProviderFencesZoneAndRecord(t *testing.T) {
 	const domain = "node.example.com"
 	const marker = "komari-ddns:fixture-rule:fixture-node"
 	var writes atomic.Int64
-	client := legacyRPCPackages[legacyCloudflareShort]
-	httpClient := client.httpClient(legacyCloudflareShort, 3*time.Second)
+	client := legacyTestAdapter(t, legacyCloudflareShort)
+	httpClient := client.rpc.httpClient(3 * time.Second)
 	httpClient.Transport = pluginTestTransport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Scheme != "https" || req.URL.Host != "api.cloudflare.com" || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-Auth-Key") != "" {
 			return nil, fmt.Errorf("unexpected Cloudflare provider credentials or destination")
@@ -272,11 +272,11 @@ func TestOriginalV1DomainWatchRDAPUsesBootstrapAndRejectsRedirect(t *testing.T) 
 	data, err := io.ReadAll(entry)
 	_ = entry.Close()
 	require.NoError(t, err)
-	policy := legacyRPCPackages["domain-watch"]
+	policy := legacyTestAdapter(t, "domain-watch")
 	require.Equal(t, policy.entry, scriptSHA256(data))
 	const marker = `  (0, import_plugin_sdk.definePlugin)({`
 	require.Contains(t, string(data), marker)
-	source := strings.ReplaceAll(policy.entrySource("domain-watch", data), "import_plugin_sdk.server", "fixtureServer")
+	source := strings.ReplaceAll(legacyTestEntry(t, policy, data), "import_plugin_sdk.server", "fixtureServer")
 	require.Contains(t, source, marker)
 	source = strings.Replace(source, marker, `  const fixtureServer = {
         async getConfig() { return {domains: "example.com\nexample.com", remind_days: 7}; },
@@ -308,7 +308,7 @@ func TestOriginalV1DomainWatchRDAPUsesBootstrapAndRejectsRedirect(t *testing.T) 
 	var bootstrapCalls atomic.Int64
 	var redirectedCalls atomic.Int64
 	expires := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
-	client := policy.httpClient("domain-watch", 3*time.Second)
+	client := policy.rpc.httpClient(3 * time.Second)
 	client.Transport = pluginTestTransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.String() {
 		case "https://data.iana.org/rdap/dns.json":

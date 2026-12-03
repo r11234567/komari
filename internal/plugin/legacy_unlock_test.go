@@ -65,7 +65,7 @@ func TestOriginalV1UnlockUsesOnlySelectedSandboxJobs(t *testing.T) {
 	}
 	selectedAgent, otherAgent, hiddenAgent := attach(selected, true), attach(other, true), attach(hidden, false)
 	inst := global.instanceFor(legacyUnlockShort)
-	require.NotNil(t, inst.agentAdapter)
+	require.NotNil(t, inst.legacy.agent)
 	require.Empty(t, global.injects)
 	page, err := OpenAdminPageFile(legacyUnlockShort, legacyUnlockPage)
 	require.NoError(t, err)

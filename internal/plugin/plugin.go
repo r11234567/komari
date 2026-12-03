@@ -120,11 +120,11 @@ type Manager struct {
 
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
-	legacyRPC            *legacyRPCPolicy
+	legacy               *legacyAdapter
+	legacyNotifications  legacyNotificationBudget
 	legacyPageToken      string
 	legacyRegions        atomic.Pointer[legacyRegionRules]
 	generation           uint64
-	agentAdapter         *legacyAgentAdapter
 	mu                   sync.RWMutex
 	info                 models.Plugin
 	dir                  string
@@ -330,23 +330,16 @@ func (m *Manager) load(short string) error {
 	logs.Reset()
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
+	adapter, err := legacyCompatibility.match(info, m.stateStore().get(short).ApprovedPackageDigest, receiptDigest(short), script)
+	if err != nil {
+		return err
+	}
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), agentAdapter: matchLegacyAgentAdapter(short, script), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
-	if short == legacyRegionPlugin {
-		if err := inst.prepareLegacyRegionProjection(script, m.stateStore().get(short).ApprovedPackageDigest); err != nil {
+	inst := &Instance{generation: runtimeGeneration.Add(1), legacy: adapter, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	if adapter != nil && adapter.configureNative != nil {
+		if err := adapter.configureNative(inst); err != nil {
 			instCancel()
 			return err
-		}
-	}
-	if info.APIVersion != 2 {
-		inst.legacyRPC = matchLegacyRPCPolicy(short, m.stateStore().get(short).ApprovedPackageDigest, script)
-		if short == legacyCloudflareShort && inst.legacyRPC == nil {
-			instCancel()
-			return errors.New("Cloudflare DDNS requires the reviewed, zone-scoped compatibility package")
-		}
-		if short == legacyUnlockShort && inst.agentAdapter == nil {
-			instCancel()
-			return ErrPluginJobPackage
 		}
 	}
 	inst.prepareLegacyAdminPage()
@@ -358,8 +351,8 @@ func (m *Manager) load(short string) error {
 	}
 	m.instances[short] = inst
 	m.mu.Unlock()
-	if short == legacyRegionPlugin {
-		_, _ = logs.Write([]byte("[plugin] loaded audited region projection\n"))
+	if adapter != nil && adapter.configureNative != nil {
+		_, _ = logs.Write([]byte("[plugin] loaded native compatibility adapter\n"))
 		return nil
 	}
 
@@ -388,24 +381,23 @@ func (m *Manager) load(short string) error {
 			}
 		},
 	}
-	opts.HTTPClient = inst.legacyRPC.httpClient(short, opts.Timeout)
-	if opts.HTTPClient != nil {
-		opts.AllowPrivateNet = false
-	}
-	if inst.legacyRPC != nil && short == legacyCloudflareShort {
-		opts.RequireLoader = inst.legacyCloudflareLoader
-	}
-	if inst.agentAdapter != nil && short == legacyUnlockShort {
-		opts.RequireLoader = inst.legacyUnlockLoader
+	if adapter != nil {
+		opts.HTTPClient = adapter.rpc.httpClient(opts.Timeout)
+		if opts.HTTPClient != nil {
+			opts.AllowPrivateNet = false
+		}
+		if adapter.moduleLoader != nil {
+			opts.RequireLoader = adapter.moduleLoader(inst)
+		}
 	}
 	if v2AgentJobs {
 		opts.RequireLoader = func(string) ([]byte, error) {
 			return nil, errors.New("bundle V2 Agent plugin code into the approved entry")
 		}
 	}
-	source := inst.legacyRPC.entrySource(short, script)
-	if inst.agentAdapter != nil && inst.agentAdapter.entrySource != nil {
-		source, err = inst.agentAdapter.entrySource(source)
+	source := string(script)
+	if adapter != nil && adapter.transformEntry != nil {
+		source, err = adapter.transformEntry(source)
 		if err != nil {
 			m.dropInstance(short, inst)
 			return err
@@ -733,17 +725,8 @@ func (m *Manager) list() []Info {
 		}
 		st := m.stateStore().get(short)
 		inst := m.instanceFor(short)
-		if short == legacyUsageReportsShort && st.Enabled && inst != nil && inst.legacyRPC != nil {
-			info.Pages = append(info.Pages, models.PluginPage{
-				File: legacyUsageReportsPage, Type: models.PageTypeIframe, Visibility: models.PageVisibilityAdmin,
-				Title: map[string]string{"zh-CN": "日报与周报", "en": "Daily & Weekly Reports"},
-			})
-		}
-		if short == legacyUnlockShort && st.Enabled && inst != nil && inst.legacyRPC != nil {
-			info.Pages = append(info.Pages, models.PluginPage{
-				File: legacyUnlockPublicPage, Type: models.PageTypeIframe, Visibility: models.PageVisibilityPublic,
-				Title: map[string]string{"zh-CN": "解锁矩阵", "en": "Unlock Matrix"},
-			})
+		if st.Enabled && inst != nil && inst.legacy != nil {
+			info.Pages = append(info.Pages, inst.legacy.addedPages...)
 		}
 		infos = append(infos, Info{
 			Plugin:            info,

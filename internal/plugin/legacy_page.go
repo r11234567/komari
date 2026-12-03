@@ -21,50 +21,37 @@ type legacyPagePolicy struct {
 	file, digest string
 	methods      []string
 	httpRoutes   []string
+	transform    func(string) string
+	embedded     func(*Instance) []byte
+}
+
+func legacyPageSet(pages ...legacyPagePolicy) map[string]legacyPagePolicy {
+	result := make(map[string]legacyPagePolicy, len(pages))
+	for _, page := range pages {
+		result[page.file] = page
+	}
+	return result
 }
 
 type legacyPageAsset struct {
-	digest string
-	mime   string
+	digest    string
+	mime      string
+	transform func([]byte) []byte
+	public    bool
 }
 
 var legacyRadixAssets = map[string]legacyPageAsset{
-	"assets/radix-theme.css": {"ff4cf04404aadce800903ac68b95304012e0300c13d71c671f571cb67d2d35e4", "text/css; charset=utf-8"},
-	"assets/radix-theme.js":  {"9f848a945560c7afea2ab452590b798b8c904d2cfc95820d128fd3c512884739", "text/javascript; charset=utf-8"},
+	"assets/radix-theme.css": {digest: "ff4cf04404aadce800903ac68b95304012e0300c13d71c671f571cb67d2d35e4", mime: "text/css; charset=utf-8"},
+	"assets/radix-theme.js":  {digest: "9f848a945560c7afea2ab452590b798b8c904d2cfc95820d128fd3c512884739", mime: "text/javascript; charset=utf-8", transform: legacyRadixThemeScript},
 }
 
-func LegacyAdminPageAsset(short, file string) ([]byte, string, bool) {
-	var asset legacyPageAsset
-	switch short {
-	case "load-notification", legacyTrafficPoolShort:
-		asset = legacyRadixAssets[file]
-	case legacyCloudflareShort:
-		if file == "icon.svg" {
-			asset = legacyPageAsset{"9e0f11b450fe88cad38e388df4a5256e532ce40dfcd0f35bdeaf45abfdaea1a3", "image/svg+xml"}
-		}
+func legacyRadixThemeScript(data []byte) []byte {
+	start := bytes.Index(data, []byte("  function syncParentTheme() {"))
+	end := bytes.Index(data, []byte("  window.installRadixTheme = installRadixTheme;"))
+	if start < 0 || end <= start {
+		return nil
 	}
-	if asset.digest == "" {
-		return nil, "", false
-	}
-	if inst, _ := legacyAdminPage(short, legacyAdminPages[short].file); inst == nil {
-		return nil, "", true
-	}
-	f, err := OpenFile(short, file)
-	if err != nil {
-		return nil, "", true
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil || scriptSHA256(data) != asset.digest {
-		return nil, "", true
-	}
-	if file == "assets/radix-theme.js" {
-		start := bytes.Index(data, []byte("  function syncParentTheme() {"))
-		end := bytes.Index(data, []byte("  window.installRadixTheme = installRadixTheme;"))
-		if start < 0 || end <= start {
-			return nil, "", true
-		}
-		data = bytes.Join([][]byte{data[:start], []byte(`  function installRadixTheme() {
+	data = bytes.Join([][]byte{data[:start], []byte(`  function installRadixTheme() {
     installRadixControls();
     const root = document.documentElement;
     const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -74,46 +61,43 @@ func LegacyAdminPageAsset(short, file string) ([]byte, string, bool) {
   }
 
 `), data[end:]}, nil)
-	}
-	return data, asset.mime, true
+	return data
 }
 
-var legacyAdminPages = map[string]legacyPagePolicy{
-	legacyUsageReportsShort: {
-		file: legacyUsageReportsPage, digest: "37717c28c9b6a470d19c14a8f33c5353ac6dd97c072ae035cd7f595306c94ba6",
-		httpRoutes: []string{
-			"GET " + legacyUsageReportsPath + "/status", "GET " + legacyUsageReportsPath + "/jobs",
-			"POST " + legacyUsageReportsPath + "/action",
-		},
-	},
-	"load-notification": {
-		file: "admin.html", digest: "afecccb9d930786408cdf8a023f29d634f55052fbb0f3063bc65c1c0330ce9f8",
-		methods: []string{"getState", "saveRule", "deleteRule", "importLegacy", "testRule", "getTestResult"},
-	},
-	legacyTrafficPoolShort: {
-		file: "admin.html", digest: "02c356499f915763b440fe5d48e5b49ed85f38b9e2199abe8340a0184cc522b9",
-		methods: []string{"getState", "saveGroups", "tickNow", "sendTest"},
-	},
-	"domain-watch": {
-		file: "admin.html", digest: "ed105db7edb6757a949194451375c5d998604b284360d08cbf9f5423d5143b8b",
-		httpRoutes: []string{"GET /api/plugin/whois", "POST /api/plugin/domainwatch/test-notify", "POST /api/plugin/domainwatch/check"},
-	},
-	"cf-ddns": {
-		file: "admin.html", digest: "74537a26a9b816eb104e3bb04f3fab08637e65970df112d1a6dbff7e5b8c0e77",
-		httpRoutes: []string{"GET /cf-ddns/status", "GET /cf-ddns/nodes", "GET /cf-ddns/dnspod-lines", "GET /cf-ddns/huaweicloud-lines",
-			"GET /cf-ddns/records", "PUT /cf-ddns/records", "GET /cf-ddns/logs", "DELETE /cf-ddns/logs", "POST /cf-ddns/sync"},
-	},
-	legacyCloudflareShort: {
-		file: "web/index.html", digest: "8a16308fc4abe8ac81ecfd09c9104039be9a09f8d649db0ec59a8136c1c9ecf7",
-		httpRoutes: []string{
-			"GET " + legacyCloudflarePath + "/state", "GET " + legacyCloudflarePath + "/clients",
-			"POST " + legacyCloudflarePath + "/config", "POST " + legacyCloudflarePath + "/test", "POST " + legacyCloudflarePath + "/sync",
-		},
-	},
-	legacyUnlockShort: {
-		file: legacyUnlockPage, digest: legacyUnlockPageDigest,
-		httpRoutes: []string{"GET " + legacyUnlockPath + "/snapshot", "POST " + legacyUnlockPath + "/probe"},
-	},
+func activeLegacyPageInstance(short string) *Instance {
+	if !global.stateStore().get(short).Enabled {
+		return nil
+	}
+	inst := global.instanceFor(short)
+	if inst == nil || inst.legacy == nil || inst.ctx.Err() != nil {
+		return nil
+	}
+	return inst
+}
+
+func LegacyAdminPageAsset(short, file string) (data []byte, mime string, public, handled bool) {
+	inst := activeLegacyPageInstance(short)
+	if inst == nil {
+		return nil, "", false, false
+	}
+	asset, known := inst.legacy.assets[file]
+	if !known {
+		return nil, "", false, false
+	}
+	f, err := OpenFile(short, file)
+	if err != nil {
+		return nil, "", false, true
+	}
+	defer f.Close()
+	const limit = 1 << 20
+	data, err = io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit || scriptSHA256(data) != asset.digest {
+		return nil, "", false, true
+	}
+	if asset.transform != nil {
+		data = asset.transform(data)
+	}
+	return data, asset.mime, asset.public, true
 }
 
 func HasLegacyAdminPage(short, file string) bool {
@@ -122,21 +106,29 @@ func HasLegacyAdminPage(short, file string) bool {
 }
 
 func legacyAdminPage(short, file string) (*Instance, legacyPagePolicy) {
-	policy, ok := legacyAdminPages[short]
-	if !ok || file != policy.file || !global.stateStore().get(short).Enabled {
+	inst := activeLegacyPageInstance(short)
+	if inst == nil {
 		return nil, legacyPagePolicy{}
 	}
-	inst := global.instanceFor(short)
-	if inst == nil || inst.legacyRPC == nil || inst.ctx.Err() != nil {
+	policy, ok := inst.legacy.pages[file]
+	if !ok {
 		return nil, legacyPagePolicy{}
 	}
 	return inst, policy
 }
 
 func (inst *Instance) prepareLegacyAdminPage() {
-	if _, exists := legacyAdminPages[inst.info.Short]; exists && inst.legacyRPC != nil {
+	if inst.legacy != nil && len(inst.legacy.pages) > 0 {
 		inst.legacyPageToken = rand.Text()
 	}
+}
+
+func LegacyEmbeddedAdminPage(short, file string) []byte {
+	inst, policy := legacyAdminPage(short, file)
+	if inst == nil || policy.embedded == nil {
+		return nil
+	}
+	return policy.embedded(inst)
 }
 
 // LegacyAdminPageSession identifies an active, approved compatibility page.
@@ -145,15 +137,8 @@ func LegacyAdminPageSession(short, file string, document []byte) (uint64, string
 	if inst == nil || scriptSHA256(document) != policy.digest {
 		return 0, "", nil, document
 	}
-	switch short {
-	case legacyUsageReportsShort:
-		document = []byte(legacyUsageReportsPageEdits.Replace(string(document)))
-	case legacyTrafficPoolShort:
-		document = []byte(legacyTrafficPoolLabels.Replace(string(document)))
-	case legacyCloudflareShort:
-		document = []byte(legacyCloudflarePageEdits.Replace(string(document)))
-	case "domain-watch":
-		document = []byte(legacyDomainWatchPageEdits.Replace(string(document)))
+	if policy.transform != nil {
+		document = []byte(policy.transform(string(document)))
 	}
 	return inst.generation, inst.legacyPageToken, slices.Clone(policy.httpRoutes), document
 }

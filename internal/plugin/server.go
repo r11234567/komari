@@ -55,8 +55,7 @@ import (
 //	                                      head before </head>, body before
 //	                                      </body> (admin, login, terminal, and
 //	                                      control-plane pages are excluded)
-//	server.call(method, params...)        call a registered RPC method with
-//	                                      admin authority; resolves to the RPC
+//	server.call(method, params...)        call a scoped host RPC method; resolves to the RPC
 //	                                      result or rejects with an Error
 //	                                      carrying code/message/data
 //	server.registerRPC(method, handler)   register a plugin-owned RPC method
@@ -80,11 +79,8 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 	registry.RegisterNativeModule("server", func(vm *moejs.Runtime, module *engine.Object) {
 		exports := vm.Realm().NewObject()
 		var legacyPresenceOnline moejs.Value
-		if inst.info.Short == legacyCloudflareShort && inst.legacyRPC != nil {
-			bindLegacyCloudflareConfig(vm, exports)
-		}
-		if inst.info.Short == legacyUsageReportsShort && inst.legacyRPC != nil {
-			bindLegacyReportTime(vm, exports)
+		if inst.legacy != nil && inst.legacy.bindServer != nil {
+			inst.legacy.bindServer(vm, exports)
 		}
 		_ = native.Function(vm, exports, "route", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			method := strings.ToUpper(strings.TrimSpace(native.String(vm, moejs.Arg(args, 0))))
@@ -220,7 +216,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !inst.info.Permissions.AllowHTMLInject {
 				return moejs.Undefined(), native.TypeError(vm, "server.injectHTML requires the \"HTML inject\" permission (allowHTMLInject)")
 			}
-			if inst.legacyRPC != nil && inst.legacyRPC.iframeOnly {
+			if inst.legacy != nil && inst.legacy.rpc.iframeOnly {
 				return moejs.Undefined(), nil
 			}
 			m.registerInject(inst.info.Short, native.String(vm, moejs.Arg(args, 0)), native.String(vm, moejs.Arg(args, 1)))

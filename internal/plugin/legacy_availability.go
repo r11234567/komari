@@ -15,7 +15,7 @@ const legacyAvailabilityShort = "availability-history"
 const legacyAvailabilityPath = "/api/plugin/availability-history/v1/"
 
 func legacyAvailabilityInstance(inst *Instance) bool {
-	return inst.legacyRPC != nil && inst.legacyRPC.presence
+	return inst.legacy != nil && inst.legacy.rpc.presence
 }
 
 func isLegacyAvailabilityRoute(method, pattern string) bool {

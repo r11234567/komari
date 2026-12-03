@@ -69,7 +69,7 @@ func TestOriginalV1IPQAUsesSelectedSnapshotTasks(t *testing.T) {
 	require.Equal(t, legacyIPQAZIP, staged.Digest)
 	require.NoError(t, SaveConfiguration(short, map[string]any{"all_nodes": true, "sync_archives": false}))
 	require.NoError(t, DecidePackage(short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
-	require.NotNil(t, global.instanceFor(short).agentAdapter)
+	require.NotNil(t, global.instanceFor(short).legacy.agent)
 	require.NoError(t, SetPluginJobTargets(short, staged.Digest, []string{nodes[0].UUID}, 0, func() error { return nil }))
 
 	task := pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT

@@ -183,9 +183,9 @@ func TestOriginalV1UsageReportMultipartRetryAndCatchup(t *testing.T) {
 	data, err := io.ReadAll(entry)
 	require.NoError(t, err)
 	require.NoError(t, entry.Close())
-	policy := legacyRPCPackages[legacyUsageReportsShort]
+	policy := legacyTestAdapter(t, legacyUsageReportsShort)
 	require.Equal(t, policy.entry, scriptSHA256(data))
-	source := policy.entrySource(legacyUsageReportsShort, data)
+	source := legacyTestEntry(t, policy, data)
 	const marker = `  var application = null;`
 	require.Contains(t, source, marker)
 	source = strings.Replace(source, `  var server = __require("server");`, `
