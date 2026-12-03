@@ -53,43 +53,59 @@ var legacyCloudflarePageEdits = strings.NewReplacer(
 )
 
 func (inst *Instance) legacyCloudflareLoader(modulePath string) ([]byte, error) {
-	base, err := filepath.Abs(inst.dir)
+	name, data, err := inst.readAuditedModule(modulePath, legacyCloudflareModuleDigests)
 	if err != nil {
 		return nil, err
-	}
-	relative, err := filepath.Rel(base, modulePath)
-	if err != nil {
-		return nil, err
-	}
-	name := filepath.ToSlash(relative)
-	digest, approved := legacyCloudflareModuleDigests[name]
-	if !approved {
-		return nil, require.ModuleFileDoesNotExistError
-	}
-	root, err := os.OpenRoot(base)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	data, err := root.ReadFile(name)
-	if err != nil || scriptSHA256(data) != digest {
-		return nil, errors.New("Cloudflare DDNS module does not match the audited package")
 	}
 	source := string(data)
 	switch name {
 	case "lib/core.js":
-		source = strings.NewReplacer(
-			`if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) fail("请输入有效的 Cloudflare 邮箱");`,
-			`if (!/^[a-f0-9]{32}$/.test(email)) fail("请输入有效的 Cloudflare Zone ID");`,
-			`请输入有效的 Global API Key（不是 API Token）`, `请输入有效的 Cloudflare API Token`,
-			`更换邮箱时必须同时填写对应的 Global API Key`, `更换 Zone ID 时必须填写对应的 API Token`,
-		).Replace(source)
+		source = legacyCloudflareCoreSource(source)
 	case "lib/service.js":
 		source = strings.Replace(source, `await api.request("/zones?per_page=1");`, `await api.request("/zones/" + auth.email);`, 1)
 	case "lib/cloudflare.js":
 		source = legacyCloudflareProviderSource(source)
 	}
 	return []byte(source), nil
+}
+
+func (inst *Instance) readAuditedModule(modulePath string, digests map[string]string) (string, []byte, error) {
+	base, err := filepath.EvalSymlinks(inst.dir)
+	if err != nil {
+		return "", nil, err
+	}
+	base, err = filepath.Abs(base)
+	if err != nil {
+		return "", nil, err
+	}
+	relative, err := filepath.Rel(base, modulePath)
+	if err != nil {
+		return "", nil, err
+	}
+	name := filepath.ToSlash(relative)
+	digest, approved := digests[name]
+	if !approved {
+		return "", nil, require.ModuleFileDoesNotExistError
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return "", nil, err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(name)
+	if err != nil || scriptSHA256(data) != digest {
+		return "", nil, errors.New("plugin module does not match the audited package")
+	}
+	return name, data, nil
+}
+
+func legacyCloudflareCoreSource(source string) string {
+	return strings.NewReplacer(
+		`if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) fail("请输入有效的 Cloudflare 邮箱");`,
+		`if (!/^[a-f0-9]{32}$/.test(email)) fail("请输入有效的 Cloudflare Zone ID");`,
+		`请输入有效的 Global API Key（不是 API Token）`, `请输入有效的 Cloudflare API Token`,
+		`更换邮箱时必须同时填写对应的 Global API Key`, `更换 Zone ID 时必须填写对应的 API Token`,
+	).Replace(source)
 }
 
 func legacyCloudflareProviderSource(source string) string {

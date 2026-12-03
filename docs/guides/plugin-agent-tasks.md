@@ -44,7 +44,7 @@ sudo komari-host authorize-plugin-job --manifest "$manifest" \
   --plugin node-checks --sha256 "$package_sha256" --task ipqa.readSnapshot
 ```
 
-Agent 以 Linux root 服务运行以读取安装信任和本机审批。执行任务时，沙箱中的进程使用受限 UID 和 GID。两个任务都使用独立的下发流，并且沙箱关闭网络。
+Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有任务都使用独立的签名下发流，沙箱中的进程使用受限 UID 和 GID。CPU 和 IPQA 关闭网络。解锁探测使用专用的出站代理，只访问节点管理员显式配置的公网目的地。
 
 IPQA 使用节点管理员生成的 JSON 快照。将文件写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。生成方应在同一目录写临时文件并以原子替换发布，确保 Agent 每次读取完整快照。
 
@@ -57,6 +57,12 @@ IPQA 使用节点管理员生成的 JSON 快照。将文件写入 `/etc/komari/s
   "archives": [{"protocol": "v4", "filename": "2026-12-03_080000.json", "modifiedAt": "2026-12-03T00:00:00Z", "report": {}}]
 }
 ```
+
+## 原版解锁检测
+
+安装并审核 `unlock-test` 26.1024.1，在插件的「Agent 目标」勾选允许探测的节点。依照 [Agent 沙箱文档](https://github.com/r11234567/komari-agent/blob/main/docs/guides/plugin-task-sandbox.md) 在每个节点预置并校验 MediaUnlockTest、配置出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
+
+在插件管理中的矩阵页选择节点、区域与 IP 协议，然后手动探测或保存定时设置。普通访客可以打开 `/plugin/unlock-test/matrix.html` 查看只读矩阵。公开页面只显示仍被该插件选中且面板允许公开的节点及其已保存的结果。
 
 ## 扩展注册任务
 

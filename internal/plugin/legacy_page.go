@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -20,6 +21,61 @@ type legacyPagePolicy struct {
 	file, digest string
 	methods      []string
 	httpRoutes   []string
+}
+
+type legacyPageAsset struct {
+	digest string
+	mime   string
+}
+
+var legacyRadixAssets = map[string]legacyPageAsset{
+	"assets/radix-theme.css": {"ff4cf04404aadce800903ac68b95304012e0300c13d71c671f571cb67d2d35e4", "text/css; charset=utf-8"},
+	"assets/radix-theme.js":  {"9f848a945560c7afea2ab452590b798b8c904d2cfc95820d128fd3c512884739", "text/javascript; charset=utf-8"},
+}
+
+func LegacyAdminPageAsset(short, file string) ([]byte, string, bool) {
+	var asset legacyPageAsset
+	switch short {
+	case "load-notification", legacyTrafficPoolShort:
+		asset = legacyRadixAssets[file]
+	case legacyCloudflareShort:
+		if file == "icon.svg" {
+			asset = legacyPageAsset{"9e0f11b450fe88cad38e388df4a5256e532ce40dfcd0f35bdeaf45abfdaea1a3", "image/svg+xml"}
+		}
+	}
+	if asset.digest == "" {
+		return nil, "", false
+	}
+	if inst, _ := legacyAdminPage(short, legacyAdminPages[short].file); inst == nil {
+		return nil, "", true
+	}
+	f, err := OpenFile(short, file)
+	if err != nil {
+		return nil, "", true
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil || scriptSHA256(data) != asset.digest {
+		return nil, "", true
+	}
+	if file == "assets/radix-theme.js" {
+		start := bytes.Index(data, []byte("  function syncParentTheme() {"))
+		end := bytes.Index(data, []byte("  window.installRadixTheme = installRadixTheme;"))
+		if start < 0 || end <= start {
+			return nil, "", true
+		}
+		data = bytes.Join([][]byte{data[:start], []byte(`  function installRadixTheme() {
+    installRadixControls();
+    const root = document.documentElement;
+    const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    root.classList.add("radix-themes", dark ? "dark" : "light", dark ? "dark-theme" : "light-theme");
+    root.setAttribute("data-is-root-theme", "true");
+    root.style.colorScheme = dark ? "dark" : "light";
+  }
+
+`), data[end:]}, nil)
+	}
+	return data, asset.mime, true
 }
 
 var legacyAdminPages = map[string]legacyPagePolicy{
@@ -53,6 +109,10 @@ var legacyAdminPages = map[string]legacyPagePolicy{
 			"GET " + legacyCloudflarePath + "/state", "GET " + legacyCloudflarePath + "/clients",
 			"POST " + legacyCloudflarePath + "/config", "POST " + legacyCloudflarePath + "/test", "POST " + legacyCloudflarePath + "/sync",
 		},
+	},
+	legacyUnlockShort: {
+		file: legacyUnlockPage, digest: legacyUnlockPageDigest,
+		httpRoutes: []string{"GET " + legacyUnlockPath + "/snapshot", "POST " + legacyUnlockPath + "/probe"},
 	},
 }
 
@@ -92,6 +152,8 @@ func LegacyAdminPageSession(short, file string, document []byte) (uint64, string
 		document = []byte(legacyTrafficPoolLabels.Replace(string(document)))
 	case legacyCloudflareShort:
 		document = []byte(legacyCloudflarePageEdits.Replace(string(document)))
+	case "domain-watch":
+		document = []byte(legacyDomainWatchPageEdits.Replace(string(document)))
 	}
 	return inst.generation, inst.legacyPageToken, slices.Clone(policy.httpRoutes), document
 }

@@ -25,6 +25,8 @@ func legacyTrafficPoolEntry(source string) string {
 	source = strings.Replace(source, `["up", "down", "both"].indexOf(raw.metric)`, `["up", "down", "both", "billed"].indexOf(raw.metric)`, 1)
 	source = strings.Replace(source, `const runtime = old`, `const runtime = old && old.metric === cfg.metric`, 1)
 	source = strings.Replace(source, `if (!(g.backfill_bytes > 0)) return 0;`, `if (g.metric === "billed" || !(g.backfill_bytes > 0)) return 0;`, 1)
+	source = strings.Replace(source, `aggregation: "max", // 单调 counter：max 降采样 == 桶内最新值`, `aggregation: "last",`, 1)
+	source = strings.Replace(source, `if (!isFinite(v)) continue;`, `if (typeof best.value !== "number" || !isFinite(v) || v < 0) continue;`, 1)
 	return strings.Replace(source, `  const keys = metricKeys(g.metric);`, `  if (g.metric === "billed") {
     const billed = await server.call("compat:trafficPoolCycle", { uuids: nodeIds });
     g.nodes = Object.create(null);

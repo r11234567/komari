@@ -31,6 +31,12 @@ func init() {
 		methods:     []string{"common:getNodes", "public:getPublicSettings", "compat:ipqaReadSnapshot", "compat:ipqaReadResult"},
 		call:        ipqaCompatibilityCall,
 		entrySource: legacyIPQASource,
+	}, {
+		packageID: legacyUnlockShort, digest: legacyUnlockZIP, entryDigest: legacyUnlockEntry,
+		tasks:       []pluginjobv1.PluginTask{legacyUnlockTask},
+		methods:     []string{"compat:unlockNodes", "compat:unlockReadyNodes", "compat:unlockStart", "compat:unlockResult", "compat:unlockCancel"},
+		call:        legacyUnlockCall,
+		entrySource: legacyUnlockEntrySource,
 	}}
 }
 

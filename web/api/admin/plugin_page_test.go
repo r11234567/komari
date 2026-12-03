@@ -3,14 +3,17 @@ package admin
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -229,6 +232,50 @@ func TestOriginalV1HTTPAdminPages(t *testing.T) {
 			require.Equal(t, http.StatusNotFound, direct.Code)
 			require.NoError(t, plugin.Reload(fixture.short))
 			require.Equal(t, http.StatusForbidden, request(http.MethodGet, allowed, "").Code)
+			if fixture.short == "cloudflare-ddns" {
+				page = httptest.NewRecorder()
+				engine.ServeHTTP(page, pageRequest)
+				session = sessionPattern.FindStringSubmatch(page.Body.String())
+				require.Len(t, session, 3)
+				state := request(http.MethodGet, allowed, "")
+				require.Equal(t, http.StatusOK, state.Code, state.Body.String())
+				require.Contains(t, state.Body.String(), `"hasKey":true`)
+				require.Contains(t, state.Body.String(), "0123456789abcdef0123456789abcdef")
+				require.NotContains(t, state.Body.String(), "synthetic-cloudflare-zone-token")
+			}
+		})
+	}
+	if script := os.Getenv("KOMARI_TEST_V1_BROWSER"); script != "" {
+		t.Run("browser", func(t *testing.T) {
+			for method, data := range map[string]any{
+				"common:getNodes":              map[string]any{"ddns-visible": map[string]string{"uuid": "ddns-visible", "name": "DNS source"}},
+				"public:listMetricDefinitions": []map[string]string{{"name": "cpu.usage", "type": "gauge", "unit": "%"}},
+				"public:queryMetrics":          map[string]any{"series": []any{}},
+			} {
+				require.NoError(t, rpc.Register(method, func(context.Context, *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) { return data, nil }))
+				rpc.Allow(method, rpc.RoleGuest)
+				t.Cleanup(func() { rpc.Unregister(method) })
+			}
+			for _, pkg := range []struct{ short, version string }{{"load-notification", "0.2.1"},
+				{"komari-traffic-pool", "1.0.0"}, {"unlock-test", "26.1024.1"}} {
+				staged, err := plugin.InstallOrStageZip(filepath.Join(directory, pkg.short+".zip"), "market fixture", pkg.short, pkg.version, "test")
+				require.NoError(t, err)
+				if pkg.short == "unlock-test" {
+					require.NoError(t, plugin.SaveConfiguration(pkg.short, map[string]any{"auto_probe_on_save": false}))
+				}
+				require.NoError(t, plugin.DecidePackage(pkg.short, staged.Digest, "", "activate", "test", func(plugin.PackageReview) error { return nil }))
+				if pkg.short == "unlock-test" {
+					require.NoError(t, plugin.SetPluginJobTargets(pkg.short, staged.Digest, []string{"ddns-visible"}, 0, func() error { return nil }))
+					t.Cleanup(func() { _ = database.Delete(&models.PluginConfiguration{}, "short = ?", pkg.short).Error })
+				}
+			}
+			server := httptest.NewServer(engine)
+			t.Cleanup(server.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			output, err := exec.CommandContext(ctx, "node", script, server.URL).CombinedOutput()
+			t.Log(string(output))
+			require.NoError(t, err)
 		})
 	}
 }

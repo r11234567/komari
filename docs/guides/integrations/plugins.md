@@ -79,6 +79,23 @@ approved malicious plugin or protection from a fully compromised panel process.
 
 ## Reviewed V1 packages
 
+The compatibility catalog is pinned to `komari-monitor/plugin-market` commit
+`987d3f48754461a6583d637fda2842c17fee18b0`. The original archives are verified by
+SHA-256. Some older package entry points are adapted by digest so they can use
+the panel's current data and permission APIs.
+
+| Catalog disposition | Packages |
+| --- | --- |
+| Notification delivery | Bark Plus, Email, Gotify, ServerChan³, ServerChan Turbo, Telegram |
+| Reviewed panel features | API, Availability History, CF DDNS, Cloudflare DDNS, Domain Watch, Daily & Weekly Reports, Traffic Pool, Load Notification, MJPEG, NetForecast, Override Location, Scheduled Traffic Reports |
+| [Tasks on individually authorized Agents](../plugin-agent-tasks.md) | CPU Steal Monitor, IPQA Alert Report, Unlock Test |
+| Blocked | `admin-path`, `cloudflare-tunnel`, `github-proxy`, `komari-gfw`, `komari-otp-login`, `komari-passkey`, `onebox-bridge`, `tailscale-status` |
+| Historical patch for 1.5.0 | `fix-1-5-0-theme-404` |
+
+The panel executes approved package code through its MoeJS runtime. Reviewed
+administration pages use an isolated iframe with a per-package bridge. The
+Linux Agent task sandbox is a separate process boundary.
+
 Open a compatible administration page from its entry in the panel. The
 isolated iframe uses the current interactive session and can call only the
 operations approved for that package version. Reload the page after updating

@@ -53,6 +53,7 @@ var legacyRPCPackages = map[string]legacyRPCPolicy{
 		iframeOnly: true,
 	},
 	"ipqa-alert-report": {zip: legacyIPQAZIP, entry: legacyIPQAEntry},
+	legacyUnlockShort:   {zip: legacyUnlockZIP, entry: legacyUnlockEntry, iframeOnly: true},
 	legacyUsageReportsShort: {
 		zip: "c94d48d47fbf3e4ef3f3e1b6376ac2901e69f3961b6baef0bf524db4b425c826", entry: "ea1bae0dd85e717ba130e3fb320562ed034188e91ca793261ef61527cec7aa4d",
 		reads: []string{"public:getPingMetricStats", "public:queryMetrics"},
@@ -112,6 +113,9 @@ func (p *legacyRPCPolicy) entrySource(short string, script []byte) string {
 	}
 	if p != nil && short == "cf-ddns" {
 		return legacyCFDDNSEntryEdits.Replace(source)
+	}
+	if p != nil && short == "domain-watch" {
+		return legacyDomainWatchEntryEdits.Replace(source)
 	}
 	if p != nil && p.loadRules {
 		return legacyLoadNotificationSource(source)

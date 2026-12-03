@@ -1,5 +1,17 @@
 name: CI / Plugin subsystem regression
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/plugin-subsystem.yml'
+      - 'scripts/ci/fetch-v1-plugin-fixtures.py'
+      - 'scripts/ci/v1-plugin-pages.mjs'
+      - 'internal/plugin/**'
+      - 'pkg/jsruntime/**'
+      - 'web/api/admin/plugin*'
+      - 'web/api/public/plugin.go'
+      - 'web/connect/plugin*'
+      - 'third_party/komari-proto'
+      - 'third_party/komari-web'
   workflow_dispatch:
     inputs:
       package_security_only:
@@ -26,9 +38,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
+      - name: Download the audited V1 plugin fixtures
+        if: ${{ inputs.package_security_only != true }}
+        run: python3 scripts/ci/fetch-v1-plugin-fixtures.py "$RUNNER_TEMP/komari-v1-market"
+      - name: Install the headless browser for V1 plugin pages
+        if: ${{ inputs.package_security_only != true }}
+        run: third_party/komari-web/node_modules/.bin/playwright install --with-deps --only-shell chromium
       - name: Plugin subsystem, JS runtime, notifications and RPC gateway regression
         if: ${{ inputs.package_security_only != true }}
-        run: scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
+        run: |
+          export KOMARI_TEST_MARKET_DIR="$RUNNER_TEMP/komari-v1-market"
+          export KOMARI_TEST_LEGACY_CPU_ZIP="$KOMARI_TEST_MARKET_DIR/cpu-steal-monitor.zip"
+          export KOMARI_TEST_V1_BROWSER="$GITHUB_WORKSPACE/scripts/ci/v1-plugin-pages.mjs"
+          scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
       - name: Focused package admission and real native 2FA regressions
         if: ${{ inputs.package_security_only == true }}
         run: |

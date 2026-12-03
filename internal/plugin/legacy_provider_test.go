@@ -276,18 +276,38 @@ func TestOriginalV1DomainWatchRDAPUsesBootstrapAndRejectsRedirect(t *testing.T) 
 	require.Equal(t, policy.entry, scriptSHA256(data))
 	const marker = `  (0, import_plugin_sdk.definePlugin)({`
 	require.Contains(t, string(data), marker)
-	// Use the package's query and cache functions with controlled RDAP endpoints.
-	source := strings.Replace(string(data), marker, `  globalThis.verify = async function () {
+	source := strings.ReplaceAll(policy.entrySource("domain-watch", data), "import_plugin_sdk.server", "fixtureServer")
+	require.Contains(t, source, marker)
+	source = strings.Replace(source, marker, `  const fixtureServer = {
+        async getConfig() { return {domains: "example.com\nexample.com", remind_days: 7}; },
+        async call(method, params) {
+          if (method !== "admin:sendNotification" || !params.event.message.includes("example.com")) throw Error("unexpected notification");
+        },
+    };
+    globalThis.verify = async function () {
 		const first = await safeQuery("example.com");
 		const second = await safeQuery("example.com");
 		const redirected = await safeQuery("redirect.com");
 		if (!first.ok || !second.ok || redirected.ok) throw new Error(JSON.stringify({ first, second, redirected }));
 		return true;
 	};
+	globalThis.remindFirst = async function () {
+		const pending = dailyCheck();
+		if (dailyCheck() !== pending) throw Error("overlapping checks can dispatch duplicate alerts");
+		const result = await pending;
+		if (!result.ok || result.checked !== 1 || result.reminded.length !== 1) throw Error(JSON.stringify(result));
+		return true;
+	};
+	globalThis.remindAgain = async function () {
+		const result = await dailyCheck();
+		if (!result.ok || result.checked !== 1 || result.reminded.length !== 0 || result.skipped.length !== 1) throw Error(JSON.stringify(result));
+		return true;
+	};
 	`, 1)
 	source = source[:strings.Index(source, "\n    async load()")] + "\n})();"
 	var bootstrapCalls atomic.Int64
 	var redirectedCalls atomic.Int64
+	expires := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
 	client := policy.httpClient("domain-watch", 3*time.Second)
 	client.Transport = pluginTestTransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.String() {
@@ -295,7 +315,7 @@ func TestOriginalV1DomainWatchRDAPUsesBootstrapAndRejectsRedirect(t *testing.T) 
 			bootstrapCalls.Add(1)
 			return pluginProviderFixture(req, 200, `{"services":[[["com"],["https://rdap.example.test/"]]]}`), nil
 		case "https://rdap.example.test/domain/example.com":
-			return pluginProviderFixture(req, 200, `{"objectClassName":"domain","ldhName":"example.com","events":[{"eventAction":"expiration","eventDate":"2027-01-01T00:00:00Z"}]}`), nil
+			return pluginProviderFixture(req, 200, `{"objectClassName":"domain","ldhName":"example.com","events":[{"eventAction":"expiration","eventDate":"`+expires+`"}]}`), nil
 		case "https://rdap.example.test/domain/redirect.com":
 			redirect := pluginProviderFixture(req, 302, "")
 			redirect.Header.Set("Location", "https://different.example.test/domain/redirect.com")
@@ -305,10 +325,19 @@ func TestOriginalV1DomainWatchRDAPUsesBootstrapAndRejectsRedirect(t *testing.T) 
 			return nil, fmt.Errorf("unexpected RDAP provider URL")
 		}
 	})
-	runtime, err := jsruntime.New(source, jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir(), HTTPClient: client, Timeout: 3 * time.Second})
-	require.NoError(t, err)
-	defer runtime.Close()
-	require.NoError(t, runtime.Call("verify"))
+	options := jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir(), HTTPClient: client, Timeout: 3 * time.Second}
+	run := func(methods ...string) {
+		t.Helper()
+		runtime, err := jsruntime.New(source, options)
+		require.NoError(t, err)
+		defer runtime.Close()
+		for _, method := range methods {
+			require.NoError(t, runtime.Call(method))
+		}
+	}
+	run("verify", "remindFirst", "remindAgain")
 	require.EqualValues(t, 1, bootstrapCalls.Load())
 	require.Zero(t, redirectedCalls.Load())
+	require.FileExists(t, filepath.Join(options.StorageDir, "reminders.json"))
+	run("remindAgain")
 }

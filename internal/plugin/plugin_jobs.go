@@ -177,7 +177,7 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 	}
 	for _, node := range targets {
 		agent := q.agents[node]
-		if agent == nil || agent.Request.Availability != pluginjobv1.Availability_AVAILABILITY_READY {
+		if agent == nil || agent.Request.Availability != pluginjobv1.Availability_AVAILABILITY_READY || !supportsAgentTask(agent.Request, task.ID) {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
 		}
@@ -257,6 +257,9 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 		}
 		if _, valid := task.Result(report); !valid {
 			return errors.New("invalid plugin task result")
+		}
+		if result := report.GetMediaUnlockProbe(); result != nil && !pluginjob.MediaUnlockResultMatches(job.Lease.GetMediaUnlockProbe(), result) {
+			return errors.New("media unlock results do not match the requested groups and address family")
 		}
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED,
 		pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED, pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED:

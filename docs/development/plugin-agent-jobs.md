@@ -1,6 +1,6 @@
 # V2 插件 Agent 任务接口
 
-目前可用的任务类型是 `cpuSteal.sample`，由面板和 Agent 共同注册。任务 payload 固定，结果为聚合 CPU 计数器。开发新的节点任务需要新增协议及实现，普通插件在包清单中声明使用已有任务。
+面板和 Agent 共同注册 `cpuSteal.sample`、`ipqa.readSnapshot` 和 `mediaUnlock.probe`。普通插件在包清单中声明使用已有任务。开发新的节点任务需要增加类型化的协议及执行器。
 
 ## 最小包
 
@@ -39,6 +39,24 @@ function cancelSample(id) {
 
 原始 CPU Steal Monitor 0.2.3 的旧版接口由包摘要和入口摘要共同识别。固定请求转换成同一任务，结果转换成原包理解的计数器行。旧插件通用 RPC 沿用原有权限约束。
 
+## 其他内置任务
+
+| 任务 | `create` 的 `params` | 成功结果 |
+| --- | --- | --- |
+| `ipqa.readSnapshot` | `{}` | `snapshot.snapshotJson` 保存节点管理员提供的 JSON。 |
+| `mediaUnlock.probe` | `groups` 为不重复的 0 至 11 组号，`ipMode` 为 `4`、`6` 或 `0`（两者）。 | `services` 包含 `observedAt` 和 `services` 数组。每项包含 `group`、`ipFamily`、`service`、`status`，以及可选的 `subgroup`、`region`。 |
+
+解锁组号从 0 开始，按顺序是 Globe、Taiwan、HongKong、Japan、Korea、NorthAmerica、SouthAmerica、Europe、Africa、SouthEastAsia、Oceania、AI。`status` 使用 Proto 的 `MEDIA_UNLOCK_STATUS_AVAILABLE`、`MEDIA_UNLOCK_STATUS_UNAVAILABLE`、`MEDIA_UNLOCK_STATUS_RESTRICTED`、`MEDIA_UNLOCK_STATUS_BANNED`、`MEDIA_UNLOCK_STATUS_ERROR` 枚举。双栈请求可能只有一族结果。单项错误和任务失败分别由服务状态和任务状态表示。
+
+```js
+const { agentJobs } = require("@komari/plugin-sdk");
+const { id } = agentJobs.create({
+  type: "mediaUnlock.probe",
+  nodeId: selectedAgentId,
+  params: { groups: [11], ipMode: 4 },
+});
+```
+
 ## 管理员使用
 
 1. 安装并审阅 ZIP。在插件管理的「Agent 目标」中核对包摘要、选中目标和确认授权。
@@ -52,8 +70,10 @@ function cancelSample(id) {
 将审阅时保存的市场 ZIP 放在本机测试目录，用 `KOMARI_TEST_MARKET_DIR` 指定该目录。将 `KOMARI_TEST_LEGACY_CPU_ZIP` 指向其中的 CPU Steal Monitor 0.2.3 ZIP。
 
 ```sh
-go test ./internal/plugin -run '^TestOriginal(Notification|Email|CPU)' -count=1 -v
+go test ./internal/plugin -run '^TestOriginal' -count=1 -v
 go test ./internal/plugin ./web/connect -run 'TestPluginJob' -count=1 -v
 ```
 
-上述用例用真实旧包验证六个渠道的注册与停用，向本机 HTTP 或 SMTP 服务投递测试消息，并检查 SMTP 的 STARTTLS 升级。SMTP 测试在独立进程启用测试证书信任。Agent 独立授权、目标范围、撤权和签名租约分别在服务端测试和 Linux 沙箱中检查。
+`scripts/ci/fetch-v1-plugin-fixtures.py` 可重新下载固定目录版本的 30 个 ZIP。用例验证原包准入、六个通知渠道、报表和监控流程、页面数据投影，以及 CPU、IPQA、解锁任务转译。通知测试使用本机 HTTP 或 SMTP 服务，STARTTLS 从独立进程启用测试证书信任。Agent 独立授权、目标范围、撤权和签名租约在服务端测试和 Linux 沙箱中检查。
+
+安装 Web 子模块的依赖和 Playwright Chromium 后，设置 `KOMARI_TEST_V1_BROWSER` 为 `scripts/ci/v1-plugin-pages.mjs` 的绝对路径，再执行 `go test ./web/api/admin -run '^TestOriginalV1HTTPAdminPages$' -count=1 -v`。该用例用隔离 iframe 加载 7 个原包管理页，验证页面操作、静态资源和权限桥。独立 Web 工作区可用 `KOMARI_TEST_WEB_ROOT` 指定绝对路径。

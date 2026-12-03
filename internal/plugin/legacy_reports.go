@@ -45,9 +45,10 @@ func legacyUsageReportsSource(source string) string {
 ` + source[end:]
 	// The host's same-origin bridge authenticates the action and binds it to
 	// the approved package generation. The plugin's API does not expose this action directly.
-	return strings.Replace(source,
+	source = strings.Replace(source,
 		`if (req.method === "POST" && !this.secret("Bearer " + this.header(req, "x-komari-reports-csrf"), this.csrfToken))`,
 		`if (req.method === "POST" && req.context?.principal?.is_api_key !== false)`, 1)
+	return strings.Replace(source, `[-32601, -32602, -32040, -32041]`, `[-32601, -32602, -32040, -32041, -32051]`, 1)
 }
 
 func bindLegacyReportTime(vm *moejs.Runtime, exports *engine.Object) {

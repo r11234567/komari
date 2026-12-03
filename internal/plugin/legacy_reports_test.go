@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/jsruntime"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	"github.com/komari-monitor/komari/web/api"
@@ -172,6 +174,95 @@ func TestOriginalV1UsageReportPreviewEventsAndBackup(t *testing.T) {
 	require.NotEmpty(t, renewed)
 	require.NotEqual(t, token, renewed)
 	require.JSONEq(t, `{"accepted":0}`, request(http.MethodPost, eventPath, string(event), secret, false).Body.String())
+}
+
+func TestOriginalV1UsageReportMultipartRetryAndCatchup(t *testing.T) {
+	archive := readProviderFixture(t, legacyUsageReportsShort)
+	entry, err := archive.Open("script.js")
+	require.NoError(t, err)
+	data, err := io.ReadAll(entry)
+	require.NoError(t, err)
+	require.NoError(t, entry.Close())
+	policy := legacyRPCPackages[legacyUsageReportsShort]
+	require.Equal(t, policy.entry, scriptSHA256(data))
+	source := policy.entrySource(legacyUsageReportsShort, data)
+	const marker = `  var application = null;`
+	require.Contains(t, source, marker)
+	source = strings.Replace(source, `  var server = __require("server");`, `
+  const now = Date.parse("2025-01-06T16:30:00Z");
+  let at = now;
+  Date.now = () => at;
+  const sent = [];
+  const attempts = [];
+  const reportConfig = {timezone:"UTC", dailyEnabled:true, dailyTime:"12:00", weeklyEnabled:false, catchupDays:2,
+    retries:2, retrySeconds:10, messageLength:512};
+  let failSecond = false;
+  const server = {
+    reportDateParts(time) {
+      const date = new Date(time);
+      return {year:date.getUTCFullYear(), month:date.getUTCMonth()+1, day:date.getUTCDate(),
+        hour:date.getUTCHours(), minute:date.getUTCMinutes()};
+    },
+    async getConfig() { return reportConfig; },
+    async call(method, params) {
+      if (method !== "admin:sendNotification" || params.event.event !== "DailyReport") throw Error("unexpected report call");
+      const message = params.event.message;
+      attempts.push(message);
+      if (failSecond && attempts.length === 2) throw Object.assign(Error("temporarily unavailable"), {code:-32051});
+      if (message.length > reportConfig.messageLength || message.includes("<fixture>")) throw Error("unsafe or oversized page");
+      sent.push(message);
+    },
+  };`, 1)
+	source = strings.Replace(source, marker, `
+  function createFixtureApp() {
+    const app = new App(server, fs, __storageDir__);
+    app.collector.observe = async () => {};
+    app.collector.collect = async (kind, period, c, generated) => ({kind, period, generated, scope:scope(c),
+      nodes:[], events:[], notes:[period.startDate + " <fixture>".repeat(100)], complete:false, total:null, previousTotal:null});
+    return app;
+  }
+  globalThis.first = async function () {
+    const app = createFixtureApp();
+    const c = configuration(await server.getConfig());
+    const report = await app.collect("daily", reportPeriod(now, c.timezone, "daily"), c, now);
+    const record = app.dispatch.prepare(report, c);
+    if (record.parts.length < 3) throw Error("report was not split");
+    failSecond = true;
+    const partial = await app.dispatch.send(record, c, now);
+    if (partial.status !== "partial" || partial.parts[0].state !== "accepted" || partial.parts[1].state !== "failed") {
+      throw Error("the second page cannot be retried: " + partial.status);
+    }
+    await app.dispatch.send(record, c, now + 9999);
+    if (attempts.length !== 2 || sent.length !== 1) throw Error("retry deadline was ignored");
+    return true;
+  };
+  globalThis.recover = async function () {
+    const app = createFixtureApp();
+    const before = app.storage.records()[0];
+    at += 10000;
+    await app.tick();
+    await app.tick();
+    const records = app.storage.records();
+    if (records.length !== 3 || records.some(record => record.status !== "accepted")) throw Error("bad catch-up records");
+    if (records.map(record => record.period.startDate).sort().join() !== "2025-01-04,2025-01-05,2025-01-06") throw Error("bad catch-up periods");
+    const resumed = records.find(record => record.id === before.id);
+    if (resumed.parts[0].attempts !== 1 || resumed.parts[1].attempts !== 2 || sent.includes(before.parts[0].text)) {
+      throw Error("restart repeated an accepted page or skipped the failed page");
+    }
+    const count = sent.length;
+    await app.tick();
+    if (sent.length !== count) throw Error("catch-up ran twice");
+    return true;
+  };
+`+marker, 1)
+	options := jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir()}
+	for _, method := range []string{"first", "recover"} {
+		runtime, err := jsruntime.New(source, options)
+		require.NoError(t, err)
+		err = runtime.Call(method)
+		runtime.Close()
+		require.NoError(t, err)
+	}
 }
 
 func TestOriginalV1TrafficReportSchedulesOnlyVisibleSelections(t *testing.T) {

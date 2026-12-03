@@ -3,14 +3,17 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/pkg/jsruntime"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	v1 "github.com/komari-monitor/komari/protocol/v1"
 	agentstate "github.com/komari-monitor/komari/web/agent"
@@ -86,4 +89,49 @@ func TestOriginalV1TrafficPoolBillsOnlyExplicitQuotaAndRule(t *testing.T) {
 	require.Equal(t, "billed", state.Groups[0].Metric)
 	require.EqualValues(t, 30, state.Groups[0].DisplayUsed)
 	require.Equal(t, map[string]int64{"pool-up": 10, "pool-max": 20}, state.Groups[0].NodeUsed)
+}
+
+func TestOriginalV1TrafficPoolRawCountersAcrossResetAndMissingSamples(t *testing.T) {
+	archive := readProviderFixture(t, legacyTrafficPoolShort)
+	entry, err := archive.Open("script.js")
+	require.NoError(t, err)
+	data, err := io.ReadAll(entry)
+	require.NoError(t, err)
+	require.NoError(t, entry.Close())
+	policy := legacyRPCPackages[legacyTrafficPoolShort]
+	require.Equal(t, policy.entry, scriptSHA256(data))
+	source := policy.entrySource(legacyTrafficPoolShort, data)
+	const importServer = `const server = require("server");`
+	require.Contains(t, source, importServer)
+	source = strings.Replace(source, importServer, `
+let series = [];
+const server = {
+  async call(method, params) {
+    if (method !== "public:queryMetrics" || params.aggregation !== "last" || params.fill_empty !== false) {
+      throw new Error("raw counters require latest samples");
+    }
+    return {series};
+  },
+};`, 1)
+	source += `
+globalThis.verify = async function () {
+  const group = {name:"Raw pool", nodeIds:["a", "b"], metric:"both", reset_mode:"none", thresholds:[]};
+  const point = (id, direction, value) => ({entity_id:id, metric_key:"net.total."+direction,
+    points:[{time:"2025-01-01T00:00:00Z", value}]});
+  const check = async (expected, ...samples) => {
+    series = samples;
+    await tickGroup(group, {}, {});
+    if (group.used !== expected) throw new Error("expected "+expected+" bytes, received "+group.used);
+  };
+  await check(0, point("a", "up", 100), point("a", "down", 200), point("b", "up", 40));
+  await check(25, point("a", "up", 120), point("a", "down", 205));
+  await check(25, point("a", "up", null));
+  await check(52, point("a", "up", 7), point("a", "down", 215), point("b", "up", 50));
+  await check(55, point("a", "up", 10), point("a", "down", 215), point("b", "up", 50));
+  return true;
+};`
+	runtime, err := jsruntime.New(source, jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir()})
+	require.NoError(t, err)
+	defer runtime.Close()
+	require.NoError(t, runtime.Call("verify"))
 }

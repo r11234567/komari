@@ -344,6 +344,10 @@ func (m *Manager) load(short string) error {
 			instCancel()
 			return errors.New("Cloudflare DDNS requires the reviewed, zone-scoped compatibility package")
 		}
+		if short == legacyUnlockShort && inst.agentAdapter == nil {
+			instCancel()
+			return ErrPluginJobPackage
+		}
 	}
 	inst.prepareLegacyAdminPage()
 	m.mu.Lock()
@@ -390,6 +394,9 @@ func (m *Manager) load(short string) error {
 	}
 	if inst.legacyRPC != nil && short == legacyCloudflareShort {
 		opts.RequireLoader = inst.legacyCloudflareLoader
+	}
+	if inst.agentAdapter != nil && short == legacyUnlockShort {
+		opts.RequireLoader = inst.legacyUnlockLoader
 	}
 	if v2AgentJobs {
 		opts.RequireLoader = func(string) ([]byte, error) {
@@ -730,6 +737,12 @@ func (m *Manager) list() []Info {
 			info.Pages = append(info.Pages, models.PluginPage{
 				File: legacyUsageReportsPage, Type: models.PageTypeIframe, Visibility: models.PageVisibilityAdmin,
 				Title: map[string]string{"zh-CN": "日报与周报", "en": "Daily & Weekly Reports"},
+			})
+		}
+		if short == legacyUnlockShort && st.Enabled && inst != nil && inst.legacyRPC != nil {
+			info.Pages = append(info.Pages, models.PluginPage{
+				File: legacyUnlockPublicPage, Type: models.PageTypeIframe, Visibility: models.PageVisibilityPublic,
+				Title: map[string]string{"zh-CN": "解锁矩阵", "en": "Unlock Matrix"},
 			})
 		}
 		infos = append(infos, Info{
