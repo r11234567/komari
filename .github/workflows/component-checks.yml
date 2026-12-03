@@ -22,7 +22,7 @@ jobs:
           node-version-file: .node-version
       - name: Ownership, limits, retries, merge cancellation and archive validation
         run: bash scripts/ci/run-audit-check.sh archives bash scripts/ci/run-go-tests.sh -race ./web/upload ./web/api/admin ./internal/plugingateway
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: archive-upload-${{ github.run_id }}-${{ github.run_attempt }}
@@ -50,7 +50,7 @@ jobs:
       - name: Require committed dependency metadata
         if: ${{ !cancelled() }}
         run: bash scripts/ci/run-audit-check.sh dependency-diff git diff --exit-code -- go.mod go.sum
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: moejs-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
@@ -104,7 +104,7 @@ jobs:
         run: bash scripts/ci/run-audit-check.sh credential-dependency-diff git diff --exit-code -- go.mod go.sum
       - name: Retain complete logs, test JSON and exit codes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trusted-credentials-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -129,7 +129,7 @@ jobs:
         env:
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: lite-alerts-${{ github.run_id }}-${{ github.run_attempt }}
@@ -147,7 +147,7 @@ jobs:
         env:
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: lite-billing-${{ github.run_id }}-${{ github.run_attempt }}
@@ -186,7 +186,7 @@ jobs:
         env:
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: traffic-cycle-${{ github.run_id }}-${{ github.run_attempt }}

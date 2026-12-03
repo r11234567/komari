@@ -73,7 +73,7 @@ jobs:
             -o "komari-linux-${GOARCH}"
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-image-linux-${{ matrix.goarch }}
           path: komari-linux-${{ matrix.goarch }}
