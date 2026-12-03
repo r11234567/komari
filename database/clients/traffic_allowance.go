@@ -14,13 +14,14 @@ import (
 )
 
 func normalizeTrafficType(value string) (string, error) {
-	value = strings.ToLower(strings.TrimSpace(value))
-	switch value {
-	case "sum", "max", "min", "up", "down":
-		return value, nil
-	default:
+	if strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	rule := trafficledger.NormalizedCountingType(value)
+	if rule == "" {
 		return "", fmt.Errorf("traffic type must be one of sum, max, min, up, or down")
 	}
+	return rule, nil
 }
 
 func currentTrafficCycle(resetDay *int, now time.Time) string {
@@ -40,13 +41,9 @@ func applyClientDisplayFields(client *models.Client, now time.Time) bool {
 			changed = true
 		}
 	}
-	typeName := strings.ToLower(strings.TrimSpace(client.TrafficLimitType))
-	if _, err := normalizeTrafficType(typeName); err != nil {
-		typeName = "sum"
-	}
 	client.EffectiveTrafficLimit = client.TrafficLimit
-	client.EffectiveTrafficType = typeName
-	if client.TrafficResetAllowance > 0 {
+	client.EffectiveTrafficType = trafficledger.TrafficCountingRule(*client)
+	if client.EffectiveTrafficType != "" && client.TrafficResetAllowance > 0 {
 		if client.TrafficLimit > math.MaxInt64-client.TrafficResetAllowance {
 			client.EffectiveTrafficLimit = math.MaxInt64
 		} else {
@@ -92,5 +89,8 @@ func applyClientDisplayFieldsAndPersist(db *gorm.DB, clients []models.Client, no
 // current billing cycle without changing historical traffic measurements.
 func EffectiveTrafficLimit(client models.Client, now time.Time) (int64, string) {
 	applyClientDisplayFields(&client, now)
+	if client.EffectiveTrafficType == "" {
+		return 0, ""
+	}
 	return client.EffectiveTrafficLimit, client.EffectiveTrafficType
 }

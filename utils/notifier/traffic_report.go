@@ -30,7 +30,7 @@ type trafficReportTarget struct {
 }
 
 func (target trafficReportTarget) hasReportContent() bool {
-	return target.notification.IncludeTraffic || (target.notification.IncludeBilling && target.client.Price > 0)
+	return target.notification.IncludeTraffic || (target.notification.IncludeBilling && trafficledger.TrafficCountingRule(target.client) != "")
 }
 
 func trafficReportTargetsInClientOrder(notifications []models.TrafficReportNotification, clientList []models.Client) []trafficReportTarget {
@@ -298,13 +298,7 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 	if includeTraffic {
 		parts = append(parts, "上行 "+trafficReportBytes(usage.Up), "下行 "+trafficReportBytes(usage.Down))
 	}
-	if includeBilling && client.Price > 0 {
-		rule := strings.ToLower(strings.TrimSpace(client.TrafficLimitType))
-		switch rule {
-		case "up", "down", "sum", "min", "max":
-		default:
-			rule = "max"
-		}
+	if rule := trafficledger.TrafficCountingRule(client); includeBilling && rule != "" {
 		used := computeUsedByType(rule, usage.Up, usage.Down)
 		parts = append(parts, fmt.Sprintf("计费流量 %s（%s）", trafficReportBytes(used), rule))
 	}

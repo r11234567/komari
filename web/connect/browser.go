@@ -366,7 +366,7 @@ func browserBasicInfo(client models.Client, includePrivate, showGuestIP bool) *b
 	}
 	trafficLimitType := client.EffectiveTrafficType
 	if trafficLimitType == "" {
-		trafficLimitType = client.TrafficLimitType
+		trafficLimitType = trafficledger.TrafficCountingRule(client)
 	}
 	result := &browserv1.AgentBasicInfo{
 		CpuName:           client.CpuName,

@@ -30,7 +30,7 @@ func TestTrafficDisplayLeavesAgentCountersAndSpeedUnchanged(t *testing.T) {
 
 func TestTrafficAccountingScheduleAndUnavailableHistory(t *testing.T) {
 	day := 31
-	client := models.Client{UUID: "node", TrafficResetDay: &day, TrafficResetTime: "12:45:00", TrafficResetTimezone: "UTC-05:30", TrafficLimitType: "sum"}
+	client := models.Client{UUID: "node", TrafficResetDay: &day, TrafficResetTime: "12:45:00", TrafficResetTimezone: "UTC-05:30", TrafficLimit: 100_000_000_000, TrafficLimitType: "sum"}
 	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	report := &legacyv1.Report{Network: legacyv1.NetworkReport{TotalUp: 21_230_000_000, TotalDown: 5_000_000_000}}
 	missing := browserTrafficAccounting(client, report, nil, now)
@@ -46,6 +46,14 @@ func TestTrafficAccountingScheduleAndUnavailableHistory(t *testing.T) {
 	before := &browserv1.AgentSummary{TrafficAccounting: accounting}
 	after := &browserv1.AgentSummary{TrafficAccounting: browserTrafficAccounting(client, report, values, accounting.NextReset.AsTime())}
 	require.NotEqual(t, browserStatusVersion(before, report), browserStatusVersion(after, report), "reset must update the stream even without an Agent report")
+
+	client.TrafficLimit = 0
+	unlimited := browserTrafficAccounting(client, report, values, now)
+	require.Empty(t, unlimited.CountingType)
+	require.Zero(t, unlimited.BillableBytes)
+	require.True(t, unlimited.CycleAvailable)
+	require.Equal(t, accounting.UsedUpBytes, unlimited.UsedUpBytes)
+	require.Equal(t, accounting.UsedDownBytes, unlimited.UsedDownBytes)
 }
 
 // Exercise the real persistent calibration followed by the actual browser
@@ -60,7 +68,8 @@ func TestTrafficCalibrationReachesListDetailAndRealCounterGrowth(t *testing.T) {
 	day := start.Day()
 	db := dbcore.GetDBInstance()
 	require.NoError(t, db.Model(&models.Client{}).Where("uuid = ?", id).Updates(map[string]any{
-		"traffic_reset_day": day, "traffic_reset_time": start.Format("15:04:05"), "traffic_reset_timezone": "UTC", "traffic_limit_type": "sum",
+		"traffic_reset_day": day, "traffic_reset_time": start.Format("15:04:05"), "traffic_reset_timezone": "UTC",
+		"traffic_limit": int64(100_000_000_000), "traffic_limit_type": "sum",
 	}).Error)
 	var client models.Client
 	require.NoError(t, db.First(&client, "uuid = ?", id).Error)

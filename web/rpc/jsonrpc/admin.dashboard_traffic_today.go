@@ -17,7 +17,6 @@ type DashboardTrafficNodeBilling struct {
 	Raw               trafficledger.Usage
 	AccountingThrough time.Time
 	usage             trafficledger.Usage
-	ruleUsage         int64
 }
 
 type DashboardTrafficToday struct {
@@ -38,9 +37,9 @@ func (s DashboardTrafficToday) Node(id string) (DashboardTrafficNodeBilling, boo
 func DashboardTrafficTodayAggregate(ctx context.Context, now time.Time) (DashboardTrafficToday, error) {
 	db := dbcore.GetDBInstance()
 	var clientList []models.Client
-	// Daily billing uses the persisted price and counting rule. Do not run the
+	// Daily billing uses the persisted quota and counting rule. Do not run the
 	// node list's display preparation, which may write expired cycle allowances.
-	if err := db.WithContext(ctx).Select("uuid", "price", "traffic_limit_type").Find(&clientList).Error; err != nil {
+	if err := db.WithContext(ctx).Select("uuid", "traffic_limit", "traffic_limit_type").Find(&clientList).Error; err != nil {
 		return DashboardTrafficToday{}, err
 	}
 	return loadDashboardTrafficTodayFrom(ctx, db, clientList, now, metricstore.TelemetryEnabled())
@@ -68,17 +67,15 @@ func summarizeDashboardTrafficToday(clientList []models.Client, usage map[string
 	result := DashboardTrafficToday{Day: day, nodes: make(map[string]DashboardTrafficNodeBilling, len(clientList))}
 	for _, client := range clientList {
 		adjusted := trafficledger.ApplyAdjustment(usage[client.UUID], adjustments[client.UUID+"\x00"+day])
+		rule := trafficledger.TrafficCountingRule(client)
 		node := DashboardTrafficNodeBilling{
-			Included:  client.Price > 0,
-			Raw:       usage[client.UUID],
-			usage:     adjusted,
-			ruleUsage: trafficledger.BillableUsage(client.TrafficLimitType, adjusted.Up, adjusted.Down),
+			Included: rule != "",
+			Billable: trafficledger.BillableUsage(rule, adjusted.Up, adjusted.Down),
+			Raw:      usage[client.UUID],
+			usage:    adjusted,
 		}
-		if node.Included {
-			node.Billable = node.ruleUsage
-			result.up += adjusted.Up
-			result.down += adjusted.Down
-		}
+		result.up += adjusted.Up
+		result.down += adjusted.Down
 		result.FleetBillable += node.Billable
 		result.nodes[client.UUID] = node
 	}

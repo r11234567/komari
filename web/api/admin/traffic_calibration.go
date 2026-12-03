@@ -30,7 +30,7 @@ type trafficCalibrationRequest struct {
 func findTrafficCalibrationClient(uuid string) (models.Client, error) {
 	var client models.Client
 	err := dbcore.GetDBInstance().
-		Select("uuid", "name", "traffic_limit_type", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone", "traffic_policy_managed").
+		Select("uuid", "name", "traffic_limit", "traffic_limit_type", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone", "traffic_policy_managed").
 		Where("uuid = ?", uuid).
 		First(&client).Error
 	return client, err
@@ -67,7 +67,7 @@ func GetTrafficCalibration(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "读取流量校准信息失败："+err.Error())
 		return
 	}
-	api.RespondSuccess(c, gin.H{"available": true, "snapshot": snapshot, "counting_type": trafficledger.NormalizedCountingType(client.TrafficLimitType), "cutoff_enabled": metricstore.TelemetryEnabled()})
+	api.RespondSuccess(c, gin.H{"available": true, "snapshot": snapshot, "counting_type": trafficledger.TrafficCountingRule(client), "cutoff_enabled": metricstore.TelemetryEnabled()})
 }
 
 func UpdateTrafficCalibration(c *gin.Context) {
@@ -101,7 +101,11 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "校准说明最多 300 字")
 		return
 	}
-	countingType := trafficledger.NormalizedCountingType(client.TrafficLimitType)
+	countingType := trafficledger.TrafficCountingRule(client)
+	if request.TargetTotal != nil && countingType == "" {
+		api.RespondError(c, http.StatusConflict, "请先设置正数月度流量限额和计费规则")
+		return
+	}
 	if request.TargetTotal != nil && request.CountingType != "" && request.CountingType != countingType {
 		api.RespondError(c, http.StatusConflict, "计费口径已变化，请重新打开校准窗口")
 		return

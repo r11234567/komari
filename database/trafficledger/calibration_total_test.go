@@ -14,11 +14,11 @@ import (
 )
 
 func TestProviderTotalKeepsBillableOffsetWhenDirectionsCross(t *testing.T) {
-	for _, kind := range []string{"sum", "up", "down", "max", "min", ""} {
+	for _, kind := range []string{"sum", "up", "down", "max", "min"} {
 		t.Run(kind, func(t *testing.T) {
 			db := openCalibrationTestDB(t, "provider-total-"+kind)
 			day := 26
-			client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimitType: kind}
+			client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimit: 200_000_000_000, TrafficLimitType: kind}
 			require.NoError(t, db.Create(&client).Error)
 			now := time.Date(2026, 10, 26, 2, 0, 0, 0, time.UTC)
 			raw := Usage{Up: 60000000000, Down: 59000000000}
@@ -51,7 +51,7 @@ func TestProviderTotalKeepsBillableOffsetWhenDirectionsCross(t *testing.T) {
 func TestTotalDirectionSwitchesAndChangedCountingType(t *testing.T) {
 	db := openCalibrationTestDB(t, "provider-total-mode-switch")
 	day := 26
-	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimitType: "max"}
+	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimit: 1000, TrafficLimitType: "max"}
 	require.NoError(t, db.Create(&client).Error)
 	now := time.Date(2026, 10, 26, 2, 0, 0, 0, time.UTC)
 	raw := Usage{Up: 60, Down: 59}
@@ -79,7 +79,7 @@ func TestTotalDirectionSwitchesAndChangedCountingType(t *testing.T) {
 func TestZeroDeltaModeSwitchIsRecorded(t *testing.T) {
 	db := openCalibrationTestDB(t, "provider-total-zero")
 	day := 26
-	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimitType: "max"}
+	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimit: 1000, TrafficLimitType: "max"}
 	require.NoError(t, db.Create(&client).Error)
 	now := time.Date(2026, 10, 26, 2, 0, 0, 0, time.UTC)
 	raw := Usage{Up: 60, Down: 59}
@@ -103,7 +103,7 @@ func TestTotalCalibrationRecoversMissingHistoryWithZeroDelta(t *testing.T) {
 	db := openCalibrationTestDB(t, "provider-total-incomplete")
 	openTrafficMetricStore(t, 1)
 	day := 20
-	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficResetTime: "00:05:00", TrafficLimitType: "sum"}
+	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficResetTime: "00:05:00", TrafficLimit: 1000, TrafficLimitType: "sum"}
 	require.NoError(t, db.Create(&client).Error)
 	now := time.Date(2026, 10, 26, 2, 0, 0, 0, time.UTC)
 	setMetricUsageForTest(t, func(context.Context, string, time.Time, time.Time) (Usage, error) { return Usage{}, nil })
@@ -138,7 +138,7 @@ func TestConcurrentTotalCalibrationDoesNotDoubleOffset(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	day := 26
-	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimitType: "sum"}
+	client := models.Client{UUID: "node", Token: "token", TrafficResetDay: &day, TrafficLimit: 1000, TrafficLimitType: "sum"}
 	require.NoError(t, db.Create(&client).Error)
 	now := time.Date(2026, 10, 26, 2, 0, 0, 0, time.UTC)
 	setMetricUsageForTest(t, func(context.Context, string, time.Time, time.Time) (Usage, error) {
