@@ -1087,6 +1087,7 @@ func registerScheduledWork() {
 
 	notifier.InitTrafficReportSchedule()
 	notifier.InitPingLossNotificationSchedule()
+	notifier.InitPingLatencyNotificationSchedule()
 }
 
 const taskResultRetentionDays = 30

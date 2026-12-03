@@ -367,6 +367,12 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 			pingLoss.POST("/batch", jsonRpc.Bind("admin:upsertPingLossNotifications"))
 			pingLoss.POST("/delete", jsonRpc.Bind("admin:deletePingLossNotifications"))
 		}
+		pingLatency := notificationGroup.Group("/ping-latency")
+		{
+			pingLatency.GET("/", jsonRpc.Bind("admin:listPingLatencyNotifications"))
+			pingLatency.POST("/batch", jsonRpc.Bind("admin:upsertPingLatencyNotifications"))
+			pingLatency.POST("/delete", jsonRpc.Bind("admin:deletePingLatencyNotifications"))
+		}
 	}
 
 	// ping tasks 已迁移到 komari.admin.v1.PingTaskService；

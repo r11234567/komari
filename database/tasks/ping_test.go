@@ -64,6 +64,45 @@ func TestUpdatePingTaskOrderAcceptsEmptyBatchWithoutDatabase(t *testing.T) {
 	require.NoError(t, updatePingTaskOrder(nil, nil))
 }
 
+func TestPingLatencyRulesResetOnTaskChanges(t *testing.T) {
+	db := newPingTaskTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.PingLossNotification{}, &models.PingLatencyNotification{}))
+	task := models.PingTask{Clients: models.StringArray{"node-a", "node-b"}, Type: "icmp", Target: "old"}
+	require.NoError(t, db.Create(&task).Error)
+	now := time.Now().UTC().Truncate(time.Second)
+	baseline := 20.0
+	for _, node := range task.Clients {
+		require.NoError(t, db.Create(&models.PingLatencyNotification{
+			Client: node, TaskID: task.Id, Revision: 1, LearnSince: now.Add(-time.Hour),
+			PingLatencyState: models.PingLatencyState{
+				BaselineMS: &baseline, BaselineStatus: models.PingBaselineFrozen, AlertState: models.PingLatencyHigh,
+			},
+		}).Error)
+	}
+	task.Name = "new label"
+	require.NoError(t, editPingTasks(db, []*models.PingTask{&task}, now))
+	var rules []models.PingLatencyNotification
+	require.NoError(t, db.Find(&rules).Error)
+	require.Len(t, rules, 2)
+	require.Equal(t, uint64(1), rules[0].Revision)
+	require.Equal(t, &baseline, rules[0].BaselineMS)
+
+	task.Target = "new"
+	task.Clients = models.StringArray{"node-a"}
+	require.NoError(t, editPingTasks(db, []*models.PingTask{&task}, now))
+	require.NoError(t, db.Find(&rules).Error)
+	require.Len(t, rules, 1)
+	require.Equal(t, "node-a", rules[0].Client)
+	require.Equal(t, uint64(2), rules[0].Revision)
+	require.Nil(t, rules[0].BaselineMS)
+	require.True(t, now.Equal(rules[0].ProbeSince))
+	require.True(t, now.Equal(rules[0].LearnSince))
+
+	require.NoError(t, deletePingTaskRows(db, []uint{task.Id}))
+	require.NoError(t, db.Find(&rules).Error)
+	require.Empty(t, rules)
+}
+
 func TestDeletePingTaskRowsCleansMatchingPingLossNotifications(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open("file:delete-ping-task-cleanup?mode=memory&cache=shared&_foreign_keys=off"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
