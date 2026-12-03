@@ -586,11 +586,9 @@ func summarizeDashboardTraffic(clientList []models.Client, rows []models.Traffic
 			trafficledger.Usage{Up: row.UpBytes, Down: row.DownBytes},
 			adjustments[row.Client+"\x00"+row.Day],
 		)
-		if client.Price > 0 {
-			day.Up += usage.Up
-			day.Down += usage.Down
-			day.Billable += trafficledger.BillableUsage(client.TrafficLimitType, usage.Up, usage.Down)
-		}
+		day.Up += usage.Up
+		day.Down += usage.Down
+		day.Billable += trafficledger.BillableUsage(trafficledger.TrafficCountingRule(client), usage.Up, usage.Down)
 		seen[row.Client+"\x00"+row.Day] = struct{}{}
 	}
 
@@ -603,9 +601,9 @@ func summarizeDashboardTraffic(clientList []models.Client, rows []models.Traffic
 		if name == "" {
 			name = client.UUID
 		}
-		if node.ruleUsage > 0 {
+		if node.Billable > 0 {
 			summary.Ranking = dashboardTopTraffic(summary.Ranking, dashboardTrafficRankItem{
-				UUID: client.UUID, Name: name, Up: node.usage.Up, Down: node.usage.Down, Billable: node.ruleUsage,
+				UUID: client.UUID, Name: name, Up: node.usage.Up, Down: node.usage.Down, Billable: node.Billable,
 			}, rankingLimit)
 		}
 	}

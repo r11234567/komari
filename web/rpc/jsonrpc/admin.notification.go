@@ -49,6 +49,9 @@ func init() {
 	reg("editPingLossNotifications", adminEditPingLossNotifications, "Edit ping loss notifications")
 	reg("upsertPingLossNotifications", adminUpsertPingLossNotifications, "Create or edit ping loss notifications in a batch")
 	reg("deletePingLossNotifications", adminDeletePingLossNotifications, "Delete ping loss notifications")
+	reg("listPingLatencyNotifications", adminListPingLatencyNotifications, "List latency anomaly rules")
+	reg("upsertPingLatencyNotifications", adminUpsertPingLatencyNotifications, "Create or edit latency anomaly rules in a batch")
+	reg("deletePingLatencyNotifications", adminDeletePingLatencyNotifications, "Delete latency anomaly rules")
 }
 
 // reg 是 admin 命名空间方法的注册便捷封装。
@@ -362,14 +365,23 @@ func (p *pingLossNotificationParams) notification() (*models.PingLossNotificatio
 	if p == nil {
 		return nil, errors.New("notification is required")
 	}
-	if p.TaskIDDecimal != "" {
-		id, err := strconv.ParseUint(p.TaskIDDecimal, 10, strconv.IntSize)
-		if err != nil || id == 0 || (p.TaskId != 0 && uint64(p.TaskId) != id) {
-			return nil, errors.New("invalid or conflicting decimal ping task ID")
-		}
-		p.TaskId = uint(id)
+	taskID, err := resolvePingNotificationTaskID(p.TaskId, p.TaskIDDecimal)
+	if err != nil {
+		return nil, err
 	}
+	p.TaskId = taskID
 	return &p.PingLossNotification, nil
+}
+
+func resolvePingNotificationTaskID(taskID uint, decimal string) (uint, error) {
+	if decimal == "" {
+		return taskID, nil
+	}
+	id, err := strconv.ParseUint(decimal, 10, strconv.IntSize)
+	if err != nil || id == 0 || (taskID != 0 && uint64(taskID) != id) {
+		return 0, errors.New("invalid or conflicting decimal ping task ID")
+	}
+	return uint(id), nil
 }
 
 func bindPingLossNotifications(req *rpc.JsonRpcRequest) ([]*models.PingLossNotification, error) {

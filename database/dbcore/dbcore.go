@@ -348,6 +348,7 @@ func doInitialize() error {
 		&models.TrafficCalibrationCutoff{},
 		&models.PingTask{},
 		&models.PingLossNotification{},
+		&models.PingLatencyNotification{},
 		&models.ReturnRouteTask{},
 		&models.ReturnRouteStatus{},
 		&models.ReturnRouteEvent{},

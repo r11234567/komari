@@ -83,3 +83,14 @@ func TestCurrentTrafficUsageUsesConfiguredCountingMethod(t *testing.T) {
 		})
 	}
 }
+
+func TestCurrentTrafficUsageSkipsInactiveQuota(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC)
+	for _, client := range []models.Client{
+		{TrafficLimit: 100, TrafficLimitType: "legacy"},
+		{TrafficLimit: 100},
+		{TrafficLimitType: "max", TrafficResetAllowance: 50, TrafficResetDay: intPointer(26), TrafficResetCycle: "2026-07-26"},
+	} {
+		assert.Empty(t, currentTrafficUsage(client, 50, 60, now))
+	}
+}

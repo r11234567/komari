@@ -27,20 +27,12 @@ func existingClientCondition(clientColumn string) string {
 	return "EXISTS (SELECT 1 FROM clients WHERE clients.uuid = " + clientColumn + ")"
 }
 
-func listBillableVersions(ctx context.Context, db *gorm.DB, clients, nativeCurrencies []string) ([]models.BillingPriceVersion, error) {
+func listBillableVersions(ctx context.Context, db *gorm.DB, clients []string) ([]models.BillingPriceVersion, error) {
 	query := db.WithContext(ctx).
 		Where("price_micros > 0 AND billing_cycle_days > 0 AND currency_valid = ?", true).
 		Where(existingClientCondition("billing_price_versions.client"))
 	if len(clients) > 0 {
 		query = query.Where("client IN ?", clients)
-	}
-	if len(nativeCurrencies) > 0 {
-		canonical := CanonicalNativeCurrencies(nativeCurrencies)
-		if len(canonical) == 0 {
-			query = query.Where("1 = 0")
-		} else {
-			query = query.Where("currency IN ?", canonical)
-		}
 	}
 	var versions []models.BillingPriceVersion
 	if err := query.Order("effective_from ASC, id ASC").Find(&versions).Error; err != nil {
@@ -323,6 +315,22 @@ func addCommittedCycles(
 		addCategory(ensure(key), EntryTypeBaseAccrual, cycle.Amount)
 		servers[key][cycle.Client] = struct{}{}
 	}
+}
+
+// Filter after choosing the version for each cycle so a currency filter
+// cannot revive a superseded price in the same cycle.
+func filterCommittedCurrencies(cycles []committedCycle, currencies []string) []committedCycle {
+	if len(currencies) == 0 {
+		return cycles
+	}
+	native := stringSet(CanonicalNativeCurrencies(currencies))
+	matches := cycles[:0]
+	for _, cycle := range cycles {
+		if _, ok := native[cycle.Version.Currency]; ok {
+			matches = append(matches, cycle)
+		}
+	}
+	return matches
 }
 
 func versionActiveOnDay(version models.BillingPriceVersion, dayStart, dayEnd time.Time) bool {

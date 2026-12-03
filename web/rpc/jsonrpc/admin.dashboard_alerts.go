@@ -214,8 +214,9 @@ func buildDashboardOfflineAlerts(clientByID map[string]models.Client, now time.T
 }
 
 func buildDashboardLatencyAlerts(now time.Time) dashboardAlertSummary {
+	db := dbcore.GetDBInstance()
 	var notifications []models.PingLossNotification
-	if err := dbcore.GetDBInstance().Preload("ClientInfo").Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
+	if err := db.Preload("ClientInfo").Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
 		return dashboardAlertSummary{Error: err.Error()}
 	}
 	result := dashboardAlertSummary{}
@@ -236,6 +237,30 @@ func buildDashboardLatencyAlerts(now time.Time) dashboardAlertSummary {
 		if notification.LastNotified != nil {
 			setDashboardLatest(&result, "ping loss", notification.ClientInfo.Name, notification.Client,
 				notification.TaskId, notification.Task.Name, *notification.LastNotified)
+		}
+	}
+	var latency []models.PingLatencyNotification
+	if err := db.Preload("ClientInfo").Preload("Task").
+		Where("enable = ? AND (alert_state IN ? OR last_recovered >= ?)", true, []string{models.PingLatencyHigh, models.PingLatencyLow}, now.Add(-24*time.Hour)).
+		Find(&latency).Error; err != nil {
+		result.Error = err.Error()
+	}
+	for _, rule := range latency {
+		if rule.AlertState == models.PingLatencyNormal {
+			if rule.LastRecovered != nil && sameDashboardDay(*rule.LastRecovered, now) {
+				result.RecoveredToday++
+			}
+			continue
+		}
+		result.Current++
+		affected[rule.Client] = struct{}{}
+		title := "ping latency " + rule.AlertState
+		result.Items = append(result.Items, dashboardAlertAffectedItem{
+			Kind: "latency_loss", Title: title, NodeUUID: rule.Client, NodeName: rule.ClientInfo.Name,
+			TaskID: rule.TaskID, TaskName: rule.Task.Name, OccurredAt: rule.LastEvaluated,
+		})
+		if rule.LastNotified != nil {
+			setDashboardLatest(&result, title, rule.ClientInfo.Name, rule.Client, rule.TaskID, rule.Task.Name, *rule.LastNotified)
 		}
 	}
 	result.AffectedNodes = len(affected)

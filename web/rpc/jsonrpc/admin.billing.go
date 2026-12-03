@@ -142,6 +142,7 @@ func adminGetBillingEntries(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	}
 	result, err := billing.GetEntries(ctx, dbcore.GetDBInstance(), billing.EntryQuery{
 		Currency: params.Currency, Client: params.Client, From: params.From, To: params.To,
+		Clients: splitCSV(params.Clients), NativeCurrencies: splitCSV(params.NativeCurrencies),
 		Types: splitCSV(params.Types), Q: params.Q, Page: page, PageSize: pageSize, Now: time.Now().UTC(),
 	})
 	if err != nil {
