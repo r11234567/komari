@@ -1208,6 +1208,8 @@ func TestGetServersFiltersRegionGroupAndSearch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, byRegion.Items, 1)
 	assert.Equal(t, tw.UUID, byRegion.Items[0].Client)
+	assert.Equal(t, []string{"CA", "TW"}, byRegion.Regions)
+	assert.ElementsMatch(t, []string{"亚太", "北美"}, byRegion.Groups)
 
 	byGroup, err := GetServers(context.Background(), db, ServerQuery{Currency: "CNY", Groups: []string{"亚太"}, Now: now, Page: 1, PageSize: 10})
 	require.NoError(t, err)
@@ -1239,6 +1241,8 @@ func TestGetServersUsesManualRegionOverride(t *testing.T) {
 	require.Len(t, page.Items, 1)
 	assert.Equal(t, client.UUID, page.Items[0].Client)
 	assert.Equal(t, "🇭🇰", page.Items[0].Region)
+	assert.Equal(t, []string{"HK"}, page.Regions)
+	assert.Equal(t, []string{"__none__"}, page.Groups)
 
 	byOverride, err := GetServers(context.Background(), db, ServerQuery{Currency: "CNY", Regions: []string{"HK"}, Now: now, Page: 1, PageSize: 10})
 	require.NoError(t, err)
@@ -1355,6 +1359,72 @@ func TestGetEntriesShowsCommittedBaseInsteadOfDailyAccrual(t *testing.T) {
 	for _, row := range addons.Items {
 		assert.NotEqual(t, EntryTypeBaseAccrual, row.Type)
 	}
+}
+
+func TestPeriodDrilldownMatchesFilteredCommittedCosts(t *testing.T) {
+	ctx := context.Background()
+	db := billingTestDB(t)
+	july := beijingTime(2026, time.July, 1, 0, 0)
+	now := beijingTime(2026, time.August, 25, 12, 0)
+	saveFX(t, db, july, "7", "1.35")
+	node := saveClient(t, db, models.Client{Name: "changed currency", Price: 70, BillingCycle: 30, Currency: "CNY"})
+	other := saveClient(t, db, models.Client{Name: "different node", Price: 19, BillingCycle: 30, Currency: "USD"})
+	require.NoError(t, EnsureInitialPriceVersions(db, july))
+	require.NoError(t, CapturePriceVersion(db, node, map[string]interface{}{"price": float64(13), "currency": "USD"}, "test", beijingTime(2026, time.August, 8, 12, 0)))
+	fee, err := CreateOneTimeFeeEntry(ctx, db, TrafficResetInput{
+		Client: node.UUID, Amount: "4.50", Currency: "USD", OccurredAt: now, IdempotencyKey: "fee",
+	})
+	require.NoError(t, err)
+	_, err = VoidEntry(ctx, db, fee.ID, "refunded", "admin")
+	require.NoError(t, err)
+	_, err = CreateOneTimeFeeEntry(ctx, db, TrafficResetInput{
+		Client: other.UUID, Amount: "3.00", Currency: "USD", OccurredAt: now, IdempotencyKey: "fee",
+	})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		currency string
+		total    string
+		rows     int
+	}{
+		{currency: "CNY", total: "0.000000", rows: 0},
+		{currency: "USD", total: "13.000000", rows: 3},
+	} {
+		t.Run(tc.currency, func(t *testing.T) {
+			period, err := GetMonthly(ctx, db, PeriodQuery{
+				Currency: "USD", Clients: []string{node.UUID}, Months: []string{"2026-08"},
+				NativeCurrencies: []string{tc.currency}, Now: now,
+			})
+			require.NoError(t, err)
+			require.Len(t, period.Items, 1)
+			assert.Equal(t, tc.total, period.Items[0].Total)
+			entries, err := GetEntries(ctx, db, EntryQuery{
+				Currency: "USD", Clients: []string{node.UUID}, From: "2026-08-01", To: "2026-08-31",
+				NativeCurrencies: []string{tc.currency}, Now: now,
+			})
+			require.NoError(t, err)
+			require.Len(t, entries.Items, tc.rows)
+			var total int64
+			for _, entry := range entries.Items {
+				assert.Equal(t, node.UUID, entry.Client)
+				assert.Equal(t, tc.currency, entry.OriginalCurrency)
+				require.NotNil(t, entry.ConvertedAmount)
+				amount, err := ParseAmountMicros(*entry.ConvertedAmount)
+				require.NoError(t, err)
+				total += amount
+			}
+			assert.Equal(t, period.Items[0].Total, FormatAmountMicros(total))
+		})
+	}
+	entries, err := GetEntries(ctx, db, EntryQuery{
+		Currency: "USD", Clients: []string{node.UUID}, From: "2026-07-01", To: "2026-08-31",
+		Types: []string{EntryTypeBaseAccrual}, Now: now,
+	})
+	require.NoError(t, err)
+	require.Len(t, entries.Items, 2)
+	assert.Equal(t, "USD", entries.Items[0].OriginalCurrency)
+	assert.Equal(t, "13.000000", entries.Items[0].OriginalAmount)
+	assert.Equal(t, "CNY", entries.Items[1].OriginalCurrency)
+	assert.Equal(t, "70.000000", entries.Items[1].OriginalAmount)
 }
 
 func TestGetEntriesUsesCurrentClientNameAfterRename(t *testing.T) {

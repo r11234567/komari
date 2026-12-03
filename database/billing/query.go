@@ -3,6 +3,8 @@ package billing
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -105,6 +107,8 @@ type ServerPage struct {
 	Currency string             `json:"currency"`
 	Items    []BillingServerRow `json:"items"`
 	Page     PageInfo           `json:"pagination"`
+	Regions  []string           `json:"regions"`
+	Groups   []string           `json:"groups"`
 }
 
 type PeriodQuery struct {
@@ -131,15 +135,17 @@ type PeriodPage struct {
 }
 
 type EntryQuery struct {
-	Currency string
-	Client   string
-	From     string
-	To       string
-	Types    []string
-	Q        string
-	Page     int
-	PageSize int
-	Now      time.Time
+	Currency         string
+	Client           string
+	Clients          []string
+	From             string
+	To               string
+	Types            []string
+	NativeCurrencies []string
+	Q                string
+	Page             int
+	PageSize         int
+	Now              time.Time
 }
 
 type BillingEntryRow struct {
@@ -197,7 +203,7 @@ func GetOverview(ctx context.Context, db *gorm.DB, currency string, now time.Tim
 	}
 	result.FX = FXStatus(latest, now)
 
-	versions, err := listBillableVersions(ctx, db, nil, nil)
+	versions, err := listBillableVersions(ctx, db, nil)
 	if err != nil {
 		return result, err
 	}
@@ -358,7 +364,7 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 	if latestErr != nil && latestErr != gorm.ErrRecordNotFound {
 		return ServerPage{}, latestErr
 	}
-	billable, err := listBillableVersions(ctx, db, nil, nil)
+	billable, err := listBillableVersions(ctx, db, nil)
 	if err != nil {
 		return ServerPage{}, err
 	}
@@ -384,13 +390,23 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 	nativeSet := stringSet(CanonicalNativeCurrencies(query.NativeCurrencies))
 	regionSet := stringSet(query.Regions)
 	groupSet := stringSet(query.Groups)
+	availableRegions := map[string]struct{}{}
+	availableGroups := map[string]struct{}{}
 	search := strings.ToLower(strings.TrimSpace(query.Search))
 	rows := make([]BillingServerRow, 0, len(versions))
 	for _, version := range versions {
-		clientName, region, group, tags := version.ClientName, version.Region, version.Group, ""
-		if client, ok := clientByID[version.Client]; ok {
-			clientName, region, group, tags = client.Name, billingDisplayRegion(client), client.Group, client.Tags
+		client, ok := clientByID[version.Client]
+		if !ok {
+			continue
 		}
+		clientName, region, group, tags := client.Name, billingDisplayRegion(client), client.Group, client.Tags
+		regionValue := regionKey(region)
+		groupValue := strings.TrimSpace(group)
+		if groupValue == "" {
+			groupValue = "__none__"
+		}
+		availableRegions[regionValue] = struct{}{}
+		availableGroups[groupValue] = struct{}{}
 		if len(query.NativeCurrencies) > 0 {
 			if len(nativeSet) == 0 {
 				continue
@@ -404,15 +420,11 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 			}
 		}
 		if len(regionSet) > 0 {
-			if _, ok := regionSet[regionKey(region)]; !ok {
+			if _, ok := regionSet[regionValue]; !ok {
 				continue
 			}
 		}
 		if len(groupSet) > 0 {
-			groupValue := strings.TrimSpace(group)
-			if groupValue == "" {
-				groupValue = "__none__"
-			}
 			if _, ok := groupSet[groupValue]; !ok {
 				continue
 			}
@@ -420,11 +432,8 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 		if search != "" && !serverMatchesSearch(search, clientName, region, group, tags, version.Client) {
 			continue
 		}
-		if _, ok := clientByID[version.Client]; !ok {
-			continue
-		}
 		if query.ExpiryDays > 0 {
-			if version.ExpiredAt == nil || version.ExpiredAt.Before(query.Now) || version.ExpiredAt.After(query.Now.AddDate(0, 0, query.ExpiryDays)) {
+			if isLongTermExpiry(version.ExpiredAt) || !version.ExpiredAt.After(query.Now) || version.ExpiredAt.After(query.Now.AddDate(0, 0, query.ExpiryDays)) {
 				continue
 			}
 		}
@@ -496,7 +505,10 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 	})
 	total := len(rows)
 	start, end := pageBounds(total, query.Page, query.PageSize)
-	return ServerPage{Currency: currency, Items: rows[start:end], Page: pageInfo(total, query.Page, query.PageSize)}, nil
+	return ServerPage{
+		Currency: currency, Items: rows[start:end], Page: pageInfo(total, query.Page, query.PageSize),
+		Regions: slices.Sorted(maps.Keys(availableRegions)), Groups: slices.Sorted(maps.Keys(availableGroups)),
+	}, nil
 }
 
 func billingDisplayRegion(client models.Client) string {
@@ -640,7 +652,7 @@ func getPeriods(ctx context.Context, db *gorm.DB, query PeriodQuery, monthly boo
 		servers[period][item.Entry.Client] = struct{}{}
 	}
 	if includeBase {
-		versions, listErr := listBillableVersions(ctx, db, query.Clients, query.NativeCurrencies)
+		versions, listErr := listBillableVersions(ctx, db, query.Clients)
 		if listErr != nil {
 			return PeriodPage{}, listErr
 		}
@@ -660,7 +672,7 @@ func getPeriods(ctx context.Context, db *gorm.DB, query PeriodQuery, monthly boo
 		if walkErr != nil {
 			return PeriodPage{}, walkErr
 		}
-		addCommittedCycles(periods, servers, availableSet, cycles, yearSet, monthSet, monthly)
+		addCommittedCycles(periods, servers, availableSet, filterCommittedCurrencies(cycles, query.NativeCurrencies), yearSet, monthSet, monthly)
 	}
 	if monthly {
 		for _, key := range query.Months {
@@ -744,12 +756,15 @@ func GetEntries(ctx context.Context, db *gorm.DB, query EntryQuery) (EntryPage, 
 	if err != nil {
 		return EntryPage{}, err
 	}
+	if err := BackfillPriceVersionFX(db.WithContext(ctx)); err != nil {
+		return EntryPage{}, err
+	}
 	query.Page, query.PageSize = normalizePage(query.Page, query.PageSize)
-	clients := []string{}
+	clients := query.Clients
 	if query.Client != "" {
 		clients = []string{query.Client}
 	}
-	entries, snapshots, coverage, err := queryCalculatedEntries(ctx, db, query.Now, clients, query.Types, nil, query.From, query.To)
+	entries, snapshots, coverage, err := queryCalculatedEntries(ctx, db, query.Now, clients, query.Types, query.NativeCurrencies, query.From, query.To)
 	if err != nil {
 		return EntryPage{}, err
 	}
@@ -785,7 +800,7 @@ func GetEntries(ctx context.Context, db *gorm.DB, query EntryQuery) (EntryPage, 
 		includeBase = true
 	}
 	if includeBase {
-		baseRows, baseErr := committedBaseEntryRows(ctx, db, query, currency, coverage)
+		baseRows, baseErr := committedBaseEntryRows(ctx, db, query, clients, currency, coverage)
 		if baseErr != nil {
 			return EntryPage{}, baseErr
 		}
@@ -794,6 +809,9 @@ func GetEntries(ctx context.Context, db *gorm.DB, query EntryQuery) (EntryPage, 
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].OccurredAt.Equal(rows[j].OccurredAt) {
 			if rows[i].Client == rows[j].Client {
+				if rows[i].ID == rows[j].ID {
+					return rows[i].OriginalCurrency < rows[j].OriginalCurrency
+				}
 				return rows[i].ID > rows[j].ID
 			}
 			return rows[i].Client < rows[j].Client
@@ -864,12 +882,8 @@ func yearsFromEntryRange(from, to string, now time.Time) []int {
 	return years
 }
 
-func committedBaseEntryRows(ctx context.Context, db *gorm.DB, query EntryQuery, currency string, coverage *time.Time) ([]BillingEntryRow, error) {
-	clients := []string{}
-	if query.Client != "" {
-		clients = []string{query.Client}
-	}
-	versions, err := listBillableVersions(ctx, db, clients, nil)
+func committedBaseEntryRows(ctx context.Context, db *gorm.DB, query EntryQuery, clients []string, currency string, coverage *time.Time) ([]BillingEntryRow, error) {
+	versions, err := listBillableVersions(ctx, db, clients)
 	if err != nil {
 		return nil, err
 	}
@@ -892,7 +906,7 @@ func committedBaseEntryRows(ctx context.Context, db *gorm.DB, query EntryQuery, 
 	}
 	grain := entryBaseGrain(query.From, query.To, query.Client)
 	buckets := map[string]*committedBaseBucket{}
-	for _, cycle := range cycles {
+	for _, cycle := range filterCommittedCurrencies(cycles, query.NativeCurrencies) {
 		local := BeijingDay(cycle.Start)
 		day := local.Format(time.DateOnly)
 		if query.From != "" && day < query.From {
@@ -907,7 +921,7 @@ func committedBaseEntryRows(ctx context.Context, db *gorm.DB, query EntryQuery, 
 			period = local.Format("2006-01")
 			bucketDay = local.Format("2006-01") + "-01"
 		}
-		key := cycle.Client + "|" + period
+		key := cycle.Client + "|" + period + "|" + cycle.Version.Currency
 		bucket := buckets[key]
 		if bucket == nil {
 			bucket = &committedBaseBucket{
