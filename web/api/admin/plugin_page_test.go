@@ -128,6 +128,7 @@ func TestOriginalV1HTTPAdminPages(t *testing.T) {
 	t.Setenv("KOMARI_SECRET_KEY", "synthetic-scoped-dns-configuration-test")
 	for _, fixture := range []struct{ short, version, file string }{
 		{"domain-watch", "1.0.2", "admin.html"}, {"cf-ddns", "0.3.0", "admin.html"}, {"cloudflare-ddns", "1.0.1", "web/index.html"},
+		{"komari-daily-weekly-reports", "0.1.0", "reports.html"},
 	} {
 		t.Run(fixture.short, func(t *testing.T) {
 			staged, err := plugin.InstallOrStageZip(filepath.Join(directory, fixture.short+".zip"), "market fixture", fixture.short, fixture.version, "test")
@@ -162,6 +163,16 @@ func TestOriginalV1HTTPAdminPages(t *testing.T) {
 			}
 			allowed := "/api/plugin/whois?domain=not_a_domain"
 			switch fixture.short {
+			case "komari-daily-weekly-reports":
+				const base = "/api/plugins/komari-daily-weekly-reports"
+				allowed = base + "/status"
+				require.Contains(t, page.Body.String(), `id="sendToday"`)
+				status := request(http.MethodGet, allowed, "")
+				require.Equal(t, http.StatusOK, status.Code, status.Body.String())
+				job := request(http.MethodPost, base+"/action", `{"action":"preview","kind":"daily","date":"2026-10-25"}`)
+				require.Equal(t, http.StatusOK, job.Code, job.Body.String())
+				require.Contains(t, job.Body.String(), `"id":`)
+				require.Equal(t, http.StatusForbidden, request(http.MethodGet, base+"/export", "").Code)
 			case "domain-watch":
 				response := request(http.MethodGet, allowed, "")
 				require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())

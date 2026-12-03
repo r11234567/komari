@@ -725,11 +725,18 @@ func (m *Manager) list() []Info {
 			continue // mirror the theme list: skip unreadable entries
 		}
 		st := m.stateStore().get(short)
+		inst := m.instanceFor(short)
+		if short == legacyUsageReportsShort && st.Enabled && inst != nil && inst.legacyRPC != nil {
+			info.Pages = append(info.Pages, models.PluginPage{
+				File: legacyUsageReportsPage, Type: models.PageTypeIframe, Visibility: models.PageVisibilityAdmin,
+				Title: map[string]string{"zh-CN": "日报与周报", "en": "Daily & Weekly Reports"},
+			})
+		}
 		infos = append(infos, Info{
 			Plugin:            info,
 			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
 			Enabled:           st.Enabled,
-			Running:           m.instanceFor(short) != nil,
+			Running:           inst != nil,
 			LastError:         st.LastError,
 		})
 	}

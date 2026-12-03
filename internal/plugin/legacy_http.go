@@ -76,6 +76,11 @@ func reservedLegacyHTTPRoute(inst *Instance, method, pattern string) bool {
 		return legacyOpenAPIInstance(inst) && isLegacyOpenAPIPath(method, pattern)
 	case legacyAvailabilityShort:
 		return legacyAvailabilityInstance(inst) && isLegacyAvailabilityRoute(method, pattern)
+	case legacyForecastShort:
+		return inst.legacyRPC != nil && method == http.MethodGet && pattern == legacyForecastOverview
+	case legacyUsageReportsShort:
+		return inst.legacyRPC != nil && (method == http.MethodGet && pattern == legacyUsageReportsPath+"/export" ||
+			method == http.MethodPost && pattern == legacyUsageReportsPath+"/events")
 	case "ipqa-alert-report":
 		return legacyIPQAInstance(inst) && isLegacyIPQARoute(method, pattern)
 	case "mjpeg":

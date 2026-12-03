@@ -98,6 +98,24 @@ these settings in `__storageDir__/scoped-config.sealed` with the panel's
 configuration key. Enter a new token and recreate rules when migrating from the
 old account-email and Global API Key settings.
 
+**Scheduled Traffic Reports** sends daily, weekly and monthly raw upload and
+download totals. It uses the existing traffic report notification routes and
+keeps the saved schedules and templates. A saved node selection follows the
+current visible inventory.
+
+**Daily & Weekly Reports** opens from the plugin administration menu. Save the
+report configuration, then use that page to preview a historical period, send a
+report, or download the report data. Dates use the configured IANA timezone.
+To include a hidden node in an internal report, enable `includeHidden` and enter
+its ID in `nodeIds`. For optional event forwarding, send the plugin Bearer token
+to `POST /api/plugins/komari-daily-weekly-reports/events` on the panel origin.
+
+**NetForecast** reads the core daily traffic ledger and displays the verified
+billing amount when a node has a positive quota and an explicit counting rule.
+The management page provides a read-only JSON view of the same visible nodes.
+Change quota and reset policy in the node settings. The chart groups daily
+history by UTC+8 and uses the current node policy for the next reset instant.
+
 ## Migration and limits
 
 Permission-only historical approvals do not silently become package approvals.

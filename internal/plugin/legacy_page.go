@@ -23,6 +23,13 @@ type legacyPagePolicy struct {
 }
 
 var legacyAdminPages = map[string]legacyPagePolicy{
+	legacyUsageReportsShort: {
+		file: legacyUsageReportsPage, digest: "37717c28c9b6a470d19c14a8f33c5353ac6dd97c072ae035cd7f595306c94ba6",
+		httpRoutes: []string{
+			"GET " + legacyUsageReportsPath + "/status", "GET " + legacyUsageReportsPath + "/jobs",
+			"POST " + legacyUsageReportsPath + "/action",
+		},
+	},
 	"load-notification": {
 		file: "admin.html", digest: "afecccb9d930786408cdf8a023f29d634f55052fbb0f3063bc65c1c0330ce9f8",
 		methods: []string{"getState", "saveRule", "deleteRule", "importLegacy", "testRule", "getTestResult"},
@@ -79,6 +86,8 @@ func LegacyAdminPageSession(short, file string, document []byte) (uint64, string
 		return 0, "", nil, document
 	}
 	switch short {
+	case legacyUsageReportsShort:
+		document = []byte(legacyUsageReportsPageEdits.Replace(string(document)))
 	case legacyTrafficPoolShort:
 		document = []byte(legacyTrafficPoolLabels.Replace(string(document)))
 	case legacyCloudflareShort:

@@ -36,6 +36,9 @@ type ContextMeta struct {
 	UserAgent string
 	// TempShareValid 临时分享访问许可是否有效（基于 temp_key cookie 校验，由传输层填充）
 	TempShareValid bool
+	// InternalMetricNodes is an explicit entity scope for an in-process
+	// report reader, including any private nodes approved for that report.
+	InternalMetricNodes map[string]struct{}
 }
 
 // 私有类型做 key，避免外部冲突

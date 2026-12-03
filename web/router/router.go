@@ -173,6 +173,7 @@ func registerAgentRoutes(r *gin.Engine) {
 // registerAdminRoutes 管理员路由。除二进制/流类外全部经 Bind 绑定到 admin: 命名空间方法。
 func registerAdminRoutes(r *gin.Engine) func() error {
 	plugin.MountLegacyIPQAAdminRoutes(r, admin.RequireLegacyPluginOrigin)
+	plugin.MountLegacyUsageReportRoutes(r)
 	g := r.Group("/api/admin", api.RequireRole(api.RoleAdmin))
 	// dashboard 读取已迁移到 komari.admin.v1.DashboardService。admin:getDashboard*
 	// 方法仍在 /api/rpc2 上注册，供未改造的第三方主题使用，但不再有 REST 桥接路由。

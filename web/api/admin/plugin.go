@@ -83,6 +83,9 @@ func requirePluginAdministrator(c *gin.Context) bool {
 func ServePluginFile(c *gin.Context) {
 	name := strings.TrimPrefix(c.Param("filepath"), "/")
 	short := c.Param("short")
+	if plugin.ServeLegacyForecast(c, short, name, true) {
+		return
+	}
 	if plugin.HasLegacyAdminPage(short, name) && serveLegacyBridgedPage(c, short, name) {
 		return
 	}
@@ -103,15 +106,18 @@ func ServePluginFile(c *gin.Context) {
 var legacyPageBootstrap string
 
 func serveLegacyBridgedPage(c *gin.Context, short, name string) bool {
-	file, err := plugin.OpenAdminPageFile(short, name)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	const maxPage = 512 << 10
-	document, err := io.ReadAll(io.LimitReader(file, maxPage+1))
-	if err != nil || len(document) > maxPage {
-		return false
+	document := plugin.LegacyEmbeddedAdminPage(short, name)
+	if document == nil {
+		file, err := plugin.OpenAdminPageFile(short, name)
+		if err != nil {
+			return false
+		}
+		defer file.Close()
+		const maxPage = 512 << 10
+		document, err = io.ReadAll(io.LimitReader(file, maxPage+1))
+		if err != nil || len(document) > maxPage {
+			return false
+		}
 	}
 	generation, token, routes, document := plugin.LegacyAdminPageSession(short, name, document)
 	if generation == 0 {

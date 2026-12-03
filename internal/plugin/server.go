@@ -83,6 +83,9 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 		if inst.info.Short == legacyCloudflareShort && inst.legacyRPC != nil {
 			bindLegacyCloudflareConfig(vm, exports)
 		}
+		if inst.info.Short == legacyUsageReportsShort && inst.legacyRPC != nil {
+			bindLegacyReportTime(vm, exports)
+		}
 		_ = native.Function(vm, exports, "route", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			method := strings.ToUpper(strings.TrimSpace(native.String(vm, moejs.Arg(args, 0))))
 			path := native.String(vm, moejs.Arg(args, 1))
@@ -481,6 +484,19 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 		idle := time.NewTimer(host.Timeout())
 		defer idle.Stop()
 		committed := false
+		writeChunk := func(chunk []byte) {
+			if !committed {
+				state.mu.Lock()
+				headers := state.headers.Clone()
+				statusCode := state.statusCode
+				state.mu.Unlock()
+				writeSanitizedRouteHeaders(c, headers)
+				c.Status(statusCode)
+				committed = true
+			}
+			_, _ = c.Writer.Write(chunk)
+			c.Writer.Flush()
+		}
 		for {
 			select {
 			case upgrade := <-state.upgrades:
@@ -514,19 +530,7 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 				upgrade.complete(nil)
 				return
 			case chunk := <-state.chunks:
-				if !committed {
-					state.mu.Lock()
-					headers := state.headers.Clone()
-					statusCode := state.statusCode
-					state.mu.Unlock()
-					writeSanitizedRouteHeaders(c, headers)
-					c.Status(statusCode)
-					committed = true
-				}
-				_, _ = c.Writer.Write(chunk)
-				if flusher, ok := c.Writer.(http.Flusher); ok {
-					flusher.Flush()
-				}
+				writeChunk(chunk)
 				if !idle.Stop() {
 					select {
 					case <-idle.C:
@@ -535,9 +539,20 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 				}
 				idle.Reset(host.Timeout())
 			case <-state.done:
+				// end() can become ready before queued writes have reached the client.
+				for len(state.chunks) > 0 {
+					writeChunk(<-state.chunks)
+				}
 				state.seal()
 				if !committed {
 					writeFinal(0, nil)
+				} else {
+					state.mu.Lock()
+					tail := state.body.Bytes()
+					state.mu.Unlock()
+					if len(tail) > 0 {
+						writeChunk(tail)
+					}
 				}
 				return
 			case <-c.Request.Context().Done():

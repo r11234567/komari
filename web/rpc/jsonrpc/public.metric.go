@@ -687,17 +687,20 @@ func clonePublicMetricTags(tags map[string]string) map[string]string {
 	return out
 }
 
-func publicMetricEntityIDs(_ context.Context, requested []string) ([]string, *rpc.JsonRpcError) {
+func publicMetricEntityIDs(ctx context.Context, requested []string) ([]string, *rpc.JsonRpcError) {
 	allClients, err := clients.GetAllClientBasicInfo()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve client information: "+err.Error(), nil)
 	}
-	hidden := make(map[string]bool, len(allClients))
+	var internalNodes map[string]struct{}
+	if meta := rpc.MetaFromContext(ctx); meta != nil {
+		internalNodes = meta.InternalMetricNodes
+	}
 	visible := make(map[string]bool, len(allClients))
 	var allVisible []string
 	for _, client := range allClients {
-		if client.Hidden {
-			hidden[client.UUID] = true
+		_, scoped := internalNodes[client.UUID]
+		if internalNodes != nil && !scoped || internalNodes == nil && client.Hidden {
 			continue
 		}
 		visible[client.UUID] = true

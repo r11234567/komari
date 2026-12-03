@@ -53,9 +53,9 @@ var legacyRPCPackages = map[string]legacyRPCPolicy{
 		iframeOnly: true,
 	},
 	"ipqa-alert-report": {zip: legacyIPQAZIP, entry: legacyIPQAEntry},
-	"komari-daily-weekly-reports": {
+	legacyUsageReportsShort: {
 		zip: "c94d48d47fbf3e4ef3f3e1b6376ac2901e69f3961b6baef0bf524db4b425c826", entry: "ea1bae0dd85e717ba130e3fb320562ed034188e91ca793261ef61527cec7aa4d",
-		reads: []string{"common:getNodes", "common:getNodesLatestStatus", "public:getPingMetricStats", "public:queryMetrics"},
+		reads: []string{"public:getPingMetricStats", "public:queryMetrics"},
 	},
 	legacyTrafficPoolShort: {
 		zip: "7db46fe2637819b583b8fc8f876502dc823f398711363eb31e37c978f3a99077", entry: "0921a0351ca487d636a9b080c26d09a8d7263af0554fefe66c3a659778139a51",
@@ -68,6 +68,9 @@ var legacyRPCPackages = map[string]legacyRPCPolicy{
 	"mjpeg": {
 		zip: "94b6cb3952da82ed91dfec4781332c57bb19d3937b936a725a483aa17a4180d1", entry: "18fb77044233638e70382f6bb244a2543e7a03a216211da3d61e6093f6d9e0ba",
 		reads: []string{"common:getNodes", "common:getNodesLatestStatus", "common:getPublicInfo"},
+	},
+	legacyForecastShort: {
+		zip: "3d7a8d1227036ddd9d6b2171abcb9576bfb1e4ba1404ad386a8d5eaeca879b04", entry: "558f152a27b738ac12fcb14a41f509cd7c81dc568e80cbaa4177d14a66f8dea7",
 	},
 	"traffic-report": {
 		zip: "8c8ff265cdfcb005f5e90e9aaa58c142b17f1cc919a498b297c1286f8aa1c4d7", entry: "dbf43cb912e25fe0c12dea30b4cc1c2d077da2522dee019e3479a6c7b886873c",
@@ -101,6 +104,18 @@ func matchLegacyRPCPolicy(short, digest string, script []byte) *legacyRPCPolicy 
 
 func (p *legacyRPCPolicy) entrySource(short string, script []byte) string {
 	source := string(script)
+	if p != nil && short == "traffic-report" {
+		return legacyTrafficReportSource(source)
+	}
+	if p != nil && short == legacyUsageReportsShort {
+		return legacyUsageReportsSource(source)
+	}
+	if p != nil && short == "cf-ddns" {
+		return legacyCFDDNSEntryEdits.Replace(source)
+	}
+	if p != nil && p.loadRules {
+		return legacyLoadNotificationSource(source)
+	}
 	if p != nil && short == "api" {
 		// The upstream bundle defaults the rule to max even without a quota.
 		// Keep the old field name and report the validated value from the host.
@@ -111,6 +126,9 @@ func (p *legacyRPCPolicy) entrySource(short string, script []byte) string {
 	}
 	if p != nil && short == legacyCloudflareShort {
 		return legacyCloudflareEntryEdits.Replace(source)
+	}
+	if p != nil && short == legacyForecastShort {
+		return legacyForecastSource(source)
 	}
 	if p != nil && p.presence {
 		return strings.Replace(source,
@@ -165,6 +183,9 @@ func (p *legacyRPCPolicy) call(ctx context.Context, inst *Instance, method strin
 	}
 	request := rpc.NewRequest(nil, method, params)
 	switch {
+	case inst.info.Short == legacyForecastShort && method == "compat:forecastNodes":
+		result, err := legacyForecastInventory(ctx)
+		return true, result, err
 	case inst.info.Short == legacyTrafficPoolShort && method == "compat:trafficPoolCycle":
 		result, err := legacyTrafficPoolCycle(ctx, request)
 		return true, result, err
@@ -176,6 +197,9 @@ func (p *legacyRPCPolicy) call(ctx context.Context, inst *Instance, method strin
 		return true, ids, nil
 	case p.ddnsNodes && method == "common:getNodes":
 		result, err := legacyDDNSNodes(request)
+		return true, result, err
+	case inst.info.Short == legacyUsageReportsShort && (method == "common:getNodes" || method == "common:getNodesLatestStatus"):
+		result, err := legacyReportNodeRead(ctx, method)
 		return true, result, err
 	case inst.info.Short == legacyCloudflareShort && method == "admin:listClients":
 		result, err := legacyCloudflareClients(request)
@@ -190,6 +214,16 @@ func (p *legacyRPCPolicy) call(ctx context.Context, inst *Instance, method strin
 			return true, nil, rpc.MakeError(rpc.InvalidParams, "plugin query parameters exceed the limit", nil)
 		}
 		meta := &rpc.ContextMeta{Permission: rpc.RoleGuest, Principal: principal, RemoteIP: "plugin:" + inst.info.Short}
+		if inst.info.Short == legacyUsageReportsShort {
+			nodes, scopeErr := legacyReportNodes(ctx)
+			if scopeErr != nil {
+				return true, nil, scopeErr
+			}
+			meta.InternalMetricNodes = make(map[string]struct{}, len(nodes))
+			for _, node := range nodes {
+				meta.InternalMetricNodes[node.UUID] = struct{}{}
+			}
+		}
 		response := rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), nil, method, params)
 		return true, response.Result, response.Error
 	case p.clients && method == "admin:listClients":

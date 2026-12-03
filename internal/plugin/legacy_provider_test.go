@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"archive/zip"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,6 +38,161 @@ func readProviderFixture(t *testing.T, short string) *zip.ReadCloser {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = archive.Close() })
 	return archive
+}
+
+func TestOriginalV1LoadNotificationRetainsAlertAcrossMissingSamples(t *testing.T) {
+	const short = "load-notification"
+	archive := readProviderFixture(t, short)
+	entry, err := archive.Open("script.js")
+	require.NoError(t, err)
+	data, err := io.ReadAll(entry)
+	require.NoError(t, err)
+	require.NoError(t, entry.Close())
+	policy := legacyRPCPackages[short]
+	require.Equal(t, policy.entry, scriptSHA256(data))
+	source := strings.ReplaceAll(policy.entrySource(short, data), "import_plugin_sdk.server", "fixtureServer")
+	const marker = `  (0, import_plugin_sdk.definePlugin)({`
+	require.Contains(t, source, marker)
+	source = strings.Replace(source, marker, `  let sample = 92;
+  const delivered = [];
+  const callbacks = {};
+  const fixtureServer = {
+    async getConfig() { return {}; },
+    registerRPC(method, callback) { callbacks[method] = callback; },
+    cron() {},
+    async call(method, params) {
+      if (method === "common:getNodes") return { visible: { uuid: "visible", name: "Test Node" } };
+      if (method === "admin:listMetricDefinitions") return [{ name: "cpu.usage", type: "gauge", unit: "%" }];
+      if (method === "admin:dbQuery") return {
+        columns: ["id", "name", "clients", "metric", "threshold", "ratio", "interval", "last_notified"],
+        rows: [[42, "Migrated rule", ["visible"], "cpu", 80, 0.8, 5, ""]], row_count: 1,
+      };
+      if (method === "public:queryMetrics") return { series: sample === null ? [] : [{ entity_id: "visible", points: [{ count: 3, value: sample }] }] };
+      if (method === "admin:sendNotification") { delivered.push(params.event); return null; }
+      throw Error("unexpected test RPC " + method);
+    },
+  };
+  globalThis.verify = async function () {
+    await globalThis.load();
+    const prefix = "plugin:load-notification:";
+    const result = callbacks[prefix+"importLegacy"]();
+    if (result.imported !== 1 || callbacks[prefix+"importLegacy"]().skipped !== 1) throw Error("legacy import did not deduplicate");
+    const rule = state.rules[0];
+    const test = await queryRule(rule, await loadNodes(), new Date());
+    if (test.triggeredNodes[0] !== "visible") throw Error("rule test did not trigger");
+    await evaluateDueRules();
+    if (delivered.length !== 1 || rule.lastState !== "triggered") throw Error("alert did not trigger");
+    rule.lastRunAt = undefined;
+    await evaluateDueRules();
+    if (delivered.length !== 1) throw Error("alert repeated during cooldown");
+    sample = null;
+    rule.lastRunAt = undefined;
+    await evaluateDueRules();
+    if (delivered.length !== 1 || rule.lastState !== "triggered") throw Error("loss of samples triggered recovery");
+    sample = 5;
+    rule.lastRunAt = undefined;
+    await evaluateDueRules();
+    if (delivered.length !== 2 || rule.lastState !== "normal" || delivered[1].emoji !== "✅") throw Error("confirmed recovery did not notify");
+    return true;
+  };
+`+marker, 1)
+	runtime, err := jsruntime.New(source, jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir(), Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer runtime.Close()
+	require.NoError(t, runtime.Call("verify"))
+}
+
+func TestOriginalV1CFDDNSWritesOnlyMatchingRecordsOnThreeProviders(t *testing.T) {
+	const short = "cf-ddns"
+	archive := readProviderFixture(t, short)
+	entry, err := archive.Open("script.js")
+	require.NoError(t, err)
+	data, err := io.ReadAll(entry)
+	require.NoError(t, err)
+	require.NoError(t, entry.Close())
+	policy := legacyRPCPackages[short]
+	require.Equal(t, policy.entry, scriptSHA256(data))
+	source := policy.entrySource(short, data)
+	const marker = `  (0, import_plugin_sdk.definePlugin)({`
+	require.Contains(t, source, marker)
+	source = strings.Replace(source, marker, `  globalThis.verify = async function () {
+    const cf = await syncCloudflareRecord("fixture-cf-token", { zone_id: "zone-fixture", record_name: "node.example.com", record_type: "A", ttl: 120 }, "1.1.1.1");
+    const qq = await syncDNSPodRecord({ secretId: "fixture-dnspod-id", secretKey: "fixture-dnspod-secret" }, { domain: "example.com", subdomain: "node", type: "A", line: "default", recordId: 42, ttl: 600 }, "1.1.1.1", new Set());
+    const hw = await syncHuaweiRecord({ accessKey: "fixture-huawei-id", secretKey: "fixture-huawei-secret" }, { domain: "example.com", name: "node.example.com", type: "A", line: "default_view", recordsetId: "record-fixture", ttl: 300 }, "1.1.1.1", new Set());
+    let rejected = false;
+    try { await syncCloudflareRecord("fixture-cf-token", { zone_id: "zone-fixture", record_name: "duplicate.example.com", record_type: "A" }, "1.1.1.1"); }
+    catch (_) { rejected = true; }
+    return cf === "update" && qq.action === "update" && hw.action === "update" && rejected;
+  };
+`+marker, 1)
+	const recordID = "aabbccddeeff00112233445566778899"
+	var cfWrites, dnsWrites, hwWrites atomic.Int64
+	client := policy.httpClient(short, 4*time.Second)
+	client.Transport = pluginTestTransport(func(req *http.Request) (*http.Response, error) {
+		reply := func(body string) (*http.Response, error) { return pluginProviderFixture(req, 200, body), nil }
+		var body map[string]any
+		if req.Body != nil {
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+		}
+		auth := req.Header.Get("Authorization")
+		switch req.URL.Host {
+		case "api.cloudflare.com":
+			if auth != "Bearer fixture-cf-token" {
+				break
+			}
+			const base = "/client/v4/zones/zone-fixture/dns_records"
+			if req.Method == "GET" && req.URL.Path == base {
+				if req.URL.Query().Get("name") == "duplicate.example.com" {
+					return reply(`{"success":true,"result":[{"id":"` + recordID + `","name":"duplicate.example.com","type":"A"},{"id":"ffffffffffffffffffffffffffffffff","name":"duplicate.example.com","type":"A"}]}`)
+				}
+				return reply(`{"success":true,"result":[{"id":"ffffffffffffffffffffffffffffffff","name":"other.example.com","type":"A"},{"id":"` + recordID + `","name":"node.example.com","type":"A","content":"1.1.1.1","proxied":false,"ttl":60}]}`)
+			}
+			if req.Method == "PUT" && req.URL.Path == base+"/"+recordID && body["name"] == "node.example.com" && body["ttl"] == float64(120) {
+				cfWrites.Add(1)
+				return reply(`{"success":true,"result":{"id":"` + recordID + `"}}`)
+			}
+		case "dnspod.tencentcloudapi.com":
+			if req.Method != "POST" || req.URL.Path != "/" || !strings.HasPrefix(auth, "TC3-HMAC-SHA256 Credential=fixture-dnspod-id/") || body["RecordId"] != float64(42) || body["Domain"] != "example.com" {
+				break
+			}
+			switch req.Header.Get("X-TC-Action") {
+			case "DescribeRecord":
+				return reply(`{"Response":{"RecordInfo":{"Id":42,"SubDomain":"node","RecordType":"A","RecordLine":"default","Value":"1.1.1.2","TTL":600}}}`)
+			case "ModifyRecordFields":
+				fields, _ := json.Marshal(body["FieldList"])
+				if string(fields) == `[{"Key":"value","Value":"1.1.1.1"}]` {
+					dnsWrites.Add(1)
+					return reply(`{"Response":{"RequestId":"fixture"}}`)
+				}
+			}
+		case "dns.cn-north-4.myhuaweicloud.com":
+			if !strings.HasPrefix(auth, "SDK-HMAC-SHA256 Access=fixture-huawei-id,") {
+				break
+			}
+			switch req.Method + " " + req.URL.Path {
+			case "GET /v2/zones":
+				return reply(`{"zones":[{"id":"zone-fixture","name":"example.com."}]}`)
+			case "GET /v2.1/zones/zone-fixture/recordsets/record-fixture":
+				return reply(`{"id":"record-fixture","name":"node.example.com.","type":"A","line":"default_view","records":["1.1.1.2"],"ttl":300,"status":"ACTIVE"}`)
+			case "PUT /v2.1/zones/zone-fixture/recordsets/record-fixture":
+				records, _ := json.Marshal(body["records"])
+				if body["name"] == "node.example.com." && string(records) == `["1.1.1.1"]` {
+					hwWrites.Add(1)
+					return reply(`{"id":"record-fixture"}`)
+				}
+			}
+		}
+		return nil, fmt.Errorf("unexpected DDNS operation: %s %s%s", req.Method, req.URL.Host, req.URL.Path)
+	})
+	runtime, err := jsruntime.New(source, jsruntime.Options{NodeJS: true, BaseDir: t.TempDir(), StorageDir: t.TempDir(), HTTPClient: client, Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer runtime.Close()
+	require.NoError(t, runtime.Call("verify"))
+	require.EqualValues(t, 1, cfWrites.Load())
+	require.EqualValues(t, 1, dnsWrites.Load())
+	require.EqualValues(t, 1, hwWrites.Load())
 }
 
 func TestOriginalV1CloudflareProviderFencesZoneAndRecord(t *testing.T) {

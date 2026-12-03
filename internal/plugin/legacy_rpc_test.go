@@ -201,7 +201,8 @@ func TestLegacyLoadRuleMigrationQueriesOnlyVisibleRules(t *testing.T) {
 		"limit":    10_000,
 	}
 	policy := legacyRPCPackages["load-notification"]
-	handled, result, rpcErr := policy.call(context.Background(), nil, "admin:dbQuery", params)
+	inst := &Instance{info: models.Plugin{Short: "load-notification"}}
+	handled, result, rpcErr := policy.call(context.Background(), inst, "admin:dbQuery", params)
 	require.True(t, handled)
 	require.Nil(t, rpcErr)
 	data := result.(map[string]any)["rows"].([][]any)
@@ -209,7 +210,7 @@ func TestLegacyLoadRuleMigrationQueriesOnlyVisibleRules(t *testing.T) {
 	require.Equal(t, "shareable", data[0][1])
 	require.Equal(t, []string{visible.UUID}, data[0][2])
 	params["sql"] = "SELECT token FROM clients"
-	_, _, rpcErr = policy.call(context.Background(), nil, "admin:dbQuery", params)
+	_, _, rpcErr = policy.call(context.Background(), inst, "admin:dbQuery", params)
 	require.NotNil(t, rpcErr)
 	require.Equal(t, rpc.PermissionDenied, rpcErr.Code)
 }
