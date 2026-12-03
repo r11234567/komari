@@ -5,6 +5,13 @@ plugins and plugin data, TLS files, notification data, and supported site assets
 Files outside the application layout remain available in the original ZIP.
 Restored regular files are non-executable.
 
+On a version change, Komari saves a rollback archive in `./backup`
+(`/app/backup` in Docker). Once the new `upgrade-YYYYMMDD-HHMMSS.zip` is saved,
+Komari removes older automatic upgrade archives and keeps the new one, which
+contains the data from before the version change. A failed backup leaves the
+existing archives in place. Manual and pre-restore backups are kept separately
+and are unaffected by this cleanup.
+
 After a restore, review and approve plugins before enabling them. The archive
 does not restore plugin approvals, installation receipts, or pending plugin
 installation transactions. Plugin data is preserved, so upload the original
