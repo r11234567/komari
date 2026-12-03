@@ -38,6 +38,9 @@ func TestUsageAlertDeliveredOnceThroughJavascript(t *testing.T) {
 	require.NoError(t, err)
 	defer closeEvidence(context.Background())
 	require.NoError(t, javascript.Register())
+	t.Cleanup(func() {
+		require.NoError(t, messageSender.UnregisterNotificationChannel(javascript.ChannelID))
+	})
 	script := "function sendMessage(){throw Error('wrong callback')} function sendEvent(e){if(e.kind!=='traffic_usage')throw Error('wrong route');let fs=require('fs');if(fs.existsSync('receipt'))fs.writeFileSync('duplicate','yes');fs.writeFileSync('receipt',e.message);return true}"
 	raw, err := json.Marshal(map[string]string{"script": script})
 	require.NoError(t, err)

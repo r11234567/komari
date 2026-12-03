@@ -39,6 +39,8 @@ jobs:
           gcc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -tags metric_legacy_fixture -count=1 -timeout=8m ./pkg/metric ./web/rpc/jsonrpc ./web/backup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -timeout=3m ./web/connect -run '^TestUsageAlertDeliveredOnceThroughJavascript$'
   core:
     needs: frontend
     name: Go tests, formatting and release policy
