@@ -291,8 +291,15 @@ func maintainWithDailyCalculator(ctx context.Context, db *gorm.DB, now time.Time
 	return nil
 }
 
-// BillableUsage applies the same traffic accounting rule used by limits and
-// scheduled reports. Unknown values retain the historical "max" default.
+// TrafficCountingRule returns the configured rule for a node with a monthly quota.
+func TrafficCountingRule(client models.Client) string {
+	if client.TrafficLimit <= 0 {
+		return ""
+	}
+	return NormalizedCountingType(client.TrafficLimitType)
+}
+
+// BillableUsage converts directional usage using a valid counting rule.
 func BillableUsage(kind string, up, down int64) int64 {
 	switch NormalizedCountingType(kind) {
 	case "up":
@@ -307,12 +314,9 @@ func BillableUsage(kind string, up, down int64) int64 {
 		}
 		return down
 	case "max":
-		fallthrough
+		return max(up, down)
 	default:
-		if up > down {
-			return up
-		}
-		return down
+		return 0
 	}
 }
 
@@ -321,7 +325,7 @@ func NormalizedCountingType(kind string) string {
 	case "up", "down", "sum", "min", "max":
 		return kind
 	default:
-		return "max"
+		return ""
 	}
 }
 

@@ -42,7 +42,7 @@ func adminGetClientDailyTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (a
 	}
 	db := dbcore.GetDBInstance()
 	var client models.Client
-	if err := db.WithContext(ctx).Select("uuid", "name", "traffic_limit_type").Where("uuid = ?", params.UUID).First(&client).Error; err != nil {
+	if err := db.WithContext(ctx).Select("uuid", "name", "traffic_limit", "traffic_limit_type").Where("uuid = ?", params.UUID).First(&client).Error; err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Unknown server", nil)
 	}
 	now := time.Now().UTC()
@@ -72,12 +72,13 @@ func adminGetClientDailyTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (a
 	todayKey := today.Format(time.DateOnly)
 	usageByDay[todayKey] = trafficledger.ApplyAdjustment(todayUsage, adjustments[client.UUID+"\x00"+todayKey])
 	result := make([]clientDailyTrafficPoint, 0, days)
+	rule := trafficledger.TrafficCountingRule(client)
 	for day := start; !day.After(today); day = day.AddDate(0, 0, 1) {
 		key := day.Format(time.DateOnly)
 		usage := usageByDay[key]
 		result = append(result, clientDailyTrafficPoint{
 			Day: key, Up: usage.Up, Down: usage.Down,
-			Billable: trafficledger.BillableUsage(client.TrafficLimitType, usage.Up, usage.Down),
+			Billable: trafficledger.BillableUsage(rule, usage.Up, usage.Down),
 		})
 	}
 	return map[string]any{

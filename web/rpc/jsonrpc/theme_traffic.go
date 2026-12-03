@@ -20,7 +20,10 @@ func applyThemeTrafficCompatibility(nodes []models.Client) {
 		}
 		typeName := node.EffectiveTrafficType
 		if typeName == "" {
-			typeName = node.TrafficLimitType
+			typeName = trafficledger.TrafficCountingRule(*node)
+		}
+		if typeName == "" {
+			limit = 0
 		}
 		node.TrafficLimit = limit
 		node.TrafficLimitType = typeName
