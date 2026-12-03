@@ -139,6 +139,16 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			params := callParams(vm, args)
 			promise, resolve, reject := vm.NewPromise()
 			go func() {
+				if handled, result, rpcErr := m.legacyCPUCall(inst, method, params); handled {
+					host.RunOnLoop(func(vm *moejs.Runtime) {
+						if rpcErr != nil {
+							_ = reject(engine.ObjectValue(jsRPCError(vm, rpcErr)))
+						} else {
+							_ = resolve(native.From(vm, result))
+						}
+					})
+					return
+				}
 				meta, authErr := m.authorizePluginRPC(inst, method)
 				if authErr != nil {
 					host.RunOnLoop(func(vm *moejs.Runtime) {

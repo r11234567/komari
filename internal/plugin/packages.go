@@ -34,6 +34,7 @@ const maxStoredPackages = 64
 type PackageReview struct {
 	Plugin           models.Plugin `json:"plugin"`
 	Digest           string        `json:"digest"`
+	EntrySHA256      string        `json:"entry_sha256,omitempty"`
 	Source           string        `json:"source"`
 	PermissionsHash  string        `json:"permissions_hash"`
 	CreatedAt        time.Time     `json:"created_at"`
@@ -445,6 +446,9 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || st.ApprovedPermissionsHash != approvalPermissionsHash(installed.Permissions) {
 		return false
 	}
+	if installed.APIVersion != candidate.Plugin.APIVersion || len(candidate.Plugin.AgentTasks) != 0 && candidate.Digest != st.ApprovedPackageDigest {
+		return false
+	}
 	return !permissionsExpand(installed.Permissions, candidate.Plugin.Permissions)
 }
 
@@ -634,6 +638,15 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		if IsRetiredPlugin(short, info.Short) {
 			return errors.New("legacy Passkey plugin is retired; configure native Passkey instead")
 		}
+		if err := checkPluginRuntimePolicy(info); err != nil {
+			return err
+		}
+		if len(info.AgentTasks) != 0 {
+			p.EntrySHA256, err = digestFile(filepath.Join(dir, info.Entry))
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if action == "discard" && p.CurrentDigest == digest {
 		return errors.New("cannot discard an installed package")
@@ -656,6 +669,8 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 			st := global.stateStore().get(short)
 			st.Enabled = false
 			st.ApprovedPackageDigest = ""
+			st.PluginJobPackageDigest = ""
+			st.PluginJobTargets = nil
 			if e = global.stateStore().set(short, st); e != nil {
 				return e
 			}
@@ -755,6 +770,8 @@ func activatePrepared(short, digest, prepared string, old PluginState, enabled b
 	st.Enabled = false
 	st.LastError = ""
 	st.ApprovedPackageDigest = digest
+	st.PluginJobPackageDigest = ""
+	st.PluginJobTargets = nil
 	info, e := readManifest(short)
 	if e != nil {
 		return restore(e)

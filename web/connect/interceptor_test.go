@@ -16,6 +16,7 @@ import (
 	credentialv1connect "github.com/r11234567/komari-proto/gen/go/komari/credential/v1/credentialv1connect"
 	metricsv1connect "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
 	networkv1connect "github.com/r11234567/komari-proto/gen/go/komari/network/v1/networkv1connect"
+	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 )
 
 func TestPolicyDeclaresEveryGeneratedProcedure(t *testing.T) {
@@ -163,6 +164,10 @@ func TestPolicyDeclaresEveryGeneratedProcedure(t *testing.T) {
 		"/komari.rescue.v1.RescueService/LeaseRescueSessions",
 		"/komari.rescue.v1.RescueService/ReportRescueEvent",
 		"/komari.rescue.v1.RescueService/ReportRescueStatus",
+		pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
+		pluginjobv1connect.PluginJobServiceReportPluginJobProcedure,
+		pluginjobv1connect.PluginJobServiceGetPluginJobTargetsProcedure,
+		pluginjobv1connect.PluginJobServiceSetPluginJobTargetsProcedure,
 		"/komari.enrollment.v1.EnrollmentAdminService/ListPendingEnrollments",
 		"/komari.enrollment.v1.EnrollmentAdminService/GetPendingEnrollment",
 		"/komari.enrollment.v1.EnrollmentAdminService/ApproveEnrollment",

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -92,9 +93,10 @@ var ErrNotInstalled = errors.New("plugin is not installed")
 // Info describes one installed plugin for the admin surface.
 type Info struct {
 	models.Plugin
-	Enabled   bool   `json:"enabled"`
-	Running   bool   `json:"running"`
-	LastError string `json:"last_error"`
+	SupportsAgentJobs bool   `json:"supports_agent_jobs,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	Running           bool   `json:"running"`
+	LastError         string `json:"last_error"`
 }
 
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
@@ -120,6 +122,7 @@ type Manager struct {
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
 	generation           uint64
+	legacyCPU            bool
 	mu                   sync.RWMutex
 	info                 models.Plugin
 	dir                  string
@@ -296,8 +299,14 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return err
 	}
+	if info.Short != short {
+		return errors.New("plugin manifest does not match the installation directory")
+	}
 	if IsRetiredPlugin(short, info.Short) {
 		return fmt.Errorf("legacy Passkey plugin is retired; configure native Passkey instead")
+	}
+	if err := checkPluginRuntimePolicy(info); err != nil {
+		return err
 	}
 	if err := CheckKomariVersion(info.Komari); err != nil {
 		return err
@@ -306,13 +315,21 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return fmt.Errorf("read plugin entry %s: %w", info.Entry, err)
 	}
+	v2AgentJobs := info.APIVersion == 2 && slices.Contains(info.AgentTasks, cpuStealTask)
+	if v2AgentJobs {
+		digest := m.stateStore().get(short).ApprovedPackageDigest
+		review, err := readPackage(digest)
+		if err != nil || !supportsPluginJobs(short, digest) || scriptSHA256(script) != review.EntrySHA256 {
+			return ErrPluginJobPackage
+		}
+	}
 
 	logs := m.logStore(short)
 	logs.Reset()
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	inst := &Instance{generation: runtimeGeneration.Add(1), legacyCPU: legacyCPUAdapter(short, script), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()
@@ -331,10 +348,7 @@ func (m *Manager) load(short string) error {
 		BaseDir:             dir,
 		StorageDir:          storageDir,
 		NodeJS:              info.Permissions.Node,
-		AllowExec:           info.Permissions.AllowExec,
-		AllowListen:         info.Permissions.AllowListen,
 		AllowPrivateNet:     strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true"),
-		AllowAllFileAccess:  info.Permissions.AllowAllFileAccess,
 		MaxHTTPBodyBytes:    info.Permissions.MaxHTTPBodyBytes,
 		MaxChildOutputBytes: info.Permissions.MaxChildOutputBytes,
 		Timeout:             time.Duration(info.Permissions.TimeoutSeconds) * time.Second,
@@ -344,7 +358,15 @@ func (m *Manager) load(short string) error {
 			inst.host = host
 			inst.mu.Unlock()
 			m.registerServerModule(host, registry, inst)
+			if v2AgentJobs {
+				m.registerPluginV2Module(registry, inst)
+			}
 		},
+	}
+	if v2AgentJobs {
+		opts.RequireLoader = func(string) ([]byte, error) {
+			return nil, errors.New("bundle V2 Agent plugin code into the approved entry")
+		}
 	}
 	rt, err := jsruntime.New(string(script), opts)
 	if err != nil {
@@ -668,10 +690,11 @@ func (m *Manager) list() []Info {
 		}
 		st := m.stateStore().get(short)
 		infos = append(infos, Info{
-			Plugin:    info,
-			Enabled:   st.Enabled,
-			Running:   m.instanceFor(short) != nil,
-			LastError: st.LastError,
+			Plugin:            info,
+			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
+			Enabled:           st.Enabled,
+			Running:           m.instanceFor(short) != nil,
+			LastError:         st.LastError,
 		})
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Short < infos[j].Short })

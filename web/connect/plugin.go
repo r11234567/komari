@@ -138,6 +138,8 @@ func pluginInfoToProto(info pluginapp.Info) *pluginv1.Plugin {
 	}
 	permissions := info.Permissions
 	return &pluginv1.Plugin{
+		ApiVersion:              info.APIVersion,
+		SupportsAgentJobs:       info.SupportsAgentJobs,
 		ShortName:               info.Short,
 		Name:                    localizedTextToProto(info.Name),
 		Description:             localizedTextToProto(info.Description),

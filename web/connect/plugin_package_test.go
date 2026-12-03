@@ -192,7 +192,7 @@ func TestPluginPackageExistingGrantAllowsSwitchAndUpdateButNotExpansion(t *testi
 	_, err = service.DecidePluginPackage(ctx, connect.NewRequest(&pluginv1.DecidePluginPackageRequest{ShortName: "proof", Digest: next.Digest, ExpectedCurrentDigest: next.CurrentDigest, Action: "activate"}))
 	require.NoError(t, err)
 	require.Equal(t, "2", pluginapp.List()[0].Version)
-	expanded := stage("3", `{"allowExec":true}`)
+	expanded := stage("3", `{"allowRoutes":true}`)
 	require.True(t, expanded.RequiresApproval)
 	request := &pluginv1.DecidePluginPackageRequest{ShortName: "proof", Digest: expanded.Digest, ExpectedCurrentDigest: expanded.CurrentDigest, Action: "activate"}
 	_, err = service.DecidePluginPackage(ctx, connect.NewRequest(request))

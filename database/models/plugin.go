@@ -7,6 +7,8 @@ package models
 // backend passes the value through and the frontend resolves it against the
 // current locale.
 type Plugin struct {
+	APIVersion    uint32            `json:"apiVersion,omitempty"`
+	AgentTasks    []string          `json:"agentTasks,omitempty"`
 	Name          any               `json:"name"`
 	Short         string            `json:"short"` // directory name under data/plugin
 	Description   any               `json:"description"`

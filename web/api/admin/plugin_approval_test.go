@@ -69,7 +69,7 @@ func TestPluginDirectAndChunkUpdatesReuseGrantWithoutEnablingStoppedPlugin(t *te
 	require.False(t, installed.RequiresApproval)
 	require.Equal(t, "3", plugin.List()[0].Version)
 	require.False(t, plugin.List()[0].Enabled)
-	rec = uploadArchive("4", `{"allowExec":true}`)
+	rec = uploadArchive("4", `{"allowRoutes":true}`)
 	require.Contains(t, rec.Body.String(), `"requires_approval":true`)
 	require.Equal(t, "3", plugin.List()[0].Version)
 }

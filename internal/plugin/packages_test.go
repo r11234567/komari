@@ -168,7 +168,7 @@ func TestPackageUpdateExpansionRevocationAndFirstInstallStillRequire2FA(t *testi
 	rows, err := ListPackages()
 	require.NoError(t, err)
 	decideFixture(t, rows[0], "activate")
-	expanded, err := InstallOrStageZip(archive(`{"allowExec":true}`, "2"), "upload", "", "", "human")
+	expanded, err := InstallOrStageZip(archive(`{"allowRoutes":true}`, "2"), "upload", "", "", "human")
 	require.NoError(t, err)
 	require.True(t, expanded.RequiresApproval)
 	require.Equal(t, first.Digest, receiptDigest("review"))

@@ -23,6 +23,9 @@ type PluginState struct {
 	LastError               string    `json:"last_error"`
 	UpdatedAt               time.Time `json:"updated_at"`
 	ApprovedPackageDigest   string    `json:"approved_package_digest,omitempty"`
+	PluginJobPackageDigest  string    `json:"plugin_job_package_digest,omitempty"`
+	PluginJobTargets        []string  `json:"plugin_job_targets,omitempty"`
+	PluginJobTargetRevision uint64    `json:"plugin_job_target_revision,omitempty"`
 }
 
 func openState(path string) *State {

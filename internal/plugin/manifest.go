@@ -43,6 +43,21 @@ func readManifest(short string) (models.Plugin, error) {
 // validateManifest checks the fields the server relies on and fills in
 // defaults.
 func validateManifest(info *models.Plugin) error {
+	switch info.APIVersion {
+	case 0, 1:
+		if len(info.AgentTasks) != 0 {
+			return fmt.Errorf("agentTasks requires apiVersion 2")
+		}
+	case 2:
+		if len(info.AgentTasks) > 1 || (len(info.AgentTasks) == 1 && info.AgentTasks[0] != cpuStealTask) {
+			return fmt.Errorf("unsupported V2 Agent task declaration")
+		}
+		if info.Permissions.AllowSystemRPC || info.Permissions.AllowHooks || info.Permissions.AllowHTMLInject {
+			return fmt.Errorf("V2 plugins cannot declare legacy system RPC, hooks or HTML injection")
+		}
+	default:
+		return fmt.Errorf("unsupported plugin API version %d", info.APIVersion)
+	}
 	if info.Short == "" {
 		return fmt.Errorf("plugin short is required")
 	}
