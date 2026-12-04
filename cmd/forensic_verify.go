@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
@@ -24,7 +25,7 @@ func init() {
 			if (decryptionKeyPath == "") != (recordPath == "") {
 				return errors.New("supply both --decryption-key-file and --record-output to open a verified archive")
 			}
-			key, err := base64.StdEncoding.DecodeString(receiptKey)
+			key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(receiptKey))
 			if err != nil || signatures.PublicAlgorithm(key) == 0 {
 				return errors.New("supply a base64 receipt public key")
 			}
@@ -38,7 +39,7 @@ func init() {
 				return err
 			}
 			if recordPath != "" {
-				if err := openVerifiedForensicRecord(decryptionKeyPath, recordPath, envelope); err != nil {
+				if err := openVerifiedForensicRecord(decryptionKeyPath, recordPath, header.Version, envelope); err != nil {
 					return err
 				}
 			}
@@ -104,7 +105,7 @@ func writeNewForensicKey(dir *os.Root, name string, key []byte) error {
 	return nil
 }
 
-func openVerifiedForensicRecord(keyPath, recordPath string, envelope []byte) error {
+func openVerifiedForensicRecord(keyPath, recordPath string, version byte, envelope []byte) error {
 	file, err := os.Open(keyPath)
 	if err != nil {
 		return err
@@ -120,7 +121,7 @@ func openVerifiedForensicRecord(keyPath, recordPath string, envelope []byte) err
 	if err != nil || len(key) != keySize {
 		return diagnostics.ErrKey
 	}
-	_, record, err := diagnostics.Open(key, envelope)
+	record, err := decryptVerifiedRecord(version, key, envelope)
 	if err != nil {
 		return err
 	}
@@ -134,4 +135,18 @@ func openVerifiedForensicRecord(keyPath, recordPath string, envelope []byte) err
 		return errors.Join(err, os.Remove(recordPath))
 	}
 	return nil
+}
+
+// version comes from the receipt-verified bundle.
+func decryptVerifiedRecord(version byte, key, envelope []byte) ([]byte, error) {
+	switch version {
+	case diagnostics.Version:
+		_, record, err := diagnostics.OpenV1(key, envelope)
+		return record, err
+	case diagnostics.PostQuantumVersion:
+		_, record, err := diagnostics.OpenV2(key, envelope)
+		return record, err
+	default:
+		return nil, diagnostics.ErrEnvelope
+	}
 }

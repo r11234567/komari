@@ -44,7 +44,19 @@ func agentProcedure(path string, policies map[string]procedurePolicy) bool {
 func AgentPlane(handler http.Handler) http.Handler {
 	policies := newPolicyInterceptor().policies
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		isTransfer := strings.HasPrefix(r.URL.Path, "/api/clients/transfer/")
+		if r.Method == http.MethodOptions {
+			http.NotFound(w, r)
+			return
+		}
+		for name := range r.Header {
+			if strings.EqualFold(name, "Origin") {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		transferID, transfer := strings.CutPrefix(r.URL.Path, "/api/clients/transfer/")
+		isTransfer := transfer && transferID != "" && !strings.Contains(transferID, "/") &&
+			(r.Method == http.MethodGet || r.Method == http.MethodPost)
 		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.CurveID != tls.X25519MLKEM768 ||
 			r.TLS.NegotiatedProtocol != "h2" || r.TLS.DidResume || (!isTransfer && r.URL.Path != "/ping" && !agentProcedure(r.URL.Path, policies)) {
 			http.NotFound(w, r)
@@ -56,7 +68,7 @@ func AgentPlane(handler http.Handler) http.Handler {
 		for name := range r.Header {
 			if strings.HasPrefix(strings.ToLower(name), "x-forwarded-") ||
 				strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, "X-Real-IP") {
-				r.Header.Del(name)
+				delete(r.Header, name)
 			}
 		}
 		handler.ServeHTTP(w, r)

@@ -32,6 +32,7 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -274,6 +275,8 @@ func pendingEnrollmentToProto(attempt enrollment.Attempt) *enrollmentv1.PendingE
 		UserCode:            attempt.UserCode,
 		State:               enrollmentStateToProto(attempt.State),
 		AgentKeyFingerprint: attempt.KeyFingerprint(),
+		AgentKeyAlgorithm:   securityv1.SignatureAlgorithm(attempt.KeyAlgorithm),
+		RequestedAgentId:    attempt.RequestedClient,
 		RemoteIp:            attempt.RemoteIP,
 		AgentId:             attempt.Client,
 		CreatedAt:           timestamppb.New(attempt.CreatedAt),

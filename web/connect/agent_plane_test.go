@@ -111,6 +111,14 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	require.Contains(t, begun.Msg.GetVerificationUriComplete(), "https://panel.example/bind?")
+	pending, err := enrollment.GetByUserCode(begun.Msg.GetUserCode())
+	require.NoError(t, err)
+	candidates, err := enrollment.Candidates(pending)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	view := pendingEnrollmentToProto(pending)
+	require.Equal(t, node, view.GetRequestedAgentId())
+	require.Equal(t, signatures.MLDSA65, view.GetAgentKeyAlgorithm())
 	_, err = enrollment.Approve(begun.Msg.GetUserCode(), otherNode, "test-admin", false)
 	require.ErrorContains(t, err, "originally enrolled")
 	_, err = enrollment.Approve(begun.Msg.GetUserCode(), node, "test-admin", false)
@@ -330,6 +338,45 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	require.Error(t, heartbeats.Err())
 	revokedJWT := pqTestJWT(t, node, identity.GetAccessToken(), server.URL+reportPath, public, private, payload)
 	require.Equal(t, http.StatusUnauthorized, request(server.URL, reportPath, "application/json", payload, revokedJWT).StatusCode)
+}
+
+func TestPostQuantumListenerFiltersBrowserAndTransferRequests(t *testing.T) {
+	cfg, ca := pqAgentTestCertificate(t)
+	server := httptest.NewUnstartedServer(AgentPlane(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !onAgentPlane(r.Context()) {
+			t.Error("Agent request reached handler without a transport binding")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	server.TLS, server.EnableHTTP2 = cfg, true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client, err := agenttransport.NewClient(nil, server.URL, ca)
+	require.NoError(t, err)
+	t.Cleanup(client.CloseIdleConnections)
+	for _, tc := range []struct {
+		method, path string
+		origin       bool
+		status       int
+	}{
+		{http.MethodGet, "/ping", false, http.StatusNoContent},
+		{http.MethodGet, "/ping", true, http.StatusNotFound},
+		{http.MethodOptions, "/ping", false, http.StatusNotFound},
+		{http.MethodGet, "/api/clients/transfer/synthetic", false, http.StatusNoContent},
+		{http.MethodPost, "/api/clients/transfer/synthetic", false, http.StatusNoContent},
+		{http.MethodPost, "/api/clients/transfer/synthetic/extra", false, http.StatusNotFound},
+		{http.MethodPatch, "/api/clients/transfer/synthetic", false, http.StatusNotFound},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+tc.path, nil)
+		require.NoError(t, err)
+		if tc.origin {
+			req.Header.Set("Origin", "")
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, tc.status, resp.StatusCode, "%s %s", tc.method, tc.path)
+	}
 }
 
 func testPostQuantumEvidenceUpload(t *testing.T, ctx context.Context, node string, client *http.Client, origin string) {

@@ -29,7 +29,7 @@ Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和
 
    主控加载 seed-only PKCS#8 格式的 `agent-tls.key`。签发目录以 `0700` 保护，部署时仅复制服务端证书及 seed-only 私钥。
 
-3. 经独立可信渠道核对 CA 指纹并向各节点分发 `agent-ca.pem`。在 Linux 受 Host 管理的节点上，CA 必须由 root 控制且服务账号可读。主控设置以下变量。容器需发布专用 TCP 端口并挂载证书。若经过负载均衡，使用四层透传，让主控进程完成 TLS 握手。
+3. 经独立可信渠道核对 CA 指纹并向各节点分发 `agent-ca.pem`。在 Linux 受 Host 管理的节点上，CA 必须由 root 控制且服务账号可读。主控设置以下变量。容器需发布专用 TCP 端口并挂载证书所在目录。负载均衡使用四层 TCP 透传，让主控进程完成 TLS 握手。ML-DSA-65 的 DPoP 请求头可超过 8 KiB，默认按 8 KiB 限制头部的七层代理会拒绝请求。主控专用监听器允许 64 KiB 请求头。
 
    ```sh
    KOMARI_AGENT_PQ_LISTEN=0.0.0.0:25874
@@ -39,7 +39,9 @@ Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和
    KOMARI_AGENT_PQ_ALLOW_LEGACY=1
    ```
 
-4. 发布团队独立生成 ML-DSA-65 发布签名密钥。发布和 Snapshot 工作流从 `KOMARI_RELEASE_SIGNING_KEY` secret 读取 Go ML-DSA-65 私钥种子的 Base64，从 `KOMARI_RELEASE_SIGNING_KEY_ID` 和 `KOMARI_RELEASE_SIGNING_PUBLIC_JSON` 读取已审阅的公开参数。JSON 字段为 `algorithm`（`ML-DSA-65`）、`key_id` 和 `public_key`（1952 字节原始公钥的 Base64）。独立向节点分发这一公钥文件。后量子安装和更新将它通过 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 传给安装器，要求本地 OpenSSL 支持 ML-DSA。为 Agent、Host、Rescue 使用同一版本的各自签名清单。提前确认旧版本安装器和不含 ML-DSA 支持的 OpenSSL 不在新发布的引导路径中。
+4. 发布团队保留现有 Ed25519 发布密钥及其 `*.release.json` 签名，独立生成 ML-DSA-65 发布签名密钥。发布和 Snapshot 工作流从 `KOMARI_RELEASE_PQ_SIGNING_KEY` secret 读取 Go ML-DSA-65 私钥种子的 Base64，从 `KOMARI_RELEASE_PQ_SIGNING_KEY_ID` 和 `KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON` 读取公开参数。三项齐备时为同一二进制生成额外的 `*.release.pq.json`，并上传通过 preflight 核验的 `release-signing-key-pq.json`。传统节点继续读取 Ed25519 清单。后量子节点只读取相同版本的 ML-DSA-65 清单。通过独立渠道分发发布公钥文件，在后量子安装或更新时通过 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 指定。安装脚本要求启用 ML-DSA-65 的 OpenSSL 3.5 或更高版本，已经迁移的 Host 使用 Go 内置验证器下载 Rescue。
+
+证书续期时，在原 CA 下签发后替换服务端证书和私钥。主控在新握手时检查更新，最多每 5 秒读取一次。证书和私钥分批替换或文件暂时无效时继续使用上一个有效证书，并记录告警。已有 HTTP/2 连接继续运行。容器应挂载目录，使原子替换后的文件对进程可见。
 
 ## 分批切换
 
@@ -63,11 +65,13 @@ Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和
      --release-key-id "$RELEASE_KEY_ID" --release-public-key "$RELEASE_PUBLIC_KEY"
    ```
 
-4. 启动 Agent。核对原 UUID 的新上报及历史数据。重新批准 Host、特权配置和 Rescue 后，再启动并验证 Helper。分批执行直到每个要保留的节点均完成登记和报告。清除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 后重启主控，检查普通入口关闭 Agent 路由，已迁移节点能够重连。恢复备份时也应保留后量子监听与 CA，按需重新审批受影响节点。
+4. 启动 Agent。核对原 UUID 的新上报及历史数据。重新批准 Host、特权配置和 Rescue 后，再启动并验证 Helper，确认隔离模式保留专用入口的地址和端口。分批执行直到每个要保留的节点均完成登记和报告。清除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 后重启主控，检查普通入口关闭 Agent 路由，已迁移节点能够重连。启动日志会报告尚未吊销的传统登记凭据数量。恢复备份时也应保留后量子监听与 CA，按需重新审批受影响节点。
 
 ## 证据归档
 
 对新证据，`komari init-forensic-keys PRIVATE_DIRECTORY` 在权限 `0700` 的目录中生成 v2 密钥。离线保存 `forensic-recipient-v2.key`。归档主控在 `KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY` 指定回执签名文件 `forensic-receipt-v2.key`。已有 v1 归档通过 `KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY` 提供原 Ed25519 回执公钥（Base64）。读取旧信封仍需要原离线解密密钥。新版写入使用 Go 的 X-Wing HPKE、HKDF-SHA256、AES-256-GCM 和 ML-DSA-65 回执。X-Wing 的 HPKE 绑定随 IETF 草案实现，需要固定协议库和 Go 版本，验证互操作后再扩大发布。
+
+在兼容窗口内保留 `KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY`，传统入口继续写 v1，专用入口配置 v2 签名文件后写 v2。缺少 v2 签名文件仅影响 v2 写入。关闭兼容后可撤下传统签名私钥，保留旧回执公钥供管理端导出历史归档。
 
 用两个公开密钥运行 Host 的 `import-evidence`。下载全部密封分块及最后的清单，在离线主机用 `komari restore-evidence-stream` 指定 v2 回执公钥、离线接收者私钥和新输出路径。对比恢复前后的原件散列。历史 v1 归档保留原来的保护强度。
 

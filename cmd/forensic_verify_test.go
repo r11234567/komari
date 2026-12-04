@@ -26,7 +26,7 @@ func TestOpenVerifiedForensicRecord(t *testing.T) {
 	if err := os.WriteFile(keyPath, key, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := openVerifiedForensicRecord(keyPath, output, sealed); err == nil {
+	if err := openVerifiedForensicRecord(keyPath, output, diagnostics.Version, sealed); err == nil {
 		t.Fatal("accepted a readable decryption key")
 	}
 	if _, err := os.Stat(output); !os.IsNotExist(err) {
@@ -35,7 +35,7 @@ func TestOpenVerifiedForensicRecord(t *testing.T) {
 	if err := os.Chmod(keyPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := openVerifiedForensicRecord(keyPath, output, sealed); err != nil {
+	if err := openVerifiedForensicRecord(keyPath, output, diagnostics.Version, sealed); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(output)
@@ -46,7 +46,7 @@ func TestOpenVerifiedForensicRecord(t *testing.T) {
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("record bytes changed: %v", err)
 	}
-	if err := openVerifiedForensicRecord(keyPath, output, sealed); !os.IsExist(err) {
+	if err := openVerifiedForensicRecord(keyPath, output, diagnostics.Version, sealed); !os.IsExist(err) {
 		t.Fatalf("overwrote existing disclosure file: %v", err)
 	}
 }

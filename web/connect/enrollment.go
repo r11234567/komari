@@ -135,6 +135,9 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 }
 
 func (s *enrollmentService) PollEnrollment(ctx context.Context, req *connect.Request[enrollmentv1.PollEnrollmentRequest]) (*connect.Response[enrollmentv1.PollEnrollmentResponse], error) {
+	if !onAgentPlane(ctx) && !enrollment.AllowsLegacyAgentPlane() {
+		return nil, connectError(connect.CodePermissionDenied, errors.New("Agent enrollment requires the dedicated transport"))
+	}
 	attempt, issued, err := enrollment.PollWithKeyProof(req.Msg.GetDeviceCode(), req.Msg.GetKeyProof(), agentPlaneAlgorithm(ctx))
 	if errors.Is(err, enrollment.ErrSlowDown) {
 		return connect.NewResponse(&enrollmentv1.PollEnrollmentResponse{
@@ -181,12 +184,15 @@ func (s *enrollmentService) PollEnrollment(ctx context.Context, req *connect.Req
 }
 
 func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect.Request[enrollmentv1.RefreshCredentialsRequest]) (*connect.Response[enrollmentv1.RefreshCredentialsResponse], error) {
+	if !onAgentPlane(ctx) && !enrollment.AllowsLegacyAgentPlane() {
+		return nil, refreshCredentialRejected(errors.New("refresh requires the dedicated Agent transport"))
+	}
 	refreshToken := req.Msg.GetRefreshToken()
 	protocol := 1
 	requestID := "legacy:" + refreshToken
 	var expected *uint64
 	var record models.AgentCredential
-	var lookupErr, err error
+	var lookupErr error
 	version, versionErr := refreshProtocolVersion(req.Msg.GetProof())
 	if versionErr != nil {
 		return nil, connectError(connect.CodeUnauthenticated, errors.New("unsupported refresh proof protocol"))
@@ -194,14 +200,8 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 	if version == 2 {
 		protocol = 2
 		record, lookupErr = enrollment.LookupRefresh(ctx, refreshToken)
-		if lookupErr == nil {
-			requestID, expected, err = verifyRefreshV2(req.Msg.Proof, record, refreshToken)
-		}
 	} else {
 		record, lookupErr = enrollment.ValidateRefreshToken(refreshToken)
-		if lookupErr == nil {
-			err = verifyRefreshProof(req.Msg.GetProof(), record.AgentPublicKey, record.Client, refreshToken)
-		}
 	}
 	if lookupErr != nil {
 		if errors.Is(lookupErr, enrollment.ErrCredentialRejected) || errors.Is(lookupErr, gorm.ErrRecordNotFound) {
@@ -212,6 +212,12 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 	if (record.KeyAlgorithm == int32(signatures.MLDSA65)) != onAgentPlane(ctx) ||
 		(onAgentPlane(ctx) && protocol != 2) {
 		return nil, refreshCredentialRejected(errors.New("refresh credential rejected by Agent transport policy"))
+	}
+	var err error
+	if protocol == 2 {
+		requestID, expected, err = verifyRefreshV2(req.Msg.Proof, record, refreshToken)
+	} else {
+		err = verifyRefreshProof(req.Msg.GetProof(), record.AgentPublicKey, record.Client, refreshToken)
 	}
 	if err != nil {
 		return nil, connectError(connect.CodeUnauthenticated, errors.New("invalid refresh proof"))
@@ -316,11 +322,13 @@ func (s *enrollmentService) RevokeCredentials(ctx context.Context, req *connect.
 func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Request[enrollmentv1.GetTrustBundleRequest]) (*connect.Response[enrollmentv1.GetTrustBundleResponse], error) {
 	challenge := req.Msg.GetChallenge()
 	algorithm := agentPlaneAlgorithm(ctx)
+	publishLegacy := false
 	if enrollment.ControlSigningAlgorithm() == signatures.MLDSA65 && !onAgentPlane(ctx) {
 		meta := rpc.MetaFromContext(ctx)
 		if len(challenge) == 0 && meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser &&
 			meta.Principal.HasRole(rpc.RoleAdmin) && meta.SessionToken != "" {
 			algorithm = signatures.MLDSA65
+			publishLegacy = enrollment.AllowsLegacyAgentPlane()
 		} else if !enrollment.AllowsLegacyAgentPlane() {
 			return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator session is required for public signing keys"))
 		}
@@ -331,6 +339,15 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	active, keys, err := enrollment.TrustSigningState(algorithm)
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
+	}
+	accepted := []securityv1.SignatureAlgorithm{algorithm}
+	if publishLegacy {
+		_, legacy, err := enrollment.TrustSigningState(signatures.Ed25519)
+		if err != nil {
+			return nil, connectError(connect.CodeInternal, err)
+		}
+		keys = append(keys, legacy...)
+		accepted = append(accepted, signatures.Ed25519)
 	}
 	published := make([]*securityv1.PublicKey, 0, len(keys))
 	for _, key := range keys {
@@ -352,9 +369,7 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	response := &enrollmentv1.GetTrustBundleResponse{
 		SigningKeys: published,
 		Policy: &securityv1.VerificationPolicy{
-			AcceptedAlgorithms: []securityv1.SignatureAlgorithm{
-				securityv1.SignatureAlgorithm(active.Algorithm),
-			},
+			AcceptedAlgorithms: accepted,
 			// One verifying signature is sufficient today. Requiring all would
 			// break the moment a second algorithm is introduced, which is
 			// exactly when dual-signing needs to work.

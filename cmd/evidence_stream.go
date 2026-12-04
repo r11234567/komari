@@ -7,19 +7,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/r11234567/komari-proto/diagnostics"
 	"github.com/r11234567/komari-proto/signatures"
 	"github.com/spf13/cobra"
-	"io"
-	"os"
-	"path/filepath"
 )
 
 func init() {
 	var pub, key, out string
 	c := &cobra.Command{Use: "restore-evidence-stream CHUNK.tar.gz ... MANIFEST.tar.gz", Short: "Verify a complete local import and restore its bytes to a new file", Args: cobra.RangeArgs(2, 257), RunE: func(c *cobra.Command, args []string) error {
-		k, e := base64.StdEncoding.DecodeString(pub)
+		k, e := base64.StdEncoding.DecodeString(strings.TrimSpace(pub))
 		if e != nil || signatures.PublicAlgorithm(k) == 0 {
 			return diagnostics.ErrReceipt
 		}
@@ -73,7 +75,7 @@ func restoreStream(paths []string, pub []byte, private []byte, out string) error
 		if hdr.Version != first.Version || hdr.Node != first.Node || hdr.Stream != first.Stream || hdr.KeyID != first.KeyID || hdr.Sequence != uint64(i+1) {
 			return errors.New("mixed stream, duplicate or missing sequence")
 		}
-		_, b, e := diagnostics.Open(private, enc)
+		b, e := decryptVerifiedRecord(hdr.Version, private, enc)
 		if e != nil {
 			return e
 		}

@@ -87,20 +87,32 @@ type Archive struct {
 }
 
 func Open(path string, signing ed25519.PrivateKey) (*Archive, error) {
-	return open(path, signing, nil, diagnostics.Version)
+	public, err := signatures.Public(signatures.Ed25519, signing)
+	if err != nil {
+		return nil, diagnostics.ErrReceipt
+	}
+	return open(path, signing, public, nil, diagnostics.Version)
 }
 
 func OpenV2(path string, signing, legacyPublic []byte) (*Archive, error) {
-	return open(path, signing, legacyPublic, diagnostics.PostQuantumVersion)
+	public, err := signatures.Public(signatures.MLDSA65, signing)
+	if err != nil {
+		return nil, diagnostics.ErrReceipt
+	}
+	return open(path, signing, public, legacyPublic, diagnostics.PostQuantumVersion)
 }
 
-func open(path string, signing, legacyPublic []byte, version byte) (*Archive, error) {
-	algorithm := signatures.Ed25519
-	if version == diagnostics.PostQuantumVersion {
-		algorithm = signatures.MLDSA65
+// OpenReadOnly verifies historical receipts without holding signing keys.
+func OpenReadOnly(path string, pqPublic, legacyPublic []byte) (*Archive, error) {
+	if len(pqPublic) > 0 && signatures.PublicAlgorithm(pqPublic) != signatures.MLDSA65 {
+		return nil, diagnostics.ErrReceipt
 	}
-	public, err := signatures.Public(algorithm, signing)
-	if err != nil || (len(legacyPublic) > 0 && signatures.PublicAlgorithm(legacyPublic) != signatures.Ed25519) {
+	return open(path, nil, pqPublic, legacyPublic, diagnostics.PostQuantumVersion)
+}
+
+func open(path string, signing, public, legacyPublic []byte, version byte) (*Archive, error) {
+	if (len(legacyPublic) > 0 && signatures.PublicAlgorithm(legacyPublic) != signatures.Ed25519) ||
+		(len(public) == 0 && len(legacyPublic) == 0) {
 		return nil, diagnostics.ErrReceipt
 	}
 	root, err := os.OpenRoot(path)
@@ -112,7 +124,7 @@ func open(path string, signing, legacyPublic []byte, version byte) (*Archive, er
 		_ = root.Close()
 		return nil, errors.New("diagnostic archive requires a private directory")
 	}
-	return &Archive{dir: root, signing: bytes.Clone(signing), public: public, legacyPublic: bytes.Clone(legacyPublic), version: version}, nil
+	return &Archive{dir: root, signing: bytes.Clone(signing), public: bytes.Clone(public), legacyPublic: bytes.Clone(legacyPublic), version: version}, nil
 }
 
 func (a *Archive) Close() error {
@@ -124,10 +136,7 @@ func (a *Archive) Close() error {
 // same ciphertext returns exactly the original receipt.
 func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, error) {
 	header, err := diagnostics.Inspect(envelope)
-	if err != nil {
-		return diagnostics.Receipt{}, err
-	}
-	if header.Version != a.version {
+	if err != nil || header.Version != a.version || len(a.signing) == 0 {
 		return diagnostics.Receipt{}, diagnostics.ErrEnvelope
 	}
 	if header.Node != node {
@@ -176,10 +185,10 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 	}
 	defer file.Close()
 	var receipt diagnostics.Receipt
-	if a.version == diagnostics.PostQuantumVersion {
+	if header.Version == diagnostics.PostQuantumVersion {
 		receipt, err = diagnostics.SignReceiptV2(a.signing, envelope, time.Now())
 	} else {
-		receipt, err = diagnostics.SignReceipt(a.signing, envelope, time.Now())
+		receipt, err = diagnostics.SignReceipt(ed25519.PrivateKey(a.signing), envelope, time.Now())
 	}
 	if err != nil {
 		_ = file.Close()

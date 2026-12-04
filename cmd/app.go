@@ -57,6 +57,7 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	storageupdateweb "github.com/komari-monitor/komari/web/storageupdate"
 	upgradeweb "github.com/komari-monitor/komari/web/update"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 // cleanupFunc 是一个关闭阶段执行的清理函数。
@@ -846,7 +847,6 @@ func (a *App) BuildRouter() error {
 	panelEngine.Use(backup.RejectMutationsWhileRestarting())
 	panelEngine.Use(api.APIAuthenticationMiddleware())
 	panelEngine.Use(api.IdentityMiddleware())
-	publicEngine.Use(connectapi.RequireAgentPlane)
 	panelEngine.Use(connectapi.RequireAgentPlane)
 	panelRateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 	panelEngine.Use(panelRateLimiter.Middleware())
@@ -894,6 +894,17 @@ func (a *App) Run() error {
 		// Serve the same handlers so session leases, replay state and
 		// one-shot transfers are shared with the management panel.
 		a.agentServer = newAgentTLSServer(agentAddr, connectapi.AgentPlane(agentHandler), cfg)
+		if !enrollment.AllowsLegacyAgentPlane() {
+			var remaining int64
+			err := dbcore.GetDBInstance().Model(&models.AgentCredential{}).
+				Where("revoked_at IS NULL AND key_algorithm IN ?", []int32{0, int32(signatures.Ed25519)}).
+				Count(&remaining).Error
+			if err != nil {
+				logger.Warnf("agent-tls", "Could not count unmigrated Agent credentials: %v", err)
+			} else if remaining > 0 {
+				logger.Warnf("agent-tls", "Legacy Agent transport is disabled with %d unrevoked classic Agent credentials still registered. Check the migration before cutting off legacy traffic.", remaining)
+			}
+		}
 		if a.panelEngine != nil {
 			panelHandler = connectapi.WithoutAgentPlane(panelHandler)
 		}

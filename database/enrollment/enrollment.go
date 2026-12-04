@@ -808,6 +808,17 @@ type Candidate struct {
 // hosts can share a hostname, and the administrator decides either way.
 func Candidates(attempt Attempt) ([]Candidate, error) {
 	db := dbcore.GetDBInstance()
+	if attempt.RequestedClient != "" {
+		var client models.Client
+		err := db.Where("uuid = ?", attempt.RequestedClient).First(&client).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []Candidate{{ClientUUID: client.UUID, Name: client.Name, MatchReason: "existing node specified by the migration request"}}, nil
+	}
 	seen := make(map[string]bool)
 	var result []Candidate
 
