@@ -17,19 +17,22 @@ import (
 )
 
 const MaxPluginJobTargets = 128
-const pluginJobRetention = 2 * time.Minute
+const pluginJobRetention = 5 * time.Minute
+const pluginJobMaxWait = 2 * time.Minute
+const maxPendingPluginJobsPerAgent = 4
 const maxPluginJobs = 128
 
 type PluginJobQueue struct {
 	mu      sync.Mutex
 	agents  map[string]*PluginJobAgent
+	pending map[string][]*PluginJob
 	batches map[string]*pluginJobBatch
 }
 
 var PluginJobs = newPluginJobQueue()
 
 func newPluginJobQueue() *PluginJobQueue {
-	return &PluginJobQueue{agents: map[string]*PluginJobAgent{}, batches: map[string]*pluginJobBatch{}}
+	return &PluginJobQueue{agents: map[string]*PluginJobAgent{}, pending: map[string][]*PluginJob{}, batches: map[string]*pluginJobBatch{}}
 }
 
 type PluginJobAgent struct {
@@ -40,11 +43,14 @@ type PluginJobAgent struct {
 }
 
 type PluginJob struct {
-	Lease  *pluginjobv1.PluginLease
-	Ctx    context.Context
-	Done   chan struct{}
-	cancel context.CancelFunc
-	done   *pluginjobv1.ReportPluginJobRequest
+	Lease     *pluginjobv1.PluginLease
+	Ctx       context.Context
+	Done      chan struct{}
+	cancel    context.CancelFunc
+	done      *pluginjobv1.ReportPluginJobRequest
+	parent    context.Context
+	waitUntil time.Time
+	duration  time.Duration
 }
 
 type pluginJobBatch struct {
@@ -96,6 +102,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	}
 	agent := &PluginJobAgent{Request: proto.CloneOf(req), Jobs: make(chan *PluginJob, 1), Closed: make(chan struct{})}
 	q.agents[req.AgentId] = agent
+	q.dispatchNextLocked(agent, time.Now())
 	return agent, nil
 }
 
@@ -113,6 +120,72 @@ func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent) {
 		q.finishLocked(agent.active, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
 	}
 	close(agent.Closed)
+}
+
+func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time) {
+	node := agent.Request.AgentId
+	if agent.active != nil {
+		return
+	}
+	pending := q.pending[node]
+	for len(pending) > 0 {
+		job := pending[0]
+		pending[0] = nil
+		pending = pending[1:]
+		if job.done != nil {
+			continue
+		}
+		lease := job.Lease
+		if job.parent.Err() != nil {
+			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+			continue
+		}
+		if !now.Before(job.waitUntil) {
+			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED})
+			continue
+		}
+		grant := findPluginGrant(agent, lease.Grant.PluginId, lease.Grant.PackageSha256, lease.Grant.Task)
+		if grant == nil || !pluginJobStillAuthorized(lease) {
+			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
+			continue
+		}
+		deadline := now.Add(job.duration)
+		lease.Deadline = timestamppb.New(deadline)
+		lease.StreamChallenge = agent.Request.StreamChallenge
+		lease.Grant = proto.CloneOf(grant)
+		job.Ctx, job.cancel = context.WithDeadline(job.parent, deadline)
+		agent.active = job
+		agent.Jobs <- job
+		break
+	}
+	if len(pending) == 0 {
+		delete(q.pending, node)
+	} else {
+		q.pending[node] = pending
+	}
+}
+
+func (q *PluginJobQueue) prunePendingLocked(now time.Time) {
+	for node, pending := range q.pending {
+		pending = slices.DeleteFunc(pending, func(job *PluginJob) bool {
+			switch {
+			case job.done != nil:
+				return true
+			case job.parent.Err() != nil:
+				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+			case !now.Before(job.waitUntil):
+				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED})
+			default:
+				return false
+			}
+			return true
+		})
+		if len(pending) == 0 {
+			delete(q.pending, node)
+		} else {
+			q.pending[node] = pending
+		}
+	}
 }
 
 func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjobv1.PluginTask) (pluginjobv1.Availability, bool) {
@@ -146,7 +219,7 @@ func findPluginGrant(agent *PluginJobAgent, short, digest string, task pluginjob
 }
 
 func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, generation uint64, task pluginjob.Task, params []byte, targets, denied []string) (string, error) {
-	if len(targets)+len(denied) == 0 || len(targets) > MaxPluginJobTargets || len(denied) > maxLegacyCPUInventory || generation == 0 {
+	if len(targets)+len(denied) == 0 || len(targets) > MaxPluginJobTargets || len(denied) > maxLegacyInventory || generation == 0 {
 		return "", errors.New("invalid plugin job targets")
 	}
 	template := &pluginjobv1.PluginLease{}
@@ -159,6 +232,7 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 		return "", err
 	}
 	now := time.Now()
+	q.prunePendingLocked(now)
 	for id, batch := range q.batches {
 		if now.Sub(batch.created) >= pluginJobRetention {
 			delete(q.batches, id)
@@ -190,19 +264,21 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
 		}
-		if agent.active != nil {
+		if len(q.pending[node]) >= maxPendingPluginJobsPerAgent {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
 			continue
 		}
-		deadline := now.Add(task.Timeout)
-		runCtx, cancel := context.WithDeadline(ctx, deadline)
 		lease := proto.CloneOf(template)
-		lease.AgentId, lease.StreamChallenge = node, agent.Request.StreamChallenge
+		lease.AgentId = node
 		lease.JobId, lease.LeaseId = uuid.NewString(), uuid.NewString()
-		lease.Grant, lease.RuntimeGeneration, lease.Deadline = proto.CloneOf(grant), generation, timestamppb.New(deadline)
-		job := &PluginJob{Ctx: runCtx, cancel: cancel, Done: make(chan struct{}), Lease: lease}
-		agent.active, batch.jobs[node] = job, job
-		agent.Jobs <- job
+		lease.Grant, lease.RuntimeGeneration = proto.CloneOf(grant), generation
+		job := &PluginJob{
+			Done: make(chan struct{}), Lease: lease, parent: ctx,
+			waitUntil: now.Add(pluginJobMaxWait), duration: task.Timeout,
+		}
+		batch.jobs[node] = job
+		q.pending[node] = append(q.pending[node], job)
+		q.dispatchNextLocked(agent, now)
 	}
 	q.batches[batchID] = batch
 	return batchID, nil
@@ -224,7 +300,9 @@ func (q *PluginJobQueue) Finish(job *PluginJob, outcome pluginjobv1.JobOutcome) 
 func (q *PluginJobQueue) finishLocked(job *PluginJob, report *pluginjobv1.ReportPluginJobRequest) {
 	if job.done == nil {
 		job.done = report
-		job.cancel()
+		if job.cancel != nil {
+			job.cancel()
+		}
 		close(job.Done)
 	}
 }
@@ -276,6 +354,18 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 func (q *PluginJobQueue) cancelDeselected(short, digest string, targets []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for node, pending := range q.pending {
+		if slices.Contains(targets, node) {
+			continue
+		}
+		for _, job := range pending {
+			grant := job.Lease.Grant
+			if grant.PluginId == short && grant.PackageSha256 == digest {
+				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+			}
+		}
+	}
+	q.prunePendingLocked(time.Now())
 	for _, agent := range q.agents {
 		if agent.active == nil {
 			continue

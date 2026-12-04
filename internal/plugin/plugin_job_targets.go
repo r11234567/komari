@@ -19,18 +19,16 @@ func PluginJobTasks(short, digest string) []pluginjob.Task {
 	if len(short) > 64 {
 		return nil
 	}
-	if adapter := legacyCompatibility.byRelease[legacyAdapterKey{short, digest}]; adapter != nil && adapter.agent != nil {
-		tasks := make([]pluginjob.Task, 0, len(adapter.agent.tasks))
-		for _, id := range adapter.agent.tasks {
-			if task, known := pluginjob.ByID(id); known {
-				tasks = append(tasks, task)
-			}
-		}
-		return tasks
-	}
 	review, err := readPackage(digest)
 	if err != nil || review.Revoked || review.ApprovedAt == nil || review.Plugin.Short != short ||
-		review.Plugin.APIVersion != 2 || !validDigest(review.EntrySHA256) {
+		checkPluginRuntimePolicy(review.Plugin) != nil || !validDigest(review.EntrySHA256) ||
+		checkPluginEntryPolicy(review.EntrySHA256) != nil {
+		return nil
+	}
+	if review.Plugin.APIVersion < 2 {
+		if review.Plugin.Permissions.AllowSystemRPC {
+			return legacyJobTasks()
+		}
 		return nil
 	}
 	tasks, _ := manifestPluginTasks(review.Plugin.AgentTasks)

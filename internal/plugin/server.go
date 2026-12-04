@@ -78,10 +78,6 @@ import (
 func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.Registry, inst *Instance) {
 	registry.RegisterNativeModule("server", func(vm *moejs.Runtime, module *engine.Object) {
 		exports := vm.Realm().NewObject()
-		var legacyPresenceOnline moejs.Value
-		if inst.legacy != nil && inst.legacy.bindServer != nil {
-			inst.legacy.bindServer(vm, exports)
-		}
 		_ = native.Function(vm, exports, "route", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			method := strings.ToUpper(strings.TrimSpace(native.String(vm, moejs.Arg(args, 0))))
 			path := native.String(vm, moejs.Arg(args, 1))
@@ -195,18 +191,9 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.hook requires a function handler")
 			}
-			if legacyAvailabilityInstance(inst) && matcher != nil && !matcher.prefix && matcher.path == "/api/clients/v2/rpc" {
-				switch hookKind(kind) {
-				case hookWSConnect:
-					legacyPresenceOnline = fn
+			if inst.info.APIVersion < 2 && matcher != nil && !matcher.prefix && matcher.path == "/api/clients/v2/rpc" {
+				if bindLegacyPresence(host, hookKind(kind), fn) {
 					return moejs.Undefined(), nil
-				case hookWSMessage:
-					return moejs.Undefined(), nil
-				case hookWSClose:
-					if engine.IsCallable(legacyPresenceOnline) {
-						observeLegacyAvailability(host, legacyPresenceOnline, fn)
-						return moejs.Undefined(), nil
-					}
 				}
 			}
 			m.registerHook(inst.info.Short, hookKind(kind), fn, matcher)
@@ -215,9 +202,6 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 		_ = native.Function(vm, exports, "injectHTML", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			if !inst.info.Permissions.AllowHTMLInject {
 				return moejs.Undefined(), native.TypeError(vm, "server.injectHTML requires the \"HTML inject\" permission (allowHTMLInject)")
-			}
-			if inst.legacy != nil && inst.legacy.rpc.iframeOnly {
-				return moejs.Undefined(), nil
 			}
 			m.registerInject(inst.info.Short, native.String(vm, moejs.Arg(args, 0)), native.String(vm, moejs.Arg(args, 1)))
 			return moejs.Undefined(), nil
@@ -372,9 +356,6 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 	}
 	inst.handlers[key] = handler
 	inst.mu.Unlock()
-	if reservedLegacyHTTPRoute(inst, method, path) {
-		return nil // mounted on the production routers at startup
-	}
 	if slotExists {
 		return nil // gin slot from an earlier load stays; the handler slot is refreshed
 	}

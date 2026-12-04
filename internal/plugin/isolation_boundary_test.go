@@ -133,8 +133,8 @@ func TestPluginBoundaryHeadersCookiesRoutesAndLegacyPasskey(t *testing.T) {
 		"komari-plugin.json": `{"name":"Legacy","short":"Komari-Passkey","version":"1.0.0"}`,
 		"script.js":          "function load() {}",
 	})
-	if _, err := InstallZip(legacyZip); err != nil {
-		t.Fatal(err)
+	if _, err := InstallZip(legacyZip); err == nil {
+		t.Fatal("case-variant Komari-Passkey passed package admission")
 	}
 	if err := SetEnabled("Komari-Passkey", true, true); err == nil {
 		t.Fatal("case-variant Komari-Passkey was enabled")

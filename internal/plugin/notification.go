@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +62,17 @@ func (c *pluginNotificationChannel) Send(ctx context.Context, notification messa
 	if c.host == nil || c.handler.IsUndefined() {
 		return fmt.Errorf("plugin %q notification channel is closed", c.short)
 	}
+	event := notification.Event
+	if strings.EqualFold(strings.TrimSpace(event.Event), "login") || event.Kind == messageSender.KindLogin {
+		return fmt.Errorf("plugin channels cannot deliver login notifications")
+	}
+	nodes := make([]models.Client, 0, len(event.Clients))
+	for _, node := range event.Clients {
+		if !node.Hidden {
+			nodes = append(nodes, models.Client{UUID: node.UUID, Name: node.Name, Region: node.Region, Group: node.Group, Tags: node.Tags})
+		}
+	}
+	notification.Event.Clients = nodes
 	result := make(chan error, 1)
 	var once sync.Once
 	finish := func(err error) {

@@ -77,68 +77,31 @@ before, updates replace the code directory; persistent data belongs in
 Approved same-origin scripts remain trusted code. This is not a sandbox for an
 approved malicious plugin or protection from a fully compromised panel process.
 
-## Reviewed V1 packages
+## V1 packages
 
-V1 plugins can use shared runtime APIs such as notification channel
-registration without a release adapter. With an approved system RPC
-capability, `server.call` can also read site metadata and the guest monitoring
-projection on public sites. Private sites keep the shared bridge limited to
-login-page metadata. Package-specific legacy behavior uses the host adapter
-interface described in the [V1 development guide](../../development/plugin-v1-compatibility.md).
+Upload the upstream ZIP or select it in the market. Review the package and its
+requested permissions before enabling it. Updates that change permissions or
+the content of a package with selected Agent targets need fresh approval.
+Previously approved packages with system RPC also need review when moving to
+the new V1 operation table.
 
-The compatibility catalog is pinned to `komari-monitor/plugin-market` commit
-`987d3f48754461a6583d637fda2842c17fee18b0`. The original archives are verified by
-SHA-256. Some older package entry points are adapted by digest so they can use
-the panel's current data and permission APIs.
+Notification channels use the existing channel IDs. Approved system RPC calls
+can read ordinary site metadata and, on public sites, visible monitoring and
+node data. The panel mediates ordinary notifications and the original CPU
+sampling request. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
+for the current operation list.
 
-| Catalog disposition | Packages |
-| --- | --- |
-| Notification delivery | Bark Plus, Email, Gotify, ServerChan³, ServerChan Turbo, Telegram |
-| Reviewed panel features | API, Availability History, CF DDNS, Cloudflare DDNS, Domain Watch, Daily & Weekly Reports, Traffic Pool, Load Notification, MJPEG, NetForecast, Override Location, Scheduled Traffic Reports |
-| [Tasks on individually authorized Agents](../plugin-agent-tasks.md) | CPU Steal Monitor, IPQA Alert Report, Unlock Test |
-| Blocked | `admin-path`, `cloudflare-tunnel`, `github-proxy`, `komari-gfw`, `komari-otp-login`, `komari-passkey`, `onebox-bridge`, `tailscale-status` |
-| Historical patch for 1.5.0 | `fix-1-5-0-theme-404` |
+Open declared admin pages from the plugin menu. The isolated iframe can use the
+RPC methods and exact HTTP routes registered by its own plugin. Refresh that
+page after a reload, update or bridge-session expiry. Older pages that depend
+on external scripts or core admin calls may require an upstream update.
 
-The panel executes approved package code through its MoeJS runtime. Reviewed
-administration pages use an isolated iframe with a per-package bridge. The
-Linux Agent task sandbox is a separate process boundary.
-
-Open a compatible administration page from its entry in the panel. The
-isolated iframe uses the current interactive session and can call only the
-operations approved for that package version. Reload the page after updating
-or reloading the plugin. Domain Watch provides its test notification button in
-the Whois Lookup page.
-
-Traffic Pool offers **节点计费流量** for the sum of the selected nodes' current
-billable usage. Set a positive monthly quota and a counting rule on each node
-that should contribute. Raw upload, download and combined modes retain the
-pool's own accumulation and manual adjustment settings. For billed usage,
-adjust each node's accounting through the panel's traffic calibration.
-
-For Cloudflare DDNS 1.0.1, enter a Cloudflare Zone ID and an API Token limited to
-that zone with permission to read the zone and edit DNS. Save the rules in the
-plugin page and select the nodes that supply the addresses. The plugin encrypts
-these settings in `__storageDir__/scoped-config.sealed` with the panel's
-configuration key. Enter a new token and recreate rules when migrating from the
-old account-email and Global API Key settings.
-
-**Scheduled Traffic Reports** sends daily, weekly and monthly raw upload and
-download totals. It uses the existing traffic report notification routes and
-keeps the saved schedules and templates. A saved node selection follows the
-current visible inventory.
-
-**Daily & Weekly Reports** opens from the plugin administration menu. Save the
-report configuration, then use that page to preview a historical period, send a
-report, or download the report data. Dates use the configured IANA timezone.
-To include a hidden node in an internal report, enable `includeHidden` and enter
-its ID in `nodeIds`. For optional event forwarding, send the plugin Bearer token
-to `POST /api/plugins/komari-daily-weekly-reports/events` on the panel origin.
-
-**NetForecast** reads the core daily traffic ledger and displays the verified
-billing amount when a node has a positive quota and an explicit counting rule.
-The management page provides a read-only JSON view of the same visible nodes.
-Change quota and reset policy in the node settings. The chart groups daily
-history by UTC+8 and uses the current node policy for the next reset instant.
+Packages that require control of authentication, the panel path, host execution
+or unrestricted file access are blocked. The old Cloudflare DDNS package
+requires a Global API Key and is blocked. The Komari 1.5.0 theme patch is
+classified as inapplicable. The original unlock and IPQA packages cannot run
+their generic Agent commands. Use the [V2 Agent task interface](../plugin-agent-tasks.md)
+to integrate the installed typed probes with per-node authorization.
 
 ## Migration and limits
 

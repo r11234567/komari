@@ -65,6 +65,12 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 	if err := validateManifest(&info); err != nil {
 		return info, err
 	}
+	if err := checkPluginRuntimePolicy(info); err != nil {
+		return info, err
+	}
+	if err := checkArchiveEntryPolicy(r.File, info.Entry); err != nil {
+		return info, err
+	}
 	if err := CheckKomariVersion(info.Komari); err != nil {
 		return info, err
 	}

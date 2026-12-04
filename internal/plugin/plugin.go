@@ -120,10 +120,7 @@ type Manager struct {
 
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
-	legacy               *legacyAdapter
 	legacyNotifications  legacyNotificationBudget
-	legacyPageToken      string
-	legacyRegions        atomic.Pointer[legacyRegionRules]
 	generation           uint64
 	mu                   sync.RWMutex
 	info                 models.Plugin
@@ -317,12 +314,22 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return fmt.Errorf("read plugin entry %s: %w", info.Entry, err)
 	}
+	entryDigest := scriptSHA256(script)
+	if err := checkPluginEntryPolicy(entryDigest); err != nil {
+		return err
+	}
 	v2AgentJobs := info.APIVersion == 2 && len(info.AgentTasks) != 0
 	if v2AgentJobs {
 		digest := m.stateStore().get(short).ApprovedPackageDigest
 		review, err := readPackage(digest)
-		if err != nil || !supportsPluginJobs(short, digest) || scriptSHA256(script) != review.EntrySHA256 {
+		if err != nil || !supportsPluginJobs(short, digest) || entryDigest != review.EntrySHA256 {
 			return ErrPluginJobPackage
+		}
+	}
+	if info.APIVersion < 2 && info.Permissions.AllowSystemRPC {
+		digest := m.stateStore().get(short).ApprovedPackageDigest
+		if review, err := readPackage(digest); err == nil && review.ApprovedAt != nil && entryDigest != review.EntrySHA256 {
+			return errors.New("plugin entry differs from the reviewed package")
 		}
 	}
 
@@ -330,19 +337,8 @@ func (m *Manager) load(short string) error {
 	logs.Reset()
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
-	adapter, err := legacyCompatibility.match(info, m.stateStore().get(short).ApprovedPackageDigest, receiptDigest(short), script)
-	if err != nil {
-		return err
-	}
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), legacy: adapter, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
-	if adapter != nil && adapter.configureNative != nil {
-		if err := adapter.configureNative(inst); err != nil {
-			instCancel()
-			return err
-		}
-	}
-	inst.prepareLegacyAdminPage()
+	inst := &Instance{generation: runtimeGeneration.Add(1), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()
@@ -351,11 +347,6 @@ func (m *Manager) load(short string) error {
 	}
 	m.instances[short] = inst
 	m.mu.Unlock()
-	if adapter != nil && adapter.configureNative != nil {
-		_, _ = logs.Write([]byte("[plugin] loaded native compatibility adapter\n"))
-		return nil
-	}
-
 	storageDir := filepath.Join(datadir.Resolve(StorageDir), short)
 	if err := os.MkdirAll(storageDir, 0755); err != nil {
 		m.dropInstance(short, inst)
@@ -381,29 +372,12 @@ func (m *Manager) load(short string) error {
 			}
 		},
 	}
-	if adapter != nil {
-		opts.HTTPClient = adapter.rpc.httpClient(opts.Timeout)
-		if opts.HTTPClient != nil {
-			opts.AllowPrivateNet = false
-		}
-		if adapter.moduleLoader != nil {
-			opts.RequireLoader = adapter.moduleLoader(inst)
-		}
-	}
 	if v2AgentJobs {
 		opts.RequireLoader = func(string) ([]byte, error) {
 			return nil, errors.New("bundle V2 Agent plugin code into the approved entry")
 		}
 	}
-	source := string(script)
-	if adapter != nil && adapter.transformEntry != nil {
-		source, err = adapter.transformEntry(source)
-		if err != nil {
-			m.dropInstance(short, inst)
-			return err
-		}
-	}
-	rt, err := jsruntime.New(source, opts)
+	rt, err := jsruntime.New(string(script), opts)
 	if err != nil {
 		m.dropInstance(short, inst)
 		return fmt.Errorf("initialize plugin %q: %w", short, err)
@@ -725,9 +699,6 @@ func (m *Manager) list() []Info {
 		}
 		st := m.stateStore().get(short)
 		inst := m.instanceFor(short)
-		if st.Enabled && inst != nil && inst.legacy != nil {
-			info.Pages = append(info.Pages, inst.legacy.addedPages...)
-		}
 		infos = append(infos, Info{
 			Plugin:            info,
 			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
@@ -851,10 +822,11 @@ func validateDeclaredPageFile(short, name string, allowAdmin bool) error {
 	if !global.stateStore().get(short).Enabled {
 		return fmt.Errorf("plugin %q is not enabled", short)
 	}
-	info, err := readManifest(short)
-	if err != nil {
-		return err
+	inst := global.instanceFor(short)
+	if inst == nil || inst.ctx.Err() != nil {
+		return fmt.Errorf("plugin %q is not running", short)
 	}
+	info := inst.info
 	name = filepath.Clean(strings.TrimPrefix(name, "/"))
 	if !filepath.IsLocal(name) {
 		return fmt.Errorf("invalid plugin file path %q", name)
@@ -897,6 +869,17 @@ func validateDeclaredPageFile(short, name string, allowAdmin bool) error {
 		}
 		dir := filepath.Dir(pageFile)
 		if dir == "." {
+			// Admin pages at the archive root can load relative scripts and
+			// media from the package. Public root pages keep their narrower
+			// asset scope, and neither surface can open the entrypoint.
+			if allowAdmin && page.Visibility == models.PageVisibilityAdmin {
+				if _, asset := allowedRootPublicAssetExtensions[ext]; asset && ext != ".html" && ext != ".htm" && ext != ".txt" {
+					return nil
+				}
+				if ext == ".js" || ext == ".mjs" {
+					return nil
+				}
+			}
 			if filepath.Dir(name) == "." {
 				if _, ok := allowedRootPublicAssetExtensions[ext]; ok {
 					return nil
@@ -1074,6 +1057,9 @@ func approvalPermissionsHash(p models.PluginPermissions) string {
 		AllowListen:        p.AllowListen,
 		AllowAllFileAccess: p.AllowAllFileAccess,
 	})
+	if p.AllowSystemRPC {
+		data = append(data, "\nlegacy-system-rpc-operation-grants-v1"...)
+	}
 	sum := sha256.Sum256(data)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }

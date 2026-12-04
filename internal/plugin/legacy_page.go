@@ -3,216 +3,165 @@ package plugin
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
-	"crypto/subtle"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
-type legacyPagePolicy struct {
-	file, digest string
-	methods      []string
-	httpRoutes   []string
-	transform    func(string) string
-	embedded     func(*Instance) []byte
-}
+var legacyPageKey = []byte(rand.Text())
 
-func legacyPageSet(pages ...legacyPagePolicy) map[string]legacyPagePolicy {
-	result := make(map[string]legacyPagePolicy, len(pages))
-	for _, page := range pages {
-		result[page.file] = page
-	}
-	return result
-}
-
-type legacyPageAsset struct {
-	digest    string
-	mime      string
-	transform func([]byte) []byte
-	public    bool
-}
-
-var legacyRadixAssets = map[string]legacyPageAsset{
-	"assets/radix-theme.css": {digest: "ff4cf04404aadce800903ac68b95304012e0300c13d71c671f571cb67d2d35e4", mime: "text/css; charset=utf-8"},
-	"assets/radix-theme.js":  {digest: "9f848a945560c7afea2ab452590b798b8c904d2cfc95820d128fd3c512884739", mime: "text/javascript; charset=utf-8", transform: legacyRadixThemeScript},
-}
-
-func legacyRadixThemeScript(data []byte) []byte {
-	start := bytes.Index(data, []byte("  function syncParentTheme() {"))
-	end := bytes.Index(data, []byte("  window.installRadixTheme = installRadixTheme;"))
-	if start < 0 || end <= start {
-		return nil
-	}
-	data = bytes.Join([][]byte{data[:start], []byte(`  function installRadixTheme() {
-    installRadixControls();
-    const root = document.documentElement;
-    const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    root.classList.add("radix-themes", dark ? "dark" : "light", dark ? "dark-theme" : "light-theme");
-    root.setAttribute("data-is-root-theme", "true");
-    root.style.colorScheme = dark ? "dark" : "light";
-  }
-
-`), data[end:]}, nil)
-	return data
-}
-
-func activeLegacyPageInstance(short string) *Instance {
-	if !global.stateStore().get(short).Enabled {
-		return nil
-	}
+func legacyPageInstance(short, file string) *Instance {
 	inst := global.instanceFor(short)
-	if inst == nil || inst.legacy == nil || inst.ctx.Err() != nil {
+	if inst == nil || inst.info.APIVersion >= 2 || inst.ctx.Err() != nil || !global.stateStore().get(short).Enabled {
 		return nil
 	}
-	return inst
+	for _, page := range inst.info.Pages {
+		if page.Type == models.PageTypeIframe && page.Visibility == models.PageVisibilityAdmin && page.File == file {
+			return inst
+		}
+	}
+	return nil
 }
 
-func LegacyAdminPageAsset(short, file string) (data []byte, mime string, public, handled bool) {
-	inst := activeLegacyPageInstance(short)
-	if inst == nil {
-		return nil, "", false, false
+// LegacyAdminPageSession issues a token for a single rendering of a declared
+// admin iframe, bound to the interactive panel session and live runtime.
+func LegacyAdminPageSession(short, file, session string) (uint64, string, []string) {
+	inst := legacyPageInstance(short, file)
+	if inst == nil || session == "" {
+		return 0, "", nil
 	}
-	asset, known := inst.legacy.assets[file]
-	if !known {
-		return nil, "", false, false
+	stamp := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10) + "." + rand.Text()
+	token := stamp + "." + legacyPageMAC(inst, file, session, stamp)
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	routes := make([]string, 0, len(inst.handlers))
+	for key := range inst.handlers {
+		_, route, _ := strings.Cut(key, " ")
+		if bridgeRoutePath(route) {
+			routes = append(routes, key)
+		}
 	}
-	f, err := OpenFile(short, file)
-	if err != nil {
-		return nil, "", false, true
-	}
-	defer f.Close()
-	const limit = 1 << 20
-	data, err = io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || len(data) > limit || scriptSHA256(data) != asset.digest {
-		return nil, "", false, true
-	}
-	if asset.transform != nil {
-		data = asset.transform(data)
-	}
-	return data, asset.mime, asset.public, true
+	slices.Sort(routes)
+	return inst.generation, token, routes
 }
 
-func HasLegacyAdminPage(short, file string) bool {
-	inst, _ := legacyAdminPage(short, file)
-	return inst != nil
+func legacyPageMAC(inst *Instance, file, session, stamp string) string {
+	fields, _ := json.Marshal([]string{inst.info.Short, file, session, stamp, strconv.FormatUint(inst.generation, 10)})
+	mac := hmac.New(sha256.New, legacyPageKey)
+	_, _ = mac.Write(fields)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func legacyAdminPage(short, file string) (*Instance, legacyPagePolicy) {
-	inst := activeLegacyPageInstance(short)
-	if inst == nil {
-		return nil, legacyPagePolicy{}
-	}
-	policy, ok := inst.legacy.pages[file]
-	if !ok {
-		return nil, legacyPagePolicy{}
-	}
-	return inst, policy
-}
-
-func (inst *Instance) prepareLegacyAdminPage() {
-	if inst.legacy != nil && len(inst.legacy.pages) > 0 {
-		inst.legacyPageToken = rand.Text()
-	}
-}
-
-func LegacyEmbeddedAdminPage(short, file string) []byte {
-	inst, policy := legacyAdminPage(short, file)
-	if inst == nil || policy.embedded == nil {
-		return nil
-	}
-	return policy.embedded(inst)
-}
-
-// LegacyAdminPageSession identifies an active, approved compatibility page.
-func LegacyAdminPageSession(short, file string, document []byte) (uint64, string, []string, []byte) {
-	inst, policy := legacyAdminPage(short, file)
-	if inst == nil || scriptSHA256(document) != policy.digest {
-		return 0, "", nil, document
-	}
-	if policy.transform != nil {
-		document = []byte(policy.transform(string(document)))
-	}
-	return inst.generation, inst.legacyPageToken, slices.Clone(policy.httpRoutes), document
-}
-
-func verifiedLegacyPageSession(short, file string, generation uint64, token string) (*Instance, legacyPagePolicy, *rpc.JsonRpcError) {
-	inst, policy := legacyAdminPage(short, file)
+func verifiedLegacyPageSession(short, file, session string, generation uint64, token string) (*Instance, *rpc.JsonRpcError) {
+	inst := legacyPageInstance(short, file)
 	if inst == nil || inst.generation != generation {
-		return nil, policy, rpc.MakeError(rpc.Unavailable, "plugin page changed or is disabled", nil)
+		return nil, rpc.MakeError(rpc.Unavailable, "plugin page changed or is disabled", nil)
 	}
-	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(inst.legacyPageToken)) != 1 {
-		return nil, policy, rpc.MakeError(rpc.PermissionDenied, "invalid plugin page session", nil)
+	parts := strings.SplitN(token, ".", 4)
+	if session != "" && len(parts) == 3 && len(parts[1]) == 26 {
+		expires, err := strconv.ParseInt(parts[0], 10, 64)
+		if err == nil && time.Now().Unix() < expires &&
+			hmac.Equal([]byte(parts[2]), []byte(legacyPageMAC(inst, file, session, parts[0]+"."+parts[1]))) {
+			return inst, nil
+		}
 	}
-	return inst, policy, nil
+	return nil, rpc.MakeError(rpc.PermissionDenied, "invalid or expired plugin page session", nil)
 }
 
-// CallLegacyAdminPage accepts only this page's approved methods and generation.
-// The transport verifies the interactive administrator before calling it.
-func CallLegacyAdminPage(ctx context.Context, short, file string, generation uint64, token string, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	_, policy, err := verifiedLegacyPageSession(short, file, generation, token)
+// CallLegacyAdminPage dispatches only methods registered by this runtime.
+// Incoming credentials and the administrator principal stay in the transport.
+func CallLegacyAdminPage(ctx context.Context, short, file, session string, generation uint64, token string, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(policy.methods, func(method string) bool { return req.Method == "plugin:"+short+":"+method }) {
+	inst.mu.RLock()
+	_, registered := inst.rpcMethods[req.Method]
+	inst.mu.RUnlock()
+	if !registered {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "operation unavailable on this plugin page", nil)
 	}
 	return global.rpcHandler(short, req.Method, generation)(ctx, req)
 }
 
-// ServeLegacyAdminPageHTTP projects a checked iframe operation directly into
-// its plugin handler. The original panel request and credentials stay outside
-// the plugin, except for the compatibility principal and the bounded payload.
-func ServeLegacyAdminPageHTTP(c *gin.Context, short, file string, generation uint64, token, method, target, body string) {
-	inst, policy, err := verifiedLegacyPageSession(short, file, generation, token)
+func bridgeRoutePath(target string) bool {
+	return strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") &&
+		!strings.ContainsAny(target, "\\:*%?#") && path.Clean(target) == target &&
+		!protectedWorkspacePath(target)
+}
+
+type legacyPageResponse struct {
+	header   http.Header
+	status   int
+	body     bytes.Buffer
+	tooLarge bool
+}
+
+func (w *legacyPageResponse) Header() http.Header    { return w.header }
+func (w *legacyPageResponse) WriteHeader(status int) { w.status = status }
+func (w *legacyPageResponse) Flush()                 {}
+
+func (w *legacyPageResponse) Write(data []byte) (int, error) {
+	if len(data) > (1<<20)-w.body.Len() {
+		w.tooLarge = true
+		return 0, io.ErrShortBuffer
+	}
+	return w.body.Write(data)
+}
+
+// ServeLegacyAdminPageHTTP projects an exact plugin-owned route into an
+// inert response envelope. It carries no cookies, headers or core principal.
+func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token, method, target, body string) {
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
 	if err != nil {
 		c.Status(http.StatusForbidden)
 		return
 	}
-	if len(target) == 0 || len(target) > 8192 || !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
+	if len(target) == 0 || len(target) > 8192 {
 		c.Status(http.StatusBadRequest)
 		return
 	}
 	parsed, parseErr := url.ParseRequestURI(target)
-	if parseErr != nil || parsed.RawPath != "" || parsed.Host != "" || parsed.Scheme != "" {
+	if parseErr != nil || parsed.RawPath != "" || parsed.Host != "" || parsed.Scheme != "" || !bridgeRoutePath(parsed.Path) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
 	key := method + " " + parsed.Path
-	if !slices.Contains(policy.httpRoutes, key) {
+	inst.mu.RLock()
+	_, owned := inst.handlers[key]
+	inst.mu.RUnlock()
+	if !owned {
 		c.Status(http.StatusForbidden)
 		return
 	}
-	recorder := httptest.NewRecorder()
-	request, _ := gin.CreateTestContext(recorder)
-	request.Set(principalContextKey, rpcPrincipalFromGin(c))
+	response := &legacyPageResponse{header: make(http.Header), status: http.StatusOK}
+	request, _ := gin.CreateTestContext(response)
 	request.Request = (&http.Request{
 		Method: method, URL: parsed, Header: http.Header{"Content-Type": {"application/json"}},
-		Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), RemoteAddr: c.Request.RemoteAddr,
+		Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)),
 	}).WithContext(c.Request.Context())
 	global.routeHandler(short, key, func(current *Instance) bool { return current == inst })(request)
 	status := request.Writer.Status()
-	if status < 200 || (status >= 300 && status < 400) || status > 599 {
-		status = http.StatusBadGateway
-	}
-	if status == http.StatusNoContent || status == http.StatusResetContent {
-		c.Status(status)
+	if response.tooLarge || status < 200 || status > 599 || status >= 300 && status < 400 {
+		c.Status(http.StatusBadGateway)
 		return
 	}
-	response := recorder.Body.Bytes()
-	if len(response) <= 4<<20 && json.Valid(response) {
-		c.Data(status, "application/json; charset=utf-8", response)
-		return
-	}
-	if status < 400 {
-		status = http.StatusBadGateway
-	}
-	c.JSON(status, gin.H{"error": http.StatusText(status)})
+	c.JSON(http.StatusOK, gin.H{
+		"status": status, "bodyBase64": base64.StdEncoding.EncodeToString(response.body.Bytes()),
+		"contentType": response.header.Get("Content-Type"),
+	})
 }

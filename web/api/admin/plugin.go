@@ -83,25 +83,12 @@ func requirePluginAdministrator(c *gin.Context) bool {
 func ServePluginFile(c *gin.Context) {
 	name := strings.TrimPrefix(c.Param("filepath"), "/")
 	short := c.Param("short")
-	if plugin.ServeLegacyForecast(c, short, name, true) {
-		return
-	}
-	if plugin.HasLegacyAdminPage(short, name) && serveLegacyBridgedPage(c, short, name) {
-		return
-	}
-	if asset, mime, public, handled := plugin.LegacyAdminPageAsset(short, name); handled {
-		if asset == nil {
-			c.Status(http.StatusNotFound)
+	principal := api.GetPrincipal(c)
+	session, _ := c.Cookie(security.SessionCookieName)
+	if session != "" && principal != nil && principal.Type == rpc.PrincipalUser && !principal.IsAPIKey && principal.HasRole(rpc.RoleAdmin) {
+		if serveLegacyBridgedPage(c, short, name, session) {
 			return
 		}
-		if !public && !requirePluginAdministrator(c) {
-			return
-		}
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
-		c.Header("Cache-Control", "no-store")
-		c.Data(http.StatusOK, mime, asset)
-		return
 	}
 	security.ServeSandboxedPluginPage(c, plugin.OpenAdminPageFile, true)
 }
@@ -109,25 +96,21 @@ func ServePluginFile(c *gin.Context) {
 //go:embed plugin_page_bridge.js
 var legacyPageBootstrap string
 
-func serveLegacyBridgedPage(c *gin.Context, short, name string) bool {
-	document := plugin.LegacyEmbeddedAdminPage(short, name)
-	if document == nil {
-		file, err := plugin.OpenAdminPageFile(short, name)
-		if err != nil {
-			return false
-		}
-		defer file.Close()
-		const maxPage = 512 << 10
-		document, err = io.ReadAll(io.LimitReader(file, maxPage+1))
-		if err != nil || len(document) > maxPage {
-			return false
-		}
-	}
-	generation, token, routes, document := plugin.LegacyAdminPageSession(short, name, document)
+func serveLegacyBridgedPage(c *gin.Context, short, name, session string) bool {
+	generation, token, routes := plugin.LegacyAdminPageSession(short, name, session)
 	if generation == 0 {
 		return false
 	}
-	if !requirePluginAdministrator(c) {
+	file, err := plugin.OpenAdminPageFile(short, name)
+	if err != nil {
+		c.Status(http.StatusNotFound)
+		return true
+	}
+	defer file.Close()
+	const maxPage = 512 << 10
+	document, err := io.ReadAll(io.LimitReader(file, maxPage+1))
+	if err != nil || len(document) > maxPage || plugin.RuntimeGeneration(short) != generation {
+		c.Status(http.StatusBadRequest)
 		return true
 	}
 	// Keep the original doctype ahead of the compatibility script.
@@ -139,7 +122,7 @@ func serveLegacyBridgedPage(c *gin.Context, short, name string) bool {
 		`" data-routes="` + html.EscapeString(strings.Join(routes, "\n")) + `">` + legacyPageBootstrap + `</script>`
 	page := bytes.Join([][]byte{document[:index], []byte(bootstrap), document[index:]}, nil)
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'self'; connect-src 'none'")
+	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-modals; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'self'; form-action 'none'; base-uri 'none'")
 	c.Header("Cache-Control", "no-store")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", page)
 	return true
@@ -187,17 +170,22 @@ func CallPluginPageBridge(c *gin.Context) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
+	session, err := c.Cookie(security.SessionCookieName)
+	if err != nil || session == "" {
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	if payload.HTTP != nil {
 		request := payload.HTTP
-		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, generation, payload.Token, request.Method, request.Target, request.Body)
+		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, session, generation, payload.Token, request.Method, request.Target, request.Body)
 		return
 	}
 	if payload.Request.Validate() != nil {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	result, rpcErr := plugin.CallLegacyAdminPage(c.Request.Context(), payload.Short, payload.File, generation, payload.Token, payload.Request)
+	result, rpcErr := plugin.CallLegacyAdminPage(c.Request.Context(), payload.Short, payload.File, session, generation, payload.Token, payload.Request)
 	if rpcErr != nil {
 		c.JSON(http.StatusOK, rpc.ErrorResponse(payload.Request.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data))
 		return

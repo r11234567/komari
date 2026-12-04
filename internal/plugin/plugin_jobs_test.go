@@ -6,11 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -97,6 +98,19 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	job := <-allowed.Jobs
 	require.True(t, PluginJobs.ConfirmDispatch(allowed, job))
 
+	task, _ := pluginjob.ByID(cpuTask)
+	queued, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	queuedJob := PluginJobs.batches[queued].jobs["selected"]
+	require.NotNil(t, queuedJob)
+	require.Nil(t, queuedJob.Lease.Deadline)
+	require.Empty(t, allowed.Jobs)
+	cancelled, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	cancelledResult, err := PluginJobs.v2Result(inst, cancelled, true)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cancelledResult.(map[string]any)["status"])
+
 	report := &pluginjobv1.ReportPluginJobRequest{AgentId: "selected", StreamChallenge: job.Lease.StreamChallenge,
 		JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId, Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
 		Result: &pluginjobv1.ReportPluginJobRequest_CpuStealSample{CpuStealSample: &pluginjobv1.CpuStealSampleResult{
@@ -114,6 +128,13 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.Equal(t, report.GetCpuStealSample().TotalTicks, job.done.GetCpuStealSample().TotalTicks)
 	require.NoError(t, inst.runtime.Call("verifyResult"))
 
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true)
+	require.Len(t, allowed.Jobs, 1)
+	dispatched := <-allowed.Jobs
+	require.Same(t, queuedJob, dispatched)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
+	require.WithinDuration(t, time.Now().Add(task.Timeout), dispatched.Lease.Deadline.AsTime(), time.Second)
 	PluginJobs.Detach(allowed)
 	allowed = attach("selected", staged.Digest, true)
 	require.Error(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{"path": "/etc/passwd"}))
@@ -144,33 +165,36 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.ErrorIs(t, inst.ctx.Err(), context.Canceled)
 }
 
-func TestOriginalCPUPluginPackageSelectsOnlyTheAuditedAdapter(t *testing.T) {
+func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
 	archive := os.Getenv("KOMARI_TEST_LEGACY_CPU_ZIP")
 	if archive == "" {
 		t.Skip("set KOMARI_TEST_LEGACY_CPU_ZIP to the audited original release")
 	}
 	withTempDataDir(t)
 	Init(gin.New())
-	staged, err := InstallOrStageZip(archive, "market fixture", cpuStealPluginID, "0.2.3", "test")
+	staged, err := InstallOrStageZip(archive, "market fixture", "cpu-steal-monitor", "0.2.3", "test")
 	require.NoError(t, err)
-	require.Equal(t, cpuStealPackageSHA256, staged.Digest)
 	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
-	inst := global.instanceFor(cpuStealPluginID)
+	inst := global.instanceFor(staged.Short)
 	require.NotNil(t, inst)
-	require.NotNil(t, inst.legacy.agent)
+	require.Len(t, PluginJobTasks(staged.Short, staged.Digest), 1)
+	call := func(method string, params map[string]any) (any, error) {
+		result, failure := global.callPluginHost(inst.ctx, inst, method, params)
+		if failure != nil {
+			return nil, failure
+		}
+		return result, nil
+	}
 
-	_, err = cpuCompatibilityCall(inst, "admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand + " "})
+	_, err = call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand + " "})
 	require.Error(t, err)
-	created, err := cpuCompatibilityCall(inst, "admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
+	created, err := call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
 	require.NoError(t, err)
-	result, err := cpuCompatibilityCall(inst, "admin:getTaskResultsByTaskId", created)
+	result, err := call("admin:getTaskResultsByTaskId", created.(map[string]any))
 	require.NoError(t, err)
 	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "failed"}}, result)
-	_, err = cpuCompatibilityCall(inst, "admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
+	_, err = call("admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
 	require.Error(t, err)
-	adapter, err := legacyCompatibility.match(models.Plugin{Short: staged.Short}, staged.Digest, receiptDigest(staged.Short), []byte("modified code"))
-	require.NoError(t, err)
-	require.Nil(t, adapter)
 }
 
 func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {

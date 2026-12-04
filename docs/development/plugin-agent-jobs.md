@@ -35,9 +35,9 @@ function cancelSample(id) {
 }
 ```
 
-`create` 返回 `{ id }`，`get` 返回任务的 `id`、`nodeId`、`status` 和成功时的 `sample`。采样数据包含 `observedAt`（RFC 3339 字符串）、`totalTicks` 和 `stealTicks`（十进制字符串）。使用两个采样的计数器差计算 CPU Steal。任务状态包括 `pending`、`cancelling`、`succeeded`、`denied`、`failed`、`cancelled` 和 `expired`。授权或输入错误抛出 JavaScript 异常。插件只能查询和取消自身运行实例的任务。结果保留两分钟，面板重启会清除在途任务与结果。
+`create` 返回 `{ id }`，`get` 返回任务的 `id`、`nodeId`、`status` 和成功时的 `sample`。采样数据包含 `observedAt`（RFC 3339 字符串）、`totalTicks` 和 `stealTicks`（十进制字符串）。使用两个采样的计数器差计算 CPU Steal。任务状态包括 `pending`、`cancelling`、`succeeded`、`denied`、`failed`、`cancelled` 和 `expired`。授权或输入错误抛出 JavaScript 异常。插件只能查询和取消自身运行实例的任务。从任务提交起最多保留五分钟，面板重启会清除在途任务与结果。
 
-原始 CPU Steal Monitor 0.2.3 的旧版接口由包摘要和入口摘要共同识别。固定请求转换成同一任务，结果转换成原包理解的计数器行。旧插件通用 RPC 沿用原有权限约束。
+V1 宿主按固定的旧版 CPU 采样请求转译成同一个任务，并把结果投影为旧协议的计数器行。授权与结果绑定审批包和本次实例，同一种旧请求可由不同插件或版本调用。
 
 ## 其他内置任务
 
@@ -74,6 +74,6 @@ go test ./internal/plugin -run '^TestOriginal' -count=1 -v
 go test ./internal/plugin ./web/connect -run 'TestPluginJob' -count=1 -v
 ```
 
-`scripts/ci/fetch-v1-plugin-fixtures.py` 可重新下载固定目录版本的 30 个 ZIP。用例验证原包准入、六个通知渠道、报表和监控流程、页面数据投影，以及 CPU、IPQA、解锁任务转译。通知测试使用本机 HTTP 或 SMTP 服务，STARTTLS 从独立进程启用测试证书信任。Agent 独立授权、目标范围、撤权和签名租约在服务端测试和 Linux 沙箱中检查。
+`scripts/ci/fetch-v1-plugin-fixtures.py` 可重新下载固定目录版本的 30 个 ZIP。回归涵盖高危包拒绝、通知渠道、通用权限边界和 CPU 请求转译。通知测试使用本机 HTTP 或 SMTP 服务，STARTTLS 从独立进程启用测试证书信任。Agent 审批、节点范围、撤权和签名租约也在服务端测试中检查。
 
-安装 Web 子模块的依赖和 Playwright Chromium 后，设置 `KOMARI_TEST_V1_BROWSER` 为 `scripts/ci/v1-plugin-pages.mjs` 的绝对路径，再执行 `go test ./web/api/admin -run '^TestOriginalV1HTTPAdminPages$' -count=1 -v`。该用例用隔离 iframe 加载 7 个原包管理页，验证页面操作、静态资源和权限桥。独立 Web 工作区可用 `KOMARI_TEST_WEB_ROOT` 指定绝对路径。
+安装 Web 子模块依赖和 Playwright Chromium 后，设置 `KOMARI_TEST_V1_BROWSER` 为 `scripts/ci/v1-plugin-pages.mjs` 的绝对路径，再执行 `go test ./web/api/admin -run '^TestOriginalV1AdminPagesUseOnlyTheirApprovedBridgeMethods$' -count=1 -v`。该用例用隔离 iframe 加载原包管理页。独立 Web 工作区可用 `KOMARI_TEST_WEB_ROOT` 指定绝对路径。

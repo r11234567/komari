@@ -41,14 +41,20 @@
       pending.set(id, (response) => {
         clearTimeout(timer);
         pending.delete(id);
-        if (http) {
-          const { status, body } = response;
-          resolve(new Response(status === 204 || status === 205 ? null : body, {
-            status,
-            headers: { "Content-Type": "application/json" },
-          }));
-        } else {
-          resolve(new Response(JSON.stringify(response), { headers: { "Content-Type": "application/json" } }));
+        try {
+          if (http) {
+            const { status, bodyBase64, contentType } = response;
+            const body = status === 204 || status === 205 ? null :
+              Uint8Array.from(atob(bodyBase64 || ""), (byte) => byte.charCodeAt(0));
+            resolve(new Response(body, {
+              status,
+              headers: { "Content-Type": contentType || "application/octet-stream" },
+            }));
+          } else {
+            resolve(new Response(JSON.stringify(response), { headers: { "Content-Type": "application/json" } }));
+          }
+        } catch (error) {
+          reject(error);
         }
       });
       connected.then((port) => {
@@ -58,31 +64,4 @@
     });
   };
 
-  const testNotifyPath = "/api/plugin/domainwatch/test-notify";
-  if (routes.has(`POST ${testNotifyPath}`)) {
-    window.addEventListener("DOMContentLoaded", () => {
-      const controls = document.createElement("div");
-      const button = document.createElement("button");
-      const status = document.createElement("p");
-      button.type = "button";
-      const chinese = document.documentElement.lang.toLowerCase().startsWith("zh");
-      button.textContent = chinese ? "发送测试通知" : "Send test notification";
-      status.setAttribute("role", "status");
-      controls.append(button, status);
-      (document.querySelector("main") || document.body).append(controls);
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        status.textContent = "";
-        try {
-          const result = await fetch(testNotifyPath, { method: "POST" });
-          const body = await result.json();
-          status.textContent = body.message || body.error;
-        } catch {
-          status.textContent = chinese ? "测试通知发送失败" : "Could not send test notification";
-        } finally {
-          button.disabled = false;
-        }
-      });
-    }, { once: true });
-  }
 })();

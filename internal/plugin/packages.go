@@ -211,6 +211,12 @@ func unpackPackage(path string) (models.Plugin, string, error) {
 	if e = validateManifest(&info); e != nil {
 		return info, "", e
 	}
+	if e = checkPluginRuntimePolicy(info); e != nil {
+		return info, "", e
+	}
+	if e = checkArchiveEntryPolicy(r.File, info.Entry); e != nil {
+		return info, "", e
+	}
 	if len(info.Short) > 128 || len(info.Version) > 256 {
 		return info, "", errors.New("plugin identity/version exceeds review limits")
 	}
@@ -430,7 +436,7 @@ func packageApproved(short string, st PluginState) bool {
 // Reuse only the live grant of this installed identity, never a historical or
 // revoked package. Runtime settings are separate from special capabilities.
 func canReusePackageApproval(candidate PackageReview) bool {
-	if candidate.Revoked {
+	if candidate.Revoked || checkPluginRuntimePolicy(candidate.Plugin) != nil || checkPluginEntryPolicy(candidate.EntrySHA256) != nil {
 		return false
 	}
 	short := candidate.Plugin.Short
@@ -446,7 +452,7 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || st.ApprovedPermissionsHash != approvalPermissionsHash(installed.Permissions) {
 		return false
 	}
-	if installed.APIVersion != candidate.Plugin.APIVersion || len(candidate.Plugin.AgentTasks) != 0 && candidate.Digest != st.ApprovedPackageDigest {
+	if installed.APIVersion != candidate.Plugin.APIVersion || (len(candidate.Plugin.AgentTasks) != 0 || len(st.PluginJobTargets) != 0) && candidate.Digest != st.ApprovedPackageDigest {
 		return false
 	}
 	return !permissionsExpand(installed.Permissions, candidate.Plugin.Permissions)
@@ -527,11 +533,11 @@ func ListPackages() ([]PackageReview, error) {
 	for _, installed := range global.list() {
 		digest := receiptDigest(installed.Short)
 		if digest == "" {
-			if e := snapshotInstalled(installed.Short); e != nil {
+			if e := snapshotInstalled(installed.Short); e != nil && !errors.Is(e, errPluginPolicy) {
 				return nil, e
 			}
 		} else if _, e := readPackage(digest); os.IsNotExist(e) {
-			if e = snapshotInstalled(installed.Short); e != nil {
+			if e = snapshotInstalled(installed.Short); e != nil && !errors.Is(e, errPluginPolicy) {
 				return nil, e
 			}
 		}
@@ -635,13 +641,7 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		if info.Short != short {
 			return errors.New("archive identity mismatch")
 		}
-		if IsRetiredPlugin(short, info.Short) {
-			return errors.New("legacy Passkey plugin is retired; configure native Passkey instead")
-		}
-		if err := checkPluginRuntimePolicy(info); err != nil {
-			return err
-		}
-		if len(info.AgentTasks) != 0 {
+		if len(info.AgentTasks) != 0 || info.Permissions.AllowSystemRPC {
 			p.EntrySHA256, err = digestFile(filepath.Join(dir, info.Entry))
 			if err != nil {
 				return err
@@ -683,7 +683,8 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		return errors.Join(e, savePackage(p))
 	}
 	old := global.stateStore().get(short)
-	if p.CurrentDigest == digest && packageApproved(short, old) {
+	if p.CurrentDigest == digest && packageApproved(short, old) &&
+		old.ApprovedPermissionsHash == approvalPermissionsHash(p.Plugin.Permissions) {
 		p.ApprovedAt = &now
 		p.ApprovedBy = actor
 		p.Revoked = false

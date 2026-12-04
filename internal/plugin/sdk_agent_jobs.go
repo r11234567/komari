@@ -85,6 +85,7 @@ func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, 
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.prunePendingLocked(time.Now())
 	batch := q.batches[id]
 	if batch == nil || batch.pluginID != inst.info.Short || batch.digest != digest || batch.generation != inst.generation ||
 		time.Since(batch.created) >= pluginJobRetention {
@@ -96,8 +97,12 @@ func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, 
 	for node, job := range batch.jobs {
 		result := map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "status": "pending"}
 		if job.done == nil && cancel {
-			job.cancel()
-			result["status"] = "cancelling"
+			if job.cancel == nil {
+				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+			} else {
+				job.cancel()
+				result["status"] = "cancelling"
+			}
 		}
 		if job.done != nil {
 			result["status"] = pluginOutcome(job.done.Outcome)

@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
-	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/api/admin"
 	"github.com/komari-monitor/komari/web/api/client"
@@ -73,7 +72,6 @@ func MountPublicRoutes(r *gin.Engine, decorateTheme func(*http.Request, []byte) 
 func MountPanelRoutes(r *gin.Engine) func() error {
 	registerHealthRoute(r)
 	registerPanelAuthAndSystemRoutes(r)
-	plugin.MountLegacyAvailabilityAdminRoutes(r)
 	// System UI status/session/readiness probes needed on the Panel origin.
 	r.GET("/api/me", jsonRpc.Bind("public:getMe", jsonRpc.WithRaw()))
 	r.GET("/api/public", jsonRpc.Bind("public:getPublicSettings"))
@@ -98,7 +96,6 @@ func registerHealthRoute(r *gin.Engine) {
 // registerPublicReadRoutes mounts public read-only compatibility endpoints and
 // the bounded native visitor-event endpoint.
 func registerPublicReadRoutes(r *gin.Engine) {
-	plugin.MountLegacyOpenAPIRoutes(r)
 	r.GET("/share", security.RedeemTempShare)
 	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
 	r.POST("/api/public/visitor-event", jsonRpc.RecordVisitorEventHTTP)
@@ -172,8 +169,6 @@ func registerAgentRoutes(r *gin.Engine) {
 
 // registerAdminRoutes 管理员路由。除二进制/流类外全部经 Bind 绑定到 admin: 命名空间方法。
 func registerAdminRoutes(r *gin.Engine) func() error {
-	plugin.MountLegacyIPQAAdminRoutes(r, admin.RequireLegacyPluginOrigin)
-	plugin.MountLegacyUsageReportRoutes(r)
 	g := r.Group("/api/admin", api.RequireRole(api.RoleAdmin))
 	// dashboard 读取已迁移到 komari.admin.v1.DashboardService。admin:getDashboard*
 	// 方法仍在 /api/rpc2 上注册，供未改造的第三方主题使用，但不再有 REST 桥接路由。

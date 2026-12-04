@@ -770,20 +770,17 @@ func (a *App) BuildRouter() error {
 			WithTrustedOrigins(flags.EffectivePublicOrigin(), flags.EffectivePanelOrigin())
 		r.Use(cors.Middleware())
 		r.Use(backup.RejectMutationsWhileRestarting())
-		r.Use(api.APIAuthenticationMiddleware(func(method, pattern string) bool {
-			return plugin.OwnsLegacyOpenAPIRoute(method, pattern) || plugin.OwnsLegacyUsageReportEventRoute(method, pattern)
-		}))
+		r.Use(api.APIAuthenticationMiddleware())
 		r.Use(api.IdentityMiddleware())
 		rateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 		r.Use(rateLimiter.Middleware())
 		r.Use(foregroundHistoryObserverMiddleware())
-		r.Use(api.PrivateSiteMiddleware(plugin.OwnsLegacyUsageReportEventRoute))
+		r.Use(api.PrivateSiteMiddleware())
 		r.Use(apiNoStoreMiddleware())
 
 		closeExports := router.Register(r)
 		a.addCleanup("history-export-queue", func(context.Context) error { return closeExports() })
-		// The router mounts only audited compatibility endpoints on this origin.
-		// Keep dynamically registered third-party handlers on a detached engine.
+		// Keep plugin handlers behind the sandboxed page bridge on the shared origin.
 		plugin.Init(gin.New())
 		if err := plugin.LoadAll(); err != nil {
 			logger.ErrorArgs("server", "Failed to load some plugins:", err)
@@ -843,12 +840,12 @@ func (a *App) BuildRouter() error {
 		WithTrustedOrigins(flags.EffectivePanelOrigin())
 	panelEngine.Use(panelCors.Middleware())
 	panelEngine.Use(backup.RejectMutationsWhileRestarting())
-	panelEngine.Use(api.APIAuthenticationMiddleware(plugin.OwnsLegacyUsageReportEventRoute))
+	panelEngine.Use(api.APIAuthenticationMiddleware())
 	panelEngine.Use(api.IdentityMiddleware())
 	panelRateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 	panelEngine.Use(panelRateLimiter.Middleware())
 	panelEngine.Use(foregroundHistoryObserverMiddleware())
-	panelEngine.Use(api.PrivateSiteMiddleware(plugin.OwnsLegacyUsageReportEventRoute))
+	panelEngine.Use(api.PrivateSiteMiddleware())
 	panelEngine.Use(apiNoStoreMiddleware())
 	closeExports := router.MountPanelRoutes(panelEngine)
 	a.addCleanup("history-export-queue", func(context.Context) error { return closeExports() })

@@ -100,7 +100,7 @@ var publicPaths = []string{
 
 // PrivateSiteMiddleware 私有站点访问控制。
 // 依赖 IdentityMiddleware 已设置的 role，对未认证的访客在私有站点模式下进行拦截。
-func PrivateSiteMiddleware(authenticatedByRoute ...func(method, pattern string) bool) gin.HandlerFunc {
+func PrivateSiteMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if p := GetPrincipal(c); p != nil && p.APIToken != nil && p.AllowsAPIProcedure(c.Request.URL.Path) {
 			c.Next()
@@ -108,10 +108,6 @@ func PrivateSiteMiddleware(authenticatedByRoute ...func(method, pattern string) 
 		}
 		// 已认证用户直接放行
 		if GetRole(c) != RoleGuest {
-			c.Next()
-			return
-		}
-		if len(authenticatedByRoute) == 1 && authenticatedByRoute[0](c.Request.Method, c.FullPath()) {
 			c.Next()
 			return
 		}

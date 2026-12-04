@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/gin-gonic/gin"
 	"image"
 	"image/jpeg"
 	"net/http"
 	"strconv"
 	"time"
-
-	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/internal/plugin"
 )
 
 // MjpegLiveHandler 处理 MJPEG 流请求
@@ -21,9 +19,6 @@ func MjpegLiveHandler(c *gin.Context) {
 		defer func() { <-mjpegStreamSem }()
 	default:
 		c.String(http.StatusServiceUnavailable, "too many active MJPEG streams")
-		return
-	}
-	if plugin.ServeLegacyMJPEG(c) {
 		return
 	}
 
