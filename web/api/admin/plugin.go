@@ -122,7 +122,7 @@ func serveLegacyBridgedPage(c *gin.Context, short, name, session string) bool {
 		`" data-routes="` + html.EscapeString(strings.Join(routes, "\n")) + `">` + legacyPageBootstrap + `</script>`
 	page := bytes.Join([][]byte{document[:index], []byte(bootstrap), document[index:]}, nil)
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-modals; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'self'; form-action 'none'; base-uri 'none'")
+	c.Header("Content-Security-Policy", "sandbox allow-scripts allow-modals allow-forms; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'self'; form-action 'none'; base-uri 'none'")
 	c.Header("Cache-Control", "no-store")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", page)
 	return true

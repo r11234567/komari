@@ -64,11 +64,15 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 
 	cpuTask := pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
 	ipqaTask := pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT
-	attach := func(node, digest string, grantIPQA bool) *PluginJobAgent {
+	nextChallenge := byte(0)
+	attach := func(node, digest string, grantCPU, grantIPQA bool) *PluginJobAgent {
+		nextChallenge++
 		request := &pluginjobv1.LeasePluginJobsRequest{
-			AgentId: node, StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
-			Grants: []*pluginjobv1.PluginGrant{{PluginId: staged.Short, PackageSha256: digest,
-				Task: cpuTask, GrantId: strings.Repeat("1", 32)}},
+			AgentId: node, StreamChallenge: append(make([]byte, 31), nextChallenge), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		}
+		if grantCPU {
+			request.Grants = []*pluginjobv1.PluginGrant{{PluginId: staged.Short, PackageSha256: digest,
+				Task: cpuTask, GrantId: strings.Repeat("1", 32)}}
 		}
 		if grantIPQA {
 			request.SupportedTasks = []pluginjobv1.PluginTask{cpuTask, ipqaTask}
@@ -81,9 +85,9 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 		t.Cleanup(func() { PluginJobs.Detach(agent) })
 		return agent
 	}
-	allowed := attach("selected", staged.Digest, false)
-	unselected := attach("unselected", staged.Digest, true)
-	missing := attach("missing", strings.Repeat("a", 64), false)
+	allowed := attach("selected", staged.Digest, true, false)
+	unselected := attach("unselected", staged.Digest, true, true)
+	missing := attach("missing", strings.Repeat("a", 64), true, false)
 	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaTask)
 	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, availability)
 	require.False(t, approved)
@@ -129,14 +133,37 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NoError(t, inst.runtime.Call("verifyResult"))
 
 	PluginJobs.Detach(allowed)
-	allowed = attach("selected", staged.Digest, true)
+	reconnecting, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob := PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
+	allowed = attach("selected", staged.Digest, true, true)
 	require.Len(t, allowed.Jobs, 1)
 	dispatched := <-allowed.Jobs
 	require.Same(t, queuedJob, dispatched)
 	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
 	require.WithinDuration(t, time.Now().Add(task.Timeout), dispatched.Lease.Deadline.AsTime(), time.Second)
 	PluginJobs.Detach(allowed)
-	allowed = attach("selected", staged.Digest, true)
+	allowed = attach("selected", staged.Digest, false, true)
+	require.Empty(t, allowed.Jobs)
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, gapJob.done.GetOutcome())
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, PluginJobs.batches[reconnecting].rejected["selected"])
+	ipqa, _ := pluginjob.ByID(ipqaTask)
+	PluginJobs.Detach(allowed)
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, ipqa, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob = PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
+	allowed = attach("selected", staged.Digest, true, true)
+	require.Same(t, gapJob, <-allowed.Jobs)
+	require.Equal(t, allowed.Request.StreamChallenge, gapJob.Lease.StreamChallenge)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, gapJob))
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true, true)
 	require.Error(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{"path": "/etc/passwd"}))
 	require.Empty(t, allowed.Jobs)
 	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
@@ -145,6 +172,7 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NotNil(t, job.Lease.GetIpqaReadSnapshot())
 	wrong = proto.CloneOf(report)
 	wrong.JobId, wrong.LeaseId = job.Lease.JobId, job.Lease.LeaseId
+	wrong.StreamChallenge = job.Lease.StreamChallenge
 	require.Error(t, PluginJobs.Report(wrong), "an IPQA lease cannot accept a CPU result")
 	wrong.Result = &pluginjobv1.ReportPluginJobRequest_IpqaReadSnapshot{IpqaReadSnapshot: &pluginjobv1.IpqaReadSnapshotResult{
 		ObservedAt: timestamppb.Now(), SnapshotJson: `{"healthy":true}`,
@@ -153,7 +181,7 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NoError(t, inst.runtime.Call("verifyIPQA", "succeeded"))
 
 	PluginJobs.Detach(allowed)
-	allowed = attach("selected", staged.Digest, false)
+	allowed = attach("selected", staged.Digest, true, false)
 	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
 	job = <-allowed.Jobs
 	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, nil, 1, approve))

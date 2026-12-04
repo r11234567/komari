@@ -74,6 +74,17 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 	if err := CheckKomariVersion(info.Komari); err != nil {
 		return info, err
 	}
+	// Even the trusted installer needs an entry review for legacy system RPC.
+	// Staging records the inspected entry without granting Agent jobs.
+	var digest string
+	if info.Permissions.AllowSystemRPC {
+		_, digest, err = stageZip(zipPath, "Trusted installation", info.Short, info.Version)
+	} else {
+		digest, err = digestFile(zipPath)
+	}
+	if err != nil {
+		return info, err
+	}
 
 	if err := global.unload(info.Short); err != nil && !errors.Is(err, errNotLoaded) {
 		return info, fmt.Errorf("failed to unload running plugin %q before reinstall: %w", info.Short, err)
@@ -99,10 +110,6 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 			_ = os.RemoveAll(dir)
 			return info, fmt.Errorf("plugin page %s does not exist", page.File)
 		}
-	}
-	digest, err := digestFile(zipPath)
-	if err != nil {
-		return info, err
 	}
 	if err = writeReceipt(dir, digest); err != nil {
 		return info, err

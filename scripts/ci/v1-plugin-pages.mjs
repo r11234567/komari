@@ -64,8 +64,11 @@ try {
     const errors = [];
     const forbidden = [];
     const failedAssets = [];
+    const unexpectedResponses = [];
+    let radixScriptRan = false;
     page.on("pageerror", error => errors.push(error.message));
     page.on("console", message => {
+      if (message.text().startsWith("[radix-theme] bridge loaded")) radixScriptRan = true;
       if (message.type() === "error") process.stderr.write(`${short}: ${message.text()}\n`);
     });
     page.on("request", request => {
@@ -78,7 +81,11 @@ try {
       }
     });
     page.on("response", response => {
-      if (new URL(response.url()).pathname.startsWith(`/api/admin/plugin/${short}/`) && response.status() >= 400) {
+      const url = new URL(response.url());
+      if (url.pathname === "/foreign.js" || url.pathname === "/api/admin/system") {
+        unexpectedResponses.push(response.url());
+      }
+      if (url.pathname.startsWith(`/api/admin/plugin/${short}/`) && response.status() >= 400) {
         failedAssets.push(response.url());
       }
     });
@@ -112,14 +119,60 @@ try {
       await frame.getByRole("heading", { name: "Browser traffic fixture" }).waitFor();
     }
     assert.ok(calls.length > 0);
+    assert.ok(radixScriptRan, "the packaged Radix script executed");
+    assert.ok(await frame.locator('link[href*="assets/radix-theme.css"]').evaluate(link => Boolean(link.sheet)));
     for (const headers of await Promise.all(bridgeHeaders)) assert.equal(headers.origin, origin);
     assert.equal(await page.evaluate(() => document.querySelector("iframe").contentDocument), null);
+    assert.deepEqual(forbidden, []);
+    const restrictions = await frame.locator("body").evaluate(async body => {
+      const violations = [];
+      document.addEventListener("securitypolicyviolation", event => violations.push(event.effectiveDirective));
+      const foreignScript = document.createElement("script");
+      const blockedScript = new Promise(resolve => {
+        foreignScript.onload = () => resolve(false);
+        foreignScript.onerror = () => resolve(true);
+      });
+      foreignScript.src = new URL("/foreign.js", location.href.replace("127.0.0.1", "localhost")).href;
+      body.append(foreignScript);
+
+      const dialog = document.createElement("dialog");
+      const dialogForm = document.createElement("form");
+      dialogForm.method = "dialog";
+      const field = document.createElement("input");
+      field.required = true;
+      dialogForm.append(field);
+      dialog.append(dialogForm);
+      body.append(dialog);
+      dialog.showModal();
+      dialogForm.requestSubmit();
+      const validated = dialog.open;
+      field.value = "valid";
+      dialogForm.requestSubmit();
+      const closed = !dialog.open;
+      dialog.remove();
+
+      const coreSubmission = document.createElement("form");
+      coreSubmission.action = "/api/admin/system";
+      coreSubmission.method = "post";
+      body.append(coreSubmission);
+      coreSubmission.requestSubmit();
+      const blocked = await blockedScript;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return { validated, closed, blocked, violations };
+    });
+    assert.equal(restrictions.validated, true);
+    assert.equal(restrictions.closed, true);
+    assert.equal(restrictions.blocked, true);
+    assert.ok(restrictions.violations.includes("script-src-elem"));
+    assert.ok(restrictions.violations.includes("form-action"));
     // These original pages attempt to inherit the outer theme by reading
     // parent.document. Preserve the sandbox and verify the operations above.
     const sandboxThemeError = error => error.includes("named property 'document' from 'Window'") &&
       error.includes("lacks the \"allow-same-origin\" flag");
     assert.deepEqual(errors.filter(error => !sandboxThemeError(error)), []);
-    assert.deepEqual(forbidden, []);
+    // Chromium may announce the script request before CSP rejects it.
+    assert.ok(forbidden.every(url => new URL(url).pathname === "/foreign.js"));
+    assert.deepEqual(unexpectedResponses, []);
     assert.deepEqual(failedAssets, []);
     console.log(`PASS: ${short} original page and operations`);
     await page.close();

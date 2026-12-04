@@ -47,6 +47,9 @@ func TestV1HostOperationsApplyAcrossPackageIdentitiesAndVersions(t *testing.T) {
 		require.Equal(t, source, string(actual))
 		inst := global.instanceFor(short)
 		require.NotNil(t, inst)
+		require.Empty(t, PluginJobTasks(short, staged.Digest))
+		_, _, _, err = PluginJobTargets(short)
+		require.ErrorIs(t, err, ErrPluginJobPackage)
 
 		result, failure := global.callPluginHost(context.Background(), inst, "admin:listClients", nil)
 		require.Nil(t, failure)
@@ -61,9 +64,21 @@ func TestV1HostOperationsApplyAcrossPackageIdentitiesAndVersions(t *testing.T) {
 		_, failure = global.callPluginHost(context.Background(), inst, "admin:sendNotification", map[string]any{"event": "Login"})
 		require.Equal(t, rpc.PermissionDenied, failure.Code)
 		_, failure = global.callPluginHost(context.Background(), inst, "admin:sendNotification", map[string]any{
-			"event": "Traffic", "clients": []any{map[string]any{"uuid": "legacy-visible", "token": "injected"}},
+			"event": "Traffic", "clients": []any{map[string]any{"uuid": "legacy-visible", "name": "Display label"}},
 		})
-		require.Equal(t, rpc.InvalidParams, failure.Code)
+		require.Nil(t, failure)
+		for _, ids := range [][]string{{"legacy-hidden"}, {"legacy-visible", "legacy-visible"}} {
+			nodes := make([]map[string]string, 0, len(ids))
+			for _, id := range ids {
+				nodes = append(nodes, map[string]string{"uuid": id, "name": "Display label"})
+			}
+			_, failure = global.callPluginHost(context.Background(), inst, "admin:sendNotification", map[string]any{
+				"event": "Traffic", "clients": nodes,
+			})
+			require.Equal(t, rpc.InvalidParams, failure.Code)
+		}
+		_, failure = global.callPluginHost(context.Background(), inst, "admin:exec", map[string]any{"command": legacyCPUCommand, "clients": []string{"legacy-visible"}})
+		require.Equal(t, rpc.PermissionDenied, failure.Code)
 		_, failure = global.callPluginHost(context.Background(), inst, "admin:exec", map[string]any{"command": "unrecognized", "clients": []string{"legacy-visible"}})
 		require.Equal(t, rpc.PermissionDenied, failure.Code)
 		return staged.Digest
@@ -75,6 +90,23 @@ func TestV1HostOperationsApplyAcrossPackageIdentitiesAndVersions(t *testing.T) {
 	require.NoError(t, config.Set(config.PrivateSiteKey, true))
 	_, failure := global.callPluginHost(context.Background(), global.instanceFor("fixture-two"), "admin:listClients", nil)
 	require.Equal(t, rpc.PermissionDenied, failure.Code)
+}
+
+func TestV1NotificationDiscardsUnusedClientFields(t *testing.T) {
+	event, err := bindPluginNotification(rpc.NewRequest(nil, "admin:sendNotification", map[string]any{
+		"event": map[string]any{
+			"event": "Traffic", "clients": []any{map[string]any{
+				"uuid": "legacy-visible", "name": "Display label", "token": "injected",
+				"roles": []string{"admin"},
+			}},
+		},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, []models.Client{{UUID: "legacy-visible"}}, event.Clients)
+	_, err = bindPluginNotification(rpc.NewRequest(nil, "admin:sendNotification", map[string]any{
+		"event": "Traffic", "token": "unexpected outer field",
+	}))
+	require.Error(t, err)
 }
 
 func TestV1MarketPackageDenialsRejectOriginalAndRenamedArchives(t *testing.T) {

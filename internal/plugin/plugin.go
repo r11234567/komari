@@ -328,7 +328,14 @@ func (m *Manager) load(short string) error {
 	}
 	if info.APIVersion < 2 && info.Permissions.AllowSystemRPC {
 		digest := m.stateStore().get(short).ApprovedPackageDigest
-		if review, err := readPackage(digest); err == nil && review.ApprovedAt != nil && entryDigest != review.EntrySHA256 {
+		review, err := readPackage(digest)
+		if err != nil || review.Revoked || review.Plugin.Short != short {
+			return ErrPermissionApprovalRequired
+		}
+		if legacyReviewRequired(review) {
+			return errors.New("V1 plugin permissions changed. Approve the package again in Plugin Approvals")
+		}
+		if entryDigest != review.EntrySHA256 {
 			return errors.New("plugin entry differs from the reviewed package")
 		}
 	}

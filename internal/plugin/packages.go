@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type PackageReview struct {
 	Plugin           models.Plugin `json:"plugin"`
 	Digest           string        `json:"digest"`
 	EntrySHA256      string        `json:"entry_sha256,omitempty"`
+	LegacyAgentTasks []string      `json:"legacy_agent_tasks"`
 	Source           string        `json:"source"`
 	PermissionsHash  string        `json:"permissions_hash"`
 	CreatedAt        time.Time     `json:"created_at"`
@@ -48,6 +50,26 @@ type PackageReview struct {
 
 func (p PackageReview) Targets() []string {
 	return []string{p.Plugin.Short, p.Digest, p.Plugin.Version, p.PermissionsHash, p.CurrentDigest}
+}
+
+func legacyReviewRequired(p PackageReview) bool {
+	return p.Plugin.APIVersion < 2 && p.Plugin.Permissions.AllowSystemRPC &&
+		(p.EntrySHA256 == "" || p.LegacyAgentTasks == nil)
+}
+
+func (p *PackageReview) inspectEntry(dir string) error {
+	if len(p.Plugin.AgentTasks) == 0 && !p.Plugin.Permissions.AllowSystemRPC {
+		return nil
+	}
+	source, err := os.ReadFile(filepath.Join(dir, p.Plugin.Entry))
+	if err != nil {
+		return err
+	}
+	p.EntrySHA256 = scriptSHA256(source)
+	if p.Plugin.APIVersion < 2 {
+		p.LegacyAgentTasks = reviewedLegacyTasks(p.Plugin.Entry, source)
+	}
+	return nil
 }
 
 func packageDir() string { return filepath.Join(datadir.Resolve(DataDir), ".packages") }
@@ -333,10 +355,13 @@ func stageZip(path, source, expectedShort, expectedVersion string) (models.Plugi
 	if count >= maxStoredPackages || used+n > maxPackageStoreBytes {
 		return empty, "", errors.New("plugin package storage limit reached; discard unused packages first")
 	}
+	review := PackageReview{Plugin: info, Digest: digest, Source: source, PermissionsHash: packagePermissions(info.Permissions), CreatedAt: time.Now().UTC()}
+	if e = review.inspectEntry(dir); e != nil {
+		return empty, "", e
+	}
 	if e = os.Rename(f.Name(), packagePath(digest, ".zip")); e != nil {
 		return empty, "", e
 	}
-	review := PackageReview{Plugin: info, Digest: digest, Source: source, PermissionsHash: packagePermissions(info.Permissions), CreatedAt: time.Now().UTC()}
 	if e = savePackage(review); e != nil {
 		_ = os.Remove(packagePath(digest, ".zip"))
 		return empty, "", e
@@ -448,11 +473,17 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || approved.Revoked || approved.ApprovedAt == nil || approved.Plugin.Short != short {
 		return false
 	}
+	if legacyReviewRequired(approved) || legacyReviewRequired(candidate) ||
+		!slices.Equal(approved.LegacyAgentTasks, candidate.LegacyAgentTasks) {
+		return false
+	}
 	installed, err := readManifest(short)
 	if err != nil || st.ApprovedPermissionsHash != approvalPermissionsHash(installed.Permissions) {
 		return false
 	}
-	if installed.APIVersion != candidate.Plugin.APIVersion || (len(candidate.Plugin.AgentTasks) != 0 || len(st.PluginJobTargets) != 0) && candidate.Digest != st.ApprovedPackageDigest {
+	if installed.APIVersion != candidate.Plugin.APIVersion ||
+		(len(candidate.Plugin.AgentTasks) != 0 || len(candidate.LegacyAgentTasks) != 0 || len(st.PluginJobTargets) != 0) &&
+			candidate.Digest != st.ApprovedPackageDigest {
 		return false
 	}
 	return !permissionsExpand(installed.Permissions, candidate.Plugin.Permissions)
@@ -568,7 +599,7 @@ func ListPackages() ([]PackageReview, error) {
 		}
 		if p.CurrentDigest == p.Digest {
 			p.Status = "installed"
-			if packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
+			if !legacyReviewRequired(p) && packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
 				p.Status = "approved"
 			}
 		}
@@ -641,11 +672,8 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		if info.Short != short {
 			return errors.New("archive identity mismatch")
 		}
-		if len(info.AgentTasks) != 0 || info.Permissions.AllowSystemRPC {
-			p.EntrySHA256, err = digestFile(filepath.Join(dir, info.Entry))
-			if err != nil {
-				return err
-			}
+		if err := p.inspectEntry(dir); err != nil {
+			return err
 		}
 	}
 	if action == "discard" && p.CurrentDigest == digest {
@@ -683,7 +711,7 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		return errors.Join(e, savePackage(p))
 	}
 	old := global.stateStore().get(short)
-	if p.CurrentDigest == digest && packageApproved(short, old) &&
+	if !p.RequiresApproval && p.CurrentDigest == digest && packageApproved(short, old) &&
 		old.ApprovedPermissionsHash == approvalPermissionsHash(p.Plugin.Permissions) {
 		p.ApprovedAt = &now
 		p.ApprovedBy = actor

@@ -25,13 +25,14 @@ func PluginJobTasks(short, digest string) []pluginjob.Task {
 		checkPluginEntryPolicy(review.EntrySHA256) != nil {
 		return nil
 	}
+	names := review.Plugin.AgentTasks
 	if review.Plugin.APIVersion < 2 {
-		if review.Plugin.Permissions.AllowSystemRPC {
-			return legacyJobTasks()
+		if !review.Plugin.Permissions.AllowSystemRPC || legacyReviewRequired(review) {
+			return nil
 		}
-		return nil
+		names = review.LegacyAgentTasks
 	}
-	tasks, _ := manifestPluginTasks(review.Plugin.AgentTasks)
+	tasks, _ := manifestPluginTasks(names)
 	return tasks
 }
 

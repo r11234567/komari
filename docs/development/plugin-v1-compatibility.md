@@ -11,8 +11,8 @@ Use the same operation handler for every package that sends a compatible call.
 | `server.registerNotificationChannel` | Registers the original channel ID. Event node data is projected to ordinary notification fields. Plugin channels cannot receive login notifications. |
 | `server.call` for metadata or public monitoring | Dispatches explicit read methods with a guest principal. Private sites keep monitoring data private. |
 | `admin:listClients` | Reads a bounded projection of visible nodes on public sites. Fields include display, hardware and billing information. |
-| `admin:sendNotification` | Accepts the legacy flat event and nested event envelope. Node inputs accept UUIDs only. The host validates visibility, reserves login and bounds event size and rate. |
-| `admin:exec` and `admin:getTaskResultsByTaskId` | The recognized legacy CPU sampling request resolves to `cpuSteal.sample`. Results are scoped to the reviewed package and runtime generation. |
+| `admin:sendNotification` | Accepts the legacy flat event and nested event envelope. The host extracts node UUIDs, discards other node fields and verifies that the UUIDs are visible and unique. Login events are reserved. Event size and rate are bounded. |
+| `admin:exec` and `admin:getTaskResultsByTaskId` | The recognized legacy CPU sampling request resolves to `cpuSteal.sample` if the package review includes that capability. Results are scoped to the reviewed package and runtime generation. |
 | Legacy Agent connection hooks | Observe aggregate visible node presence on public sites. The host supplies a synthetic connection ID. |
 
 To extend the table, define the input schema, capability check, data scope and
@@ -33,12 +33,12 @@ registered RPC methods and exact HTTP routes. Direct HTTP use of arbitrary
 plugin routes on the shared panel origin stays disabled. The public listener
 continues to enforce its own public-site boundaries.
 
-The bridge handles bounded fetch calls. It strips authentication context and
-returns route results in a data envelope. Third-party scripts and unrestricted
-browser connections are outside the iframe policy. Plugins requiring additional
-browser authority need an upstream release that works within those constraints.
-Legacy themes that read the parent document directly use the iframe's own
-styles when the browser denies access.
+The bridge handles bounded fetch calls. A verified plugin-owned HTTP route
+receives a synthetic administrator role without user identifiers or credentials
+and returns its result in a data envelope. The iframe loads packaged scripts and
+styles and supports local form validation and dialog submission. The CSP blocks
+network form submissions, third-party scripts and direct fetch. Legacy themes
+use the iframe's own styles when the browser denies access to the parent document.
 
 ## Package admission and Agent jobs
 
@@ -48,13 +48,20 @@ denylist and denied entry fingerprints are only admission rules. A successful
 match grants nothing. Host execution, listening sockets and unrestricted file
 access are rejected independently of the package name. The first approval
 under the expanded V1 system RPC capability requires fresh review for a package
-previously approved with that permission.
+previously approved with that permission. Open Plugin Approvals to review the
+retained package and confirm with 2FA. Agent tasks are discovered during package
+review from recognized V1 operation and command literals in the entry script.
+The task registry applies the same exact request validation to every package.
 
 A legacy typed task uses the same signed pipeline as the [V2 SDK](plugin-agent-jobs.md).
 Each task requires a selected Agent, local per-package authorization through
-the Rescue helper, a Linux root systemd service and a configured sandbox.
-Older unlock and IPQA scripts that require general Agent commands need an
-upstream update to use the supported V2 task interface.
+the Rescue helper, a Linux root systemd service and a configured sandbox. A
+submission during the 15-second reconnect window can wait for a fresh lease
+stream. Dispatch verifies current node selection and the reconnecting Agent's
+local task grant before signing the lease. The original Unlock Test expects
+shell recovery and cancellation plus raw output. The original IPQA plugin
+expects date-filtered host log and archive data. The V2 probes expose structured
+media checks and a root-prepared JSON snapshot.
 
 The panel still runs MoeJS in its own process. A separate low-privilege
 panel Worker remains an outstanding isolation requirement.

@@ -113,9 +113,16 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 			const server = require("server");
 			function load() {
 				server.route("GET", "/original-route", (req, res) => {
+					const p = req.context.principal;
+					if (req.context.role !== "admin" || p.type !== "user" || !p.roles.includes("admin")) {
+						res.statusCode = 403;
+						res.end("administrator required");
+						return;
+					}
 					res.setHeader("Content-Type", "text/plain");
 					res.setHeader("Set-Cookie", "plugin-only=value");
-					res.end(req.headers.cookie ? "credential reached the plugin" : "fixture response");
+					res.end(req.headers.cookie || req.headers.authorization || req.context.user_uuid || p.user_uuid || p.client_uuid || p.is_api_key
+						? "credential reached the plugin" : "fixture response");
 				});
 			}`,
 	} {
@@ -132,7 +139,10 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.NoError(t, plugin.SetEnabled("route-fixture", true, true))
 
 	engine := gin.New()
-	engine.Use(func(c *gin.Context) { c.Set("principal", rpc.NewUserPrincipal("fixture-admin")) })
+	engine.Use(func(c *gin.Context) {
+		c.Set("principal", rpc.NewUserPrincipal("fixture-admin"))
+		c.Set("uuid", "fixture-admin")
+	})
 	engine.GET("/api/admin/plugin/:short/*filepath", ServePluginFile)
 	engine.POST("/api/admin/plugin-page/bridge", CallPluginPageBridge)
 	const origin = "http://example.com"
@@ -160,6 +170,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, origin+"/api/admin/plugin-page/bridge", bytes.NewReader(body))
 		request.Header.Set("Origin", origin)
 		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer fixture")
 		request.AddCookie(cookie)
 		result := httptest.NewRecorder()
 		engine.ServeHTTP(result, request)

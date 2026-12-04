@@ -124,7 +124,7 @@ func (w *legacyPageResponse) Write(data []byte) (int, error) {
 }
 
 // ServeLegacyAdminPageHTTP projects an exact plugin-owned route into an
-// inert response envelope. It carries no cookies, headers or core principal.
+// inert response envelope with a role-only identity for legacy route checks.
 func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token, method, target, body string) {
 	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
 	if err != nil {
@@ -154,6 +154,8 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		Method: method, URL: parsed, Header: http.Header{"Content-Type": {"application/json"}},
 		Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)),
 	}).WithContext(c.Request.Context())
+	request.Set(principalContextKey, rpc.PrincipalFromRole(rpc.RoleAdmin))
+	request.Set("role", rpc.RoleAdmin)
 	global.routeHandler(short, key, func(current *Instance) bool { return current == inst })(request)
 	status := request.Writer.Status()
 	if response.tooLarge || status < 200 || status > 599 || status >= 300 && status < 400 {

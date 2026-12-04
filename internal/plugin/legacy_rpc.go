@@ -115,7 +115,7 @@ func (b *legacyNotificationBudget) allow(now time.Time) bool {
 
 func bindPluginNotification(req *rpc.JsonRpcRequest) (models.EventMessage, error) {
 	var event models.EventMessage
-	invalid := errors.New("expected a notification event with only UUIDs in clients")
+	invalid := errors.New("expected a notification event with client UUIDs")
 	encoded, err := json.Marshal(req.Params)
 	if err != nil {
 		return event, invalid
@@ -136,7 +136,7 @@ func bindPluginNotification(req *rpc.JsonRpcRequest) (models.EventMessage, error
 		Time    time.Time
 		Message string
 		Emoji   string
-		Clients []struct{ UUID string }
+		Clients []json.RawMessage
 	}
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.DisallowUnknownFields()
@@ -144,7 +144,11 @@ func bindPluginNotification(req *rpc.JsonRpcRequest) (models.EventMessage, error
 		return event, invalid
 	}
 	event.Kind, event.Event, event.Time, event.Message, event.Emoji = payload.Kind, payload.Event, payload.Time, payload.Message, payload.Emoji
-	for _, node := range payload.Clients {
+	for _, raw := range payload.Clients {
+		var node struct{ UUID string }
+		if err := json.Unmarshal(raw, &node); err != nil || strings.TrimSpace(node.UUID) == "" {
+			return models.EventMessage{}, invalid
+		}
 		event.Clients = append(event.Clients, models.Client{UUID: node.UUID})
 	}
 	return event, nil

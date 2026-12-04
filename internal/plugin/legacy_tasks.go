@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Calcium-Ion/moejs/syntax"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
@@ -24,14 +25,58 @@ func scriptSHA256(script []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func legacyJobTasks() []pluginjob.Task {
-	task, _ := pluginjob.ByID(legacyCPUProbe)
-	return []pluginjob.Task{task}
+type legacyTaskAdapter struct {
+	id     pluginjobv1.PluginTask
+	result func(*pluginjobv1.ReportPluginJobRequest) (string, bool)
+}
+
+var legacyCommandTasks = map[string]legacyTaskAdapter{
+	legacyCPUCommand: {
+		id: legacyCPUProbe,
+		result: func(report *pluginjobv1.ReportPluginJobRequest) (string, bool) {
+			sample := report.GetCpuStealSample()
+			if sample == nil {
+				return "", false
+			}
+			return fmt.Sprintf("STEALV1 %d %d", sample.TotalTicks, sample.StealTicks), true
+		},
+	},
+}
+
+// Review uses the same command registry as dispatch. Literal discovery only
+// exposes a candidate for review; dispatch still checks the complete request.
+func reviewedLegacyTasks(entry string, source []byte) []string {
+	names := []string{}
+	script, err := syntax.ParseScript(entry, string(source), syntax.Options{})
+	if err != nil {
+		return names
+	}
+	seenExec := false
+	tasks := make(map[string]bool)
+	syntax.Inspect(script, func(node syntax.Node) bool {
+		literal, ok := node.(*syntax.StringLit)
+		if ok {
+			seenExec = seenExec || literal.Value == "admin:exec"
+			if task, known := pluginjob.ByID(legacyCommandTasks[literal.Value].id); known {
+				tasks[task.Name] = true
+			}
+		}
+		return true
+	})
+	if seenExec {
+		for name := range tasks {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+	}
+	return names
 }
 
 func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	params, _ := req.Params.(map[string]any)
-	if len(params) != 2 || params["command"] != legacyCPUCommand {
+	command, _ := params["command"].(string)
+	task, known := pluginjob.ByID(legacyCommandTasks[command].id)
+	if len(params) != 2 || !known {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy command has no approved typed probe", nil)
 	}
 	var input struct{ Clients []string }
@@ -44,6 +89,9 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 	if err != nil {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "plugin package needs Agent authorization", nil)
 	}
+	if !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(approved pluginjob.Task) bool { return approved.ID == task.ID }) {
+		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy task is outside the package review", nil)
+	}
 	var allowed, denied []string
 	for _, node := range input.Clients {
 		if len(node) == 0 || len(node) > 128 {
@@ -55,7 +103,6 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 			denied = append(denied, node)
 		}
 	}
-	task, _ := pluginjob.ByID(legacyCPUProbe)
 	id, err := PluginJobs.submit(inst.ctx, inst.info.Short, digest, inst.generation, task, []byte("{}"), allowed, denied)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
@@ -85,7 +132,18 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string) (any, 
 	q.prunePendingLocked(time.Now())
 	batch := q.batches[id]
 	if batch == nil || batch.pluginID != inst.info.Short || batch.digest != digest || batch.generation != inst.generation ||
-		batch.task.ID != legacyCPUProbe || time.Since(batch.created) >= pluginJobRetention {
+		time.Since(batch.created) >= pluginJobRetention {
+		q.mu.Unlock()
+		return nil, errors.New("plugin task not found")
+	}
+	var project func(*pluginjobv1.ReportPluginJobRequest) (string, bool)
+	for _, adapter := range legacyCommandTasks {
+		if adapter.id == batch.task.ID {
+			project = adapter.result
+			break
+		}
+	}
+	if project == nil {
 		q.mu.Unlock()
 		return nil, errors.New("plugin task not found")
 	}
@@ -103,10 +161,9 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string) (any, 
 	for node, report := range reports {
 		row := map[string]any{"client": node, "status": "failed"}
 		if report.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED {
-			sample := report.GetCpuStealSample()
-			if sample != nil {
+			if result, ok := project(report); ok {
 				row["status"] = "completed"
-				row["result"] = fmt.Sprintf("STEALV1 %d %d", sample.TotalTicks, sample.StealTicks)
+				row["result"] = result
 			}
 		}
 		rows = append(rows, row)
