@@ -3,6 +3,8 @@ package connectapi
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,10 +16,12 @@ import (
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -44,7 +48,14 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 	if err != nil {
 		return nil, connectError(connect.CodePermissionDenied, nil)
 	}
-	archive, err := openDiagnosticArchive()
+	header, err := diagnostics.Inspect(request.Msg.GetValue())
+	if err != nil || (header.Version == diagnostics.PostQuantumVersion) != onAgentPlane(ctx) {
+		return nil, connectError(connect.CodeInvalidArgument, nil)
+	}
+	if !onAgentPlane(ctx) && !enrollment.AllowsLegacyAgentPlane() {
+		return nil, connectError(connect.CodePermissionDenied, nil)
+	}
+	archive, err := openDiagnosticWriter(header.Version)
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
@@ -71,13 +82,55 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 	return connect.NewResponse(wrapperspb.Bytes(data)), nil
 }
 
-func openDiagnosticArchive() (*diagnosticrecords.Archive, error) {
-	key, err := diagnosticSigningKey(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY"))
+func openDiagnosticWriter(version byte) (*diagnosticrecords.Archive, error) {
+	path := os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
+	if version == diagnostics.PostQuantumVersion {
+		key, err := readDiagnosticKey(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY")), mldsa.PrivateKeySize)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key)
+		return diagnosticrecords.OpenV2(path, key, nil)
+	}
+	key, err := diagnosticSigningKey(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY")))
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key)
-	return diagnosticrecords.Open(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE"), key)
+	return diagnosticrecords.Open(path, key)
+}
+
+func openDiagnosticArchive() (*diagnosticrecords.Archive, error) {
+	path := os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
+	legacy, err := base64.StdEncoding.DecodeString(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY")))
+	if err != nil {
+		return nil, err
+	}
+	legacyPath := strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY"))
+	if legacyPath != "" && len(legacy) == 0 {
+		legacyKey, err := diagnosticSigningKey(legacyPath)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(legacyKey)
+		legacy, err = signatures.Public(signatures.Ed25519, legacyKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var pqPublic []byte
+	if pqPath := strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY")); pqPath != "" {
+		key, err := readDiagnosticKey(pqPath, mldsa.PrivateKeySize)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key)
+		pqPublic, err = signatures.Public(signatures.MLDSA65, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return diagnosticrecords.OpenReadOnly(path, pqPublic, legacy)
 }
 
 func requireDiagnosticAdmin(ctx context.Context) error {
@@ -164,6 +217,10 @@ func diagnosticReply(data []byte) *connect.Response[wrapperspb.BytesValue] {
 }
 
 func diagnosticSigningKey(path string) (ed25519.PrivateKey, error) {
+	return readDiagnosticKey(path, ed25519.PrivateKeySize)
+}
+
+func readDiagnosticKey(path string, size int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -173,10 +230,10 @@ func diagnosticSigningKey(path string) (ed25519.PrivateKey, error) {
 	if err != nil || !info.Mode().IsRegular() || (info.Mode().Perm() != 0o600 && info.Mode().Perm() != 0o400) {
 		return nil, diagnostics.ErrReceipt
 	}
-	key, err := io.ReadAll(io.LimitReader(file, ed25519.PrivateKeySize+1))
-	if err != nil || len(key) != ed25519.PrivateKeySize {
+	key, err := io.ReadAll(io.LimitReader(file, int64(size+1)))
+	if err != nil || len(key) != size {
 		clear(key)
 		return nil, diagnostics.ErrReceipt
 	}
-	return ed25519.PrivateKey(key), nil
+	return key, nil
 }

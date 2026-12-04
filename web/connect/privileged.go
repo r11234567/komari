@@ -176,7 +176,7 @@ func sendRescueEnrollmentWithdrawal(stream *connect.ServerStream[configv1.WatchP
 	if err != nil {
 		return connectError(connect.CodeInternal, err)
 	}
-	keyID, algorithm, signature, err := enrollment.Sign(payload)
+	keyID, algorithm, signature, err := enrollment.SignForAgent(agentID, payload)
 	if err != nil {
 		return connectError(connect.CodeInternal, err)
 	}
@@ -410,7 +410,7 @@ func signedPrivilegedRevision(revision privilegeddelivery.Revision) (*configv1.P
 	if err != nil {
 		return nil, fmt.Errorf("encode signed instruction: %w", err)
 	}
-	keyID, algorithm, signature, err := enrollment.Sign(instruction)
+	keyID, algorithm, signature, err := enrollment.SignForAgent(revision.Client, instruction)
 	if err != nil {
 		return nil, fmt.Errorf("sign privileged revision: %w", err)
 	}

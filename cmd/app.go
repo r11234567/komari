@@ -47,6 +47,7 @@ import (
 	"github.com/komari-monitor/komari/utils/notifier"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/backup"
+	connectapi "github.com/komari-monitor/komari/web/connect"
 	"github.com/komari-monitor/komari/web/connection"
 	installweb "github.com/komari-monitor/komari/web/install"
 	migrationweb "github.com/komari-monitor/komari/web/migration"
@@ -56,6 +57,7 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	storageupdateweb "github.com/komari-monitor/komari/web/storageupdate"
 	upgradeweb "github.com/komari-monitor/komari/web/update"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 // cleanupFunc 是一个关闭阶段执行的清理函数。
@@ -88,6 +90,7 @@ type App struct {
 	panelEngine  *gin.Engine
 	server       *http.Server
 	panelServer  *http.Server
+	agentServer  *http.Server
 	serverCtx    context.Context
 	serverCancel context.CancelFunc
 	addrMu       sync.RWMutex
@@ -772,6 +775,7 @@ func (a *App) BuildRouter() error {
 		r.Use(backup.RejectMutationsWhileRestarting())
 		r.Use(api.APIAuthenticationMiddleware())
 		r.Use(api.IdentityMiddleware())
+		r.Use(connectapi.RequireAgentPlane)
 		rateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 		r.Use(rateLimiter.Middleware())
 		r.Use(foregroundHistoryObserverMiddleware())
@@ -843,6 +847,7 @@ func (a *App) BuildRouter() error {
 	panelEngine.Use(backup.RejectMutationsWhileRestarting())
 	panelEngine.Use(api.APIAuthenticationMiddleware())
 	panelEngine.Use(api.IdentityMiddleware())
+	panelEngine.Use(connectapi.RequireAgentPlane)
 	panelRateLimiter := security.NewRateLimitController(a.settings.RateLimitEnabled)
 	panelEngine.Use(panelRateLimiter.Middleware())
 	panelEngine.Use(foregroundHistoryObserverMiddleware())
@@ -866,6 +871,44 @@ func (a *App) BuildRouter() error {
 // Run 启动 HTTP 服务并阻塞直到收到中断信号或服务异常退出。
 func (a *App) Run() error {
 	var publicHandler http.Handler = a.engine
+	var panelHandler http.Handler = a.panelEngine
+	agentAddr := strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN"))
+	var agentLn net.Listener
+	if agentAddr != "" {
+		if flags.EffectivePanelOrigin() == "" {
+			return errors.New("set KOMARI_PANEL_ORIGIN for Agent enrollment approval")
+		}
+		cfg, err := loadAgentTLSConfig()
+		if err != nil {
+			return fmt.Errorf("Agent TLS: %w", err)
+		}
+		agentLn, err = net.Listen("tcp", agentAddr)
+		if err != nil {
+			return fmt.Errorf("listen Agent TLS (%s): %w", agentAddr, err)
+		}
+		defer agentLn.Close()
+		var agentHandler http.Handler = a.engine
+		if a.panelEngine != nil {
+			agentHandler = a.panelEngine
+		}
+		// Serve the same handlers so session leases, replay state and
+		// one-shot transfers are shared with the management panel.
+		a.agentServer = newAgentTLSServer(agentAddr, connectapi.AgentPlane(agentHandler), cfg)
+		if !enrollment.AllowsLegacyAgentPlane() {
+			var remaining int64
+			err := dbcore.GetDBInstance().Model(&models.AgentCredential{}).
+				Where("revoked_at IS NULL AND key_algorithm IN ?", []int32{0, int32(signatures.Ed25519)}).
+				Count(&remaining).Error
+			if err != nil {
+				logger.Warnf("agent-tls", "Could not count unmigrated Agent credentials: %v", err)
+			} else if remaining > 0 {
+				logger.Warnf("agent-tls", "Legacy Agent transport is disabled with %d unrevoked classic Agent credentials still registered. Check the migration before cutting off legacy traffic.", remaining)
+			}
+		}
+		if a.panelEngine != nil {
+			panelHandler = connectapi.WithoutAgentPlane(panelHandler)
+		}
+	}
 	if a.panelEngine != nil {
 		hooks := plugin.WrapHandler(publicHandler)
 		origin := flags.EffectivePublicOrigin()
@@ -876,6 +919,9 @@ func (a *App) Run() error {
 			}
 			hooks.ServeHTTP(w, r)
 		})
+	}
+	if a.agentServer != nil {
+		publicHandler = connectapi.WithoutAgentPlane(publicHandler)
 	}
 	httpsSettings, err := httpsserver.LoadSettings()
 	if err != nil {
@@ -925,9 +971,9 @@ func (a *App) Run() error {
 	a.server = newH2CServer(a.PublicAddr(), rootHandler)
 	a.server.BaseContext = baseContextFn
 
-	serverErr := make(chan error, 2)
+	serverErr := make(chan error, 3)
 	if panelLn != nil {
-		a.panelServer = newH2CServer(a.PanelAddr(), a.panelEngine)
+		a.panelServer = newH2CServer(a.PanelAddr(), panelHandler)
 		a.panelServer.BaseContext = baseContextFn
 		logger.Infof("server", "Starting split listeners: public=%s panel=%s ...", a.PublicAddr(), a.PanelAddr())
 		go func() {
@@ -938,6 +984,15 @@ func (a *App) Run() error {
 	} else {
 		a.panelServer = nil
 		logger.Infof("server", "Starting server on %s ...", a.PublicAddr())
+	}
+	if agentLn != nil {
+		a.agentServer.BaseContext = baseContextFn
+		logger.Infof("server", "Starting Agent TLS listener on %s", agentLn.Addr())
+		go func() {
+			if err := a.agentServer.ServeTLS(agentLn, "", ""); err != nil && err != http.ErrServerClosed {
+				serverErr <- fmt.Errorf("Agent TLS listener: %w", err)
+			}
+		}()
 	}
 
 	go func() {
@@ -1016,7 +1071,7 @@ func (a *App) stopHTTPServers() error {
 	servers := []struct {
 		name string
 		http *http.Server
-	}{{"panel", a.panelServer}, {"public", a.server}}
+	}{{"panel", a.panelServer}, {"public", a.server}, {"agent TLS", a.agentServer}}
 	results := make(chan error, len(servers))
 	for _, server := range servers {
 		if server.http == nil {
@@ -1032,7 +1087,11 @@ func (a *App) stopHTTPServers() error {
 			results <- err
 		}()
 	}
-	return errors.Join(<-results, <-results)
+	var err error
+	for range len(servers) {
+		err = errors.Join(err, <-results)
+	}
+	return err
 }
 
 // onFatal 处理 HTTP 服务致命错误：尽力释放已登记资源。

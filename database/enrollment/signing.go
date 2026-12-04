@@ -13,12 +13,13 @@ package enrollment
 // machine at once.
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,23 +28,31 @@ import (
 	"github.com/komari-monitor/komari/utils/secureconfig"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gorm.io/gorm"
 )
 
-// algorithmEd25519 mirrors securityv1.SIGNATURE_ALGORITHM_ED25519 without
-// importing the generated package into the database layer.
-const algorithmEd25519 int32 = 1
-
 var signingKeyLock sync.Mutex
+
+func ControlSigningAlgorithm() securityv1.SignatureAlgorithm {
+	if strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
+		return signatures.MLDSA65
+	}
+	return signatures.Ed25519
+}
+
+func AllowsLegacyAgentPlane() bool {
+	return ControlSigningAlgorithm() == signatures.Ed25519 || os.Getenv("KOMARI_AGENT_PQ_ALLOW_LEGACY") == "1"
+}
 
 // SigningKey is a usable control-plane key pair.
 type SigningKey struct {
 	KeyID      string
 	Algorithm  int32
-	PublicKey  ed25519.PublicKey
-	PrivateKey ed25519.PrivateKey
+	PublicKey  []byte
+	PrivateKey []byte
 	Revision   uint64
 }
 
@@ -53,13 +62,31 @@ type SigningKey struct {
 // gets it, rather than silently shipping unsigned instructions because a
 // setup step was missed.
 func ActiveSigningKey() (SigningKey, error) {
-	signingKeyLock.Lock()
-	defer signingKeyLock.Unlock()
-	return activeSigningKey()
+	return ActiveSigningKeyFor(ControlSigningAlgorithm())
 }
 
-func activeSigningKey() (SigningKey, error) {
-	keys, err := ListControlPlaneKeys()
+func ActiveSigningKeyFor(algorithm securityv1.SignatureAlgorithm) (SigningKey, error) {
+	signingKeyLock.Lock()
+	defer signingKeyLock.Unlock()
+	return activeSigningKey(algorithm)
+}
+
+func ActiveSigningKeyForAgent(agentID string) (SigningKey, error) {
+	algorithm := ControlSigningAlgorithm()
+	if algorithm == signatures.MLDSA65 && AllowsLegacyAgentPlane() {
+		credential, err := GetCredential(agentID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return SigningKey{}, err
+		}
+		if credential.KeyAlgorithm != int32(signatures.MLDSA65) {
+			algorithm = signatures.Ed25519
+		}
+	}
+	return ActiveSigningKeyFor(algorithm)
+}
+
+func activeSigningKey(algorithm securityv1.SignatureAlgorithm) (SigningKey, error) {
+	keys, err := listControlPlaneKeys(algorithm)
 	if err != nil {
 		return SigningKey{}, err
 	}
@@ -76,37 +103,42 @@ func activeSigningKey() (SigningKey, error) {
 	if len(keys) != 0 {
 		return SigningKey{}, errors.New("no active control plane signing key can be used")
 	}
-	return createSigningKey(now, SigningKey{}, now)
+	return createSigningKey(now, SigningKey{}, now, algorithm)
 }
 
 // ListControlPlaneKeys returns every published key, newest first.
 func ListControlPlaneKeys() ([]models.ControlPlaneKey, error) {
+	return listControlPlaneKeys(ControlSigningAlgorithm())
+}
+
+func listControlPlaneKeys(algorithm securityv1.SignatureAlgorithm) ([]models.ControlPlaneKey, error) {
 	var rows []models.ControlPlaneKey
-	if err := dbcore.GetDBInstance().Order("trust_revision DESC, created_at DESC, key_id DESC").Find(&rows).Error; err != nil {
+	if err := dbcore.GetDBInstance().Where("algorithm = ?", algorithm).Order("trust_revision DESC, created_at DESC, key_id DESC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	return rows, nil
 }
 
 // TrustSigningState snapshots the current signer and its published history.
-func TrustSigningState() (SigningKey, []models.ControlPlaneKey, error) {
+func TrustSigningState(algorithm securityv1.SignatureAlgorithm) (SigningKey, []models.ControlPlaneKey, error) {
 	signingKeyLock.Lock()
 	defer signingKeyLock.Unlock()
-	key, err := activeSigningKey()
+	key, err := activeSigningKey(algorithm)
 	if err != nil {
 		return SigningKey{}, nil, err
 	}
-	keys, err := ListControlPlaneKeys()
+	keys, err := listControlPlaneKeys(algorithm)
 	return key, keys, err
 }
 
 // Sign produces a detached signature over payload with the active key.
-func Sign(payload []byte) (keyID string, algorithm int32, signature []byte, err error) {
-	key, err := ActiveSigningKey()
+func SignForAgent(agentID string, payload []byte) (keyID string, algorithm int32, signature []byte, err error) {
+	key, err := ActiveSigningKeyForAgent(agentID)
 	if err != nil {
 		return "", 0, nil, err
 	}
-	return key.KeyID, key.Algorithm, ed25519.Sign(key.PrivateKey, payload), nil
+	signature, err = signatures.Sign(securityv1.SignatureAlgorithm(key.Algorithm), key.PrivateKey, payload)
+	return key.KeyID, key.Algorithm, signature, err
 }
 
 // RotateSigningKey publishes a new key and retires the current one after a
@@ -118,16 +150,16 @@ func Sign(payload []byte) (keyID string, algorithm int32, signature []byte, err 
 func RotateSigningKey(grace time.Duration) (SigningKey, error) {
 	signingKeyLock.Lock()
 	defer signingKeyLock.Unlock()
-	previous, err := activeSigningKey()
+	previous, err := activeSigningKey(ControlSigningAlgorithm())
 	if err != nil {
 		return SigningKey{}, err
 	}
 	now := time.Now().UTC()
-	return createSigningKey(now, previous, now.Add(max(grace, 0)))
+	return createSigningKey(now, previous, now.Add(max(grace, 0)), securityv1.SignatureAlgorithm(previous.Algorithm))
 }
 
-func createSigningKey(now time.Time, previous SigningKey, retireAt time.Time) (SigningKey, error) {
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+func createSigningKey(now time.Time, previous SigningKey, retireAt time.Time, algorithm securityv1.SignatureAlgorithm) (SigningKey, error) {
+	public, private, err := signatures.Generate(algorithm)
 	if err != nil {
 		return SigningKey{}, fmt.Errorf("generate control plane signing key: %w", err)
 	}
@@ -141,7 +173,7 @@ func createSigningKey(now time.Time, previous SigningKey, retireAt time.Time) (S
 
 	row := models.ControlPlaneKey{
 		KeyID:         keyID,
-		Algorithm:     algorithmEd25519,
+		Algorithm:     int32(algorithm),
 		PublicKey:     base64.StdEncoding.EncodeToString(public),
 		NotBefore:     now,
 		CreatedAt:     now,
@@ -151,20 +183,24 @@ func createSigningKey(now time.Time, previous SigningKey, retireAt time.Time) (S
 		row.TrustRevision = previous.Revision + 1
 		rotation := &enrollmentv1.TrustKeyRotation{
 			PreviousKeyId: previous.KeyID, Revision: row.TrustRevision,
-			Key: &securityv1.PublicKey{KeyId: keyID, Value: public, Algorithm: securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519, NotBefore: timestamppb.New(now)},
+			Key: &securityv1.PublicKey{KeyId: keyID, Value: public, Algorithm: algorithm, NotBefore: timestamppb.New(now)},
 		}
 		binding, err := proto.Marshal(rotation)
 		if err != nil {
 			return SigningKey{}, err
 		}
-		row.RotationProof, err = proto.Marshal(previous.Envelope(binding))
+		proof, err := previous.Envelope(binding)
+		if err != nil {
+			return SigningKey{}, err
+		}
+		row.RotationProof, err = proto.Marshal(proof)
 		if err != nil {
 			return SigningKey{}, err
 		}
 	}
 	if err := dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
 		if previous.KeyID != "" {
-			if err := tx.Model(&models.ControlPlaneKey{}).Where("not_after IS NULL OR not_after > ?", retireAt).
+			if err := tx.Model(&models.ControlPlaneKey{}).Where("algorithm = ? AND (not_after IS NULL OR not_after > ?)", algorithm, retireAt).
 				Updates(map[string]any{"not_after": retireAt, "updated_at": now}).Error; err != nil {
 				return err
 			}
@@ -176,13 +212,18 @@ func createSigningKey(now time.Time, previous SigningKey, retireAt time.Time) (S
 	}); err != nil {
 		return SigningKey{}, err
 	}
-	return SigningKey{KeyID: keyID, Algorithm: algorithmEd25519, PublicKey: public, PrivateKey: private, Revision: row.TrustRevision}, nil
+	return SigningKey{KeyID: keyID, Algorithm: int32(algorithm), PublicKey: public, PrivateKey: private, Revision: row.TrustRevision}, nil
 }
 
-func (key SigningKey) Envelope(payload []byte) *securityv1.SignedEnvelope {
+func (key SigningKey) Envelope(payload []byte) (*securityv1.SignedEnvelope, error) {
+	algorithm := securityv1.SignatureAlgorithm(key.Algorithm)
+	signature, err := signatures.Sign(algorithm, key.PrivateKey, payload)
+	if err != nil {
+		return nil, err
+	}
 	return &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{
-		{Algorithm: securityv1.SignatureAlgorithm(key.Algorithm), KeyId: key.KeyID, Value: ed25519.Sign(key.PrivateKey, payload)},
-	}}
+		{Algorithm: algorithm, KeyId: key.KeyID, Value: signature},
+	}}, nil
 }
 
 func loadPrivateKey(key models.ControlPlaneKey) (SigningKey, error) {
@@ -195,18 +236,19 @@ func loadPrivateKey(key models.ControlPlaneKey) (SigningKey, error) {
 		return SigningKey{}, fmt.Errorf("unseal control plane signing key: %w", err)
 	}
 	private, err := base64.StdEncoding.DecodeString(plaintext)
-	if err != nil || len(private) != ed25519.PrivateKeySize {
+	if err != nil {
 		return SigningKey{}, errors.New("stored control plane signing key is malformed")
 	}
 	public, err := base64.StdEncoding.DecodeString(key.PublicKey)
-	if err != nil || len(public) != ed25519.PublicKeySize {
+	if err != nil {
 		return SigningKey{}, errors.New("stored control plane public key is malformed")
 	}
-	if !ed25519.PublicKey(public).Equal(ed25519.PrivateKey(private).Public()) {
+	derived, err := signatures.Public(securityv1.SignatureAlgorithm(key.Algorithm), private)
+	if err != nil || !bytes.Equal(public, derived) {
 		return SigningKey{}, errors.New("stored control plane key pair does not match")
 	}
 	return SigningKey{
 		KeyID: key.KeyID, Algorithm: key.Algorithm,
-		PublicKey: ed25519.PublicKey(public), PrivateKey: ed25519.PrivateKey(private), Revision: max(1, key.TrustRevision),
+		PublicKey: public, PrivateKey: private, Revision: max(1, key.TrustRevision),
 	}, nil
 }
