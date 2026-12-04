@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
 	"github.com/spf13/cobra"
 )
 
@@ -25,15 +25,15 @@ func init() {
 				return errors.New("supply both --decryption-key-file and --record-output to open a verified archive")
 			}
 			key, err := base64.StdEncoding.DecodeString(receiptKey)
-			if err != nil || len(key) != ed25519.PublicKeySize {
-				return errors.New("supply a base64 Ed25519 receipt public key")
+			if err != nil || signatures.PublicAlgorithm(key) == 0 {
+				return errors.New("supply a base64 receipt public key")
 			}
 			file, err := os.Open(args[0])
 			if err != nil {
 				return err
 			}
 			defer file.Close()
-			header, receipt, envelope, err := diagnosticrecords.VerifyBundle(file, ed25519.PublicKey(key))
+			header, receipt, envelope, err := diagnosticrecords.VerifyBundle(file, key)
 			if err != nil {
 				return err
 			}
@@ -47,8 +47,8 @@ func init() {
 			return err
 		},
 	}
-	command.Flags().StringVar(&receiptKey, "receipt-public-key", "", "independently trusted Ed25519 receipt public key in base64")
-	command.Flags().StringVar(&decryptionKeyPath, "decryption-key-file", "", "local panel X25519 private key file")
+	command.Flags().StringVar(&receiptKey, "receipt-public-key", "", "independently trusted receipt public key in base64")
+	command.Flags().StringVar(&decryptionKeyPath, "decryption-key-file", "", "offline recipient private key file")
 	command.Flags().StringVar(&recordPath, "record-output", "", "new private file for the decrypted record")
 	RootCmd.AddCommand(command)
 	RootCmd.AddCommand(&cobra.Command{
@@ -71,17 +71,17 @@ func initForensicKeys(path string, out io.Writer) error {
 	if err != nil || info.Mode().Perm() != 0o700 {
 		return errors.New("key directory must have mode 0700")
 	}
-	recipientPublic, recipientPrivate, err := diagnostics.GenerateKey()
+	recipientPublic, recipientPrivate, err := diagnostics.GenerateKeyV2()
 	if err != nil {
 		return err
 	}
 	defer clear(recipientPrivate)
-	receiptPublic, receiptPrivate, err := ed25519.GenerateKey(nil)
+	receiptPublic, receiptPrivate, err := signatures.Generate(signatures.MLDSA65)
 	if err != nil {
 		return err
 	}
 	defer clear(receiptPrivate)
-	const recipientName, receiptName = "forensic-recipient.key", "forensic-receipt.key"
+	const recipientName, receiptName = "forensic-recipient-v2.key", "forensic-receipt-v2.key"
 	if err := writeNewForensicKey(dir, recipientName, recipientPrivate); err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func openVerifiedForensicRecord(keyPath, recordPath string, envelope []byte) err
 		return err
 	}
 	defer file.Close()
-	const keySize = 32
+	const keySize = diagnostics.RecipientPrivateKeySize
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || (info.Mode().Perm() != 0o400 && info.Mode().Perm() != 0o600) {
 		return errors.New("decryption key must be a private regular file")

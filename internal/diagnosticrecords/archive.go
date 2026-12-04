@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 const maxArchiveRecords = 4096
@@ -78,12 +79,28 @@ func ValidName(name string) bool { return bundleName.MatchString(name) }
 // Archive writes unique immutable entries on a local filesystem. A trusted
 // deployment protects this directory and configures separate off-host retention.
 type Archive struct {
-	dir     *os.Root
-	signing ed25519.PrivateKey
+	dir          *os.Root
+	signing      []byte
+	public       []byte
+	legacyPublic []byte
+	version      byte
 }
 
 func Open(path string, signing ed25519.PrivateKey) (*Archive, error) {
-	if len(signing) != ed25519.PrivateKeySize {
+	return open(path, signing, nil, diagnostics.Version)
+}
+
+func OpenV2(path string, signing, legacyPublic []byte) (*Archive, error) {
+	return open(path, signing, legacyPublic, diagnostics.PostQuantumVersion)
+}
+
+func open(path string, signing, legacyPublic []byte, version byte) (*Archive, error) {
+	algorithm := signatures.Ed25519
+	if version == diagnostics.PostQuantumVersion {
+		algorithm = signatures.MLDSA65
+	}
+	public, err := signatures.Public(algorithm, signing)
+	if err != nil || (len(legacyPublic) > 0 && signatures.PublicAlgorithm(legacyPublic) != signatures.Ed25519) {
 		return nil, diagnostics.ErrReceipt
 	}
 	root, err := os.OpenRoot(path)
@@ -95,7 +112,7 @@ func Open(path string, signing ed25519.PrivateKey) (*Archive, error) {
 		_ = root.Close()
 		return nil, errors.New("diagnostic archive requires a private directory")
 	}
-	return &Archive{dir: root, signing: bytes.Clone(signing)}, nil
+	return &Archive{dir: root, signing: bytes.Clone(signing), public: public, legacyPublic: bytes.Clone(legacyPublic), version: version}, nil
 }
 
 func (a *Archive) Close() error {
@@ -109,6 +126,9 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 	header, err := diagnostics.Inspect(envelope)
 	if err != nil {
 		return diagnostics.Receipt{}, err
+	}
+	if header.Version != a.version {
+		return diagnostics.Receipt{}, diagnostics.ErrEnvelope
 	}
 	if header.Node != node {
 		return diagnostics.Receipt{}, ErrIdentity
@@ -155,7 +175,12 @@ func (a *Archive) Put(node [16]byte, envelope []byte) (diagnostics.Receipt, erro
 		return diagnostics.Receipt{}, err
 	}
 	defer file.Close()
-	receipt, err := diagnostics.SignReceipt(a.signing, envelope, time.Now())
+	var receipt diagnostics.Receipt
+	if a.version == diagnostics.PostQuantumVersion {
+		receipt, err = diagnostics.SignReceiptV2(a.signing, envelope, time.Now())
+	} else {
+		receipt, err = diagnostics.SignReceipt(a.signing, envelope, time.Now())
+	}
 	if err != nil {
 		_ = file.Close()
 		return diagnostics.Receipt{}, err
@@ -284,7 +309,7 @@ func (a *Archive) Read(header diagnostics.Header) ([]byte, diagnostics.Receipt, 
 		return nil, diagnostics.Receipt{}, err
 	}
 	defer file.Close()
-	stored, receipt, envelope, err := VerifyBundle(file, a.signing.Public().(ed25519.PublicKey))
+	stored, receipt, envelope, err := verifyBundle(file, a.receiptKey)
 	if err != nil || stored.Node != header.Node || stored.Stream != header.Stream || stored.Sequence != header.Sequence {
 		return nil, diagnostics.Receipt{}, errors.New("stored diagnostic identity mismatch")
 	}
@@ -334,11 +359,18 @@ func (a *Archive) Download(name string) ([]byte, error) {
 	if err != nil || len(data) > MaxBundleSize {
 		return nil, errors.New("invalid stored diagnostic archive")
 	}
-	header, _, _, err := VerifyBundle(bytes.NewReader(data), a.signing.Public().(ed25519.PublicKey))
+	header, _, _, err := verifyBundle(bytes.NewReader(data), a.receiptKey)
 	if err != nil || recordName(header) != name {
 		return nil, errors.New("diagnostic archive failed verification")
 	}
 	return data, nil
+}
+
+func (a *Archive) receiptKey(version byte) []byte {
+	if version == a.version {
+		return a.public
+	}
+	return a.legacyPublic
 }
 
 func recordName(h diagnostics.Header) string {

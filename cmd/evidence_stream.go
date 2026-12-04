@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,6 +9,7 @@ import (
 	"fmt"
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
 	"github.com/spf13/cobra"
 	"io"
 	"os"
@@ -20,7 +20,7 @@ func init() {
 	var pub, key, out string
 	c := &cobra.Command{Use: "restore-evidence-stream CHUNK.tar.gz ... MANIFEST.tar.gz", Short: "Verify a complete local import and restore its bytes to a new file", Args: cobra.RangeArgs(2, 257), RunE: func(c *cobra.Command, args []string) error {
 		k, e := base64.StdEncoding.DecodeString(pub)
-		if e != nil || len(k) != ed25519.PublicKeySize {
+		if e != nil || signatures.PublicAlgorithm(k) == 0 {
 			return diagnostics.ErrReceipt
 		}
 		f, e := os.Open(key)
@@ -32,19 +32,19 @@ func init() {
 		if e != nil || !s.Mode().IsRegular() || (s.Mode().Perm() != 0400 && s.Mode().Perm() != 0600) {
 			return diagnostics.ErrKey
 		}
-		d, e := io.ReadAll(io.LimitReader(f, 33))
+		d, e := io.ReadAll(io.LimitReader(f, diagnostics.RecipientPrivateKeySize+1))
 		defer clear(d)
-		if e != nil || len(d) != 32 {
+		if e != nil || len(d) != diagnostics.RecipientPrivateKeySize {
 			return diagnostics.ErrKey
 		}
 		return restoreStream(args, k, d, out)
 	}}
-	c.Flags().StringVar(&pub, "receipt-public-key", "", "trusted Ed25519 receipt public key, base64")
+	c.Flags().StringVar(&pub, "receipt-public-key", "", "trusted receipt public key, base64")
 	c.Flags().StringVar(&key, "decryption-key-file", "", "private recipient key file")
 	c.Flags().StringVar(&out, "output", "", "new file for the verified original")
 	RootCmd.AddCommand(c)
 }
-func restoreStream(paths []string, pub ed25519.PublicKey, private []byte, out string) error {
+func restoreStream(paths []string, pub []byte, private []byte, out string) error {
 	if len(paths) < 2 || len(paths) > 257 || out == "" {
 		return errors.New("provide one complete stream and a new output path")
 	}
@@ -70,7 +70,7 @@ func restoreStream(paths []string, pub ed25519.PublicKey, private []byte, out st
 		if i == 0 {
 			first = hdr
 		}
-		if hdr.Node != first.Node || hdr.Stream != first.Stream || hdr.KeyID != first.KeyID || hdr.Sequence != uint64(i+1) {
+		if hdr.Version != first.Version || hdr.Node != first.Node || hdr.Stream != first.Stream || hdr.KeyID != first.KeyID || hdr.Sequence != uint64(i+1) {
 			return errors.New("mixed stream, duplicate or missing sequence")
 		}
 		_, b, e := diagnostics.Open(private, enc)

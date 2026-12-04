@@ -109,7 +109,7 @@ func signHostOperation(op *hostv1.HostOperation) error {
 	if err != nil {
 		return err
 	}
-	key, algorithm, value, err := enrollment.Sign(payload)
+	key, algorithm, value, err := enrollment.SignForAgent(op.Authorization.AgentId, payload)
 	if err != nil {
 		return err
 	}

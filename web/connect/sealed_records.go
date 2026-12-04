@@ -3,6 +3,8 @@ package connectapi
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -72,12 +74,25 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 }
 
 func openDiagnosticArchive() (*diagnosticrecords.Archive, error) {
+	path := os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
+	if strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
+		key, err := readDiagnosticKey(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY"), mldsa.PrivateKeySize)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key)
+		legacy, err := base64.StdEncoding.DecodeString(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY"))
+		if err != nil {
+			return nil, err
+		}
+		return diagnosticrecords.OpenV2(path, key, legacy)
+	}
 	key, err := diagnosticSigningKey(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY"))
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key)
-	return diagnosticrecords.Open(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE"), key)
+	return diagnosticrecords.Open(path, key)
 }
 
 func requireDiagnosticAdmin(ctx context.Context) error {
@@ -164,6 +179,10 @@ func diagnosticReply(data []byte) *connect.Response[wrapperspb.BytesValue] {
 }
 
 func diagnosticSigningKey(path string) (ed25519.PrivateKey, error) {
+	return readDiagnosticKey(path, ed25519.PrivateKeySize)
+}
+
+func readDiagnosticKey(path string, size int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -173,10 +192,10 @@ func diagnosticSigningKey(path string) (ed25519.PrivateKey, error) {
 	if err != nil || !info.Mode().IsRegular() || (info.Mode().Perm() != 0o600 && info.Mode().Perm() != 0o400) {
 		return nil, diagnostics.ErrReceipt
 	}
-	key, err := io.ReadAll(io.LimitReader(file, ed25519.PrivateKeySize+1))
-	if err != nil || len(key) != ed25519.PrivateKeySize {
+	key, err := io.ReadAll(io.LimitReader(file, int64(size+1)))
+	if err != nil || len(key) != size {
 		clear(key)
 		return nil, diagnostics.ErrReceipt
 	}
-	return ed25519.PrivateKey(key), nil
+	return key, nil
 }

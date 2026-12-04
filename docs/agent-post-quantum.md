@@ -1,0 +1,93 @@
+# 主控与 Agent 的后量子迁移
+
+Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和 ML-DSA-65 证书链。Agent 身份、DPoP、续期回执与主控下发的控制签名使用 ML-DSA-65。专用入口要求完整握手，拒绝仅使用传统算法的连接和跨源请求。Web 管理端继续使用现有入口。Rescue 临时 SSH 的客户端直接连接节点 sshd，SSH 密钥交换和主机认证由节点及 SSH 客户端管理。
+
+## 准备
+
+1. 以同一 `komari-proto` 版本构建主控、Web、Agent、Host 和 Rescue，Go 使用 `.go-version` 锁定的版本。保留主控数据库、加密配置主密钥和已验证的历史归档密钥。记录每个 Agent 的 UUID、服务账号、凭据文件、状态文件及已批准的特权。
+2. 建立独立的 ML-DSA-65 Agent CA。以下示例使用支持 ML-DSA 的 OpenSSL 3.5 或更高版本。CA 私钥留在离线签发机，主控只持有服务端私钥及证书链。将示例 DNS 名替换为 Agent 实际访问的域名。
+
+   ```sh
+   umask 077
+   openssl req -new -x509 -newkey ML-DSA-65 -noenc -days 3650 \
+     -keyout agent-ca.key -out agent-ca.pem -subj '/CN=Komari Agent CA' \
+     -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+     -addext 'keyUsage=critical,keyCertSign,cRLSign'
+
+   openssl req -new -newkey ML-DSA-65 -noenc \
+     -keyout agent-tls-request.key -out agent-tls.csr -subj '/CN=agent.example.com'
+   openssl pkey -in agent-tls-request.key -out agent-tls.key \
+     -provparam ml-dsa.output_formats=seed-only
+   printf '%s\n' 'subjectAltName=DNS:agent.example.com' \
+     'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
+     'extendedKeyUsage=serverAuth' > agent-tls.ext
+   openssl x509 -req -in agent-tls.csr -CA agent-ca.pem -CAkey agent-ca.key \
+     -CAcreateserial -days 90 -extfile agent-tls.ext -out agent-tls.pem
+   openssl verify -purpose sslserver -verify_hostname agent.example.com \
+     -CAfile agent-ca.pem agent-tls.pem
+   ```
+
+   主控加载 seed-only PKCS#8 格式的 `agent-tls.key`。签发目录以 `0700` 保护，部署时仅复制服务端证书及 seed-only 私钥。
+
+3. 经独立可信渠道核对 CA 指纹并向各节点分发 `agent-ca.pem`。在 Linux 受 Host 管理的节点上，CA 必须由 root 控制且服务账号可读。主控设置以下变量。容器需发布专用 TCP 端口并挂载证书。若经过负载均衡，使用四层透传，让主控进程完成 TLS 握手。
+
+   ```sh
+   KOMARI_AGENT_PQ_LISTEN=0.0.0.0:25874
+   KOMARI_AGENT_PQ_CERT=/etc/komari/pq/agent-tls.pem
+   KOMARI_AGENT_PQ_KEY=/etc/komari/pq/agent-tls.key
+   KOMARI_PANEL_ORIGIN=https://panel.example.com
+   KOMARI_AGENT_PQ_ALLOW_LEGACY=1
+   ```
+
+4. 发布团队独立生成 ML-DSA-65 发布签名密钥。发布和 Snapshot 工作流从 `KOMARI_RELEASE_SIGNING_KEY` secret 读取 Go ML-DSA-65 私钥种子的 Base64，从 `KOMARI_RELEASE_SIGNING_KEY_ID` 和 `KOMARI_RELEASE_SIGNING_PUBLIC_JSON` 读取已审阅的公开参数。JSON 字段为 `algorithm`（`ML-DSA-65`）、`key_id` 和 `public_key`（1952 字节原始公钥的 Base64）。独立向节点分发这一公钥文件。后量子安装和更新将它通过 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 传给安装器，要求本地 OpenSSL 支持 ML-DSA。为 Agent、Host、Rescue 使用同一版本的各自签名清单。提前确认旧版本安装器和不含 ML-DSA 支持的 OpenSSL 不在新发布的引导路径中。
+
+## 分批切换
+
+1. 先在一个测试节点停止 Agent 和已安装的 Rescue helper，解决 Host 待处理事务，备份状态文件。用新版安装器和独立分发的 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 安装已验证的新程序。已安装 Rescue 的 Linux 节点将发布公钥放在 root 控制的绝对路径，协调升级会用它逐一验证 Agent、Host 和 Rescue，并保留服务原状态。确认两个服务均已停止，再用原服务账号与原本的状态路径执行下列命令。已有登记必须通过 `reauth` 保留 UUID。只有旧式静态令牌的节点可使用 `login`，由管理员在审批页选中原节点。生产节点的真实 UUID 应来自现有清单。
+
+   ```sh
+   export KOMARI_AGENT_PQ_CA=/etc/komari/pq/agent-ca.pem
+   komari-agent --credentials-file /path/to/credentials.json \
+     --privileged-state-file /path/to/privileged.json \
+     reauth --pq-endpoint https://agent.example.com:25874
+   ```
+
+2. 管理员核对审批页的节点、签名钥及设备信息后绑定原节点。凭据文件会保存 CA 路径，后续运行会重新加载这份 CA。迁移会替换旧凭据并重置旧签名对应的特权审批，活动终端与文件操作需要重新发起。原节点数据和普通配置继续使用。
+3. 受 Host 管理的 Linux 节点使用相同的 CA、原服务账号和 Agent UUID 更新 root 管理的信任。用审批页及独立发布密钥文件核对下列公钥。
+
+   ```sh
+   komari-host trust --migrate-pq --manifest /etc/komari/services/komari-agent.json \
+     --endpoint https://agent.example.com:25874 --agent-id "$NODE_UUID" \
+     --pq-ca /etc/komari/pq/agent-ca.pem --service-user "$ORIGINAL_SERVICE_USER" \
+     --panel-key-id "$PANEL_KEY_ID" --panel-public-key "$PANEL_PUBLIC_KEY" \
+     --release-key-id "$RELEASE_KEY_ID" --release-public-key "$RELEASE_PUBLIC_KEY"
+   ```
+
+4. 启动 Agent。核对原 UUID 的新上报及历史数据。重新批准 Host、特权配置和 Rescue 后，再启动并验证 Helper。分批执行直到每个要保留的节点均完成登记和报告。清除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 后重启主控，检查普通入口关闭 Agent 路由，已迁移节点能够重连。恢复备份时也应保留后量子监听与 CA，按需重新审批受影响节点。
+
+## 证据归档
+
+对新证据，`komari init-forensic-keys PRIVATE_DIRECTORY` 在权限 `0700` 的目录中生成 v2 密钥。离线保存 `forensic-recipient-v2.key`。归档主控在 `KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY` 指定回执签名文件 `forensic-receipt-v2.key`。已有 v1 归档通过 `KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY` 提供原 Ed25519 回执公钥（Base64）。读取旧信封仍需要原离线解密密钥。新版写入使用 Go 的 X-Wing HPKE、HKDF-SHA256、AES-256-GCM 和 ML-DSA-65 回执。X-Wing 的 HPKE 绑定随 IETF 草案实现，需要固定协议库和 Go 版本，验证互操作后再扩大发布。
+
+用两个公开密钥运行 Host 的 `import-evidence`。下载全部密封分块及最后的清单，在离线主机用 `komari restore-evidence-stream` 指定 v2 回执公钥、离线接收者私钥和新输出路径。对比恢复前后的原件散列。历史 v1 归档保留原来的保护强度。
+
+## 专项验证
+
+从四库同版本的候选构建运行以下检查。真实 Agent 测试需要指向本次构建的二进制。握手对照包含纯 X25519、TLS 1.2、传统证书、错误 CA、明文及跨源请求。
+
+   ```sh
+   # komari-proto
+   go test ./...
+
+   # komari-agent
+   go test ./...
+   go test scripts/sign-helper-release.go scripts/sign-helper-release_test.go
+   node --test scripts/ci/snapshot-assets.test.cjs
+
+   # komari
+   KOMARI_TEST_PQ_AGENT_BINARY=/absolute/path/to/komari-agent \
+     go test ./cmd ./web/connect ./web/filemanager \
+       -run 'PostQuantum|CompleteEvidenceStream' -count=1 -v
+   ```
+
+预生产逐节点验收应包含遥测断线恢复、实际终端输入输出及重连、双向文件内容、Host 和 Rescue 的安装及重批、凭据和授权吊销、已签名更新及证据离线恢复。Rescue 临时 SSH 若需作为独立后量子范围验收，还要在其 SSH 客户端和节点 sshd 上分别核对实际协商方法、主机身份及用户认证。

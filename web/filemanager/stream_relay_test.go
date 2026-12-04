@@ -3,6 +3,7 @@ package filemanager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/testagenttls"
+	"github.com/r11234567/komari-proto/agenttransport"
+	"github.com/stretchr/testify/require"
 )
 
 func newAgentTransferTestContext(method, transferID, token, clientUUID string, body io.Reader) (*gin.Context, *httptest.ResponseRecorder) {
@@ -150,6 +154,72 @@ func TestAgentTransferRelaysLargeBodyOverHTTP(t *testing.T) {
 
 func TestAgentTransferRelaysLargeBodyOverHTTP2(t *testing.T) {
 	testAgentTransferOverHTTP(t, true)
+}
+
+func TestPostQuantumAgentTransferRelaysBothDirections(t *testing.T) {
+	for _, direction := range []streamTransferDirection{streamUploadDirection, streamDownloadDirection} {
+		t.Run(string(direction), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			data := bytes.Repeat([]byte("post-quantum file transfer fixture\n"), 200000)
+			transfer, err := newStreamTransfer(ctx, "pq-file-agent", direction, int64(len(data)))
+			require.NoError(t, err)
+			defer transfer.close(nil)
+			router := gin.New()
+			router.POST("/api/clients/transfer/:id", func(c *gin.Context) {
+				c.Set("client_uuid", transfer.clientUUID)
+				AgentTransfer(c)
+			})
+			cert, key, ca := testagenttls.Make(t)
+			cfg, err := agenttransport.LoadServerConfig(cert, key)
+			require.NoError(t, err)
+			server := httptest.NewUnstartedServer(router)
+			server.TLS, server.EnableHTTP2 = cfg, true
+			server.StartTLS()
+			defer server.Close()
+			client, err := agenttransport.NewClient(nil, server.URL, ca)
+			require.NoError(t, err)
+			var requestBody io.Reader
+			relayDone := make(chan error, 1)
+			var received bytes.Buffer
+			if direction == streamUploadDirection {
+				go func() {
+					_, err := transfer.writer.Write(data)
+					_ = transfer.writer.CloseWithError(err)
+					relayDone <- err
+				}()
+			} else {
+				requestBody = bytes.NewReader(data)
+				go func() {
+					_, err := io.Copy(&received, transfer.reader)
+					relayDone <- err
+				}()
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/clients/transfer/"+transfer.id, requestBody)
+			require.NoError(t, err)
+			req.Header.Set(streamTokenHeader, transfer.token)
+			res, err := client.Do(req)
+			require.NoError(t, err)
+			defer res.Body.Close()
+			require.Equal(t, http.StatusOK, res.StatusCode)
+			require.Equal(t, tls.X25519MLKEM768, res.TLS.CurveID)
+			require.Equal(t, 2, res.ProtoMajor)
+			if direction == streamUploadDirection {
+				_, err = io.Copy(&received, res.Body)
+			} else {
+				_, err = io.Copy(io.Discard, res.Body)
+			}
+			require.NoError(t, err)
+			select {
+			case err := <-relayDone:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Equal(t, len(data), received.Len())
+			require.True(t, bytes.Equal(data, received.Bytes()))
+		})
+	}
 }
 
 func testAgentTransferOverHTTP(t *testing.T, http2 bool) {

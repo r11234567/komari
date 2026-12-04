@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/models"
@@ -33,6 +35,7 @@ import (
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -66,20 +69,34 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 	// Only algorithms the server can actually verify a proof with are
 	// accepted. Recording a key that cannot be checked would produce
 	// credentials whose binding to the host is decorative.
-	if key.GetAlgorithm() != securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519 {
+	if key.GetAlgorithm() != agentPlaneAlgorithm(ctx) || (!onAgentPlane(ctx) && !enrollment.AllowsLegacyAgentPlane()) {
 		return nil, connectError(connect.CodeInvalidArgument,
 			fmt.Errorf("unsupported agent key algorithm %s", key.GetAlgorithm()))
 	}
-	if len(key.GetValue()) != ed25519.PublicKeySize {
+	if signatures.PublicAlgorithm(key.GetValue()) != key.GetAlgorithm() {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("agent public key has an unexpected size"))
 	}
 
-	base, err := utils.PublicPanelURL(ctx)
+	var base string
+	var err error
+	if onAgentPlane(ctx) {
+		base = flags.EffectivePanelOrigin()
+	} else {
+		base, err = utils.PublicPanelURL(ctx)
+	}
 	if err != nil {
 		return nil, connectError(connect.CodeFailedPrecondition, err)
 	}
 
 	device := req.Msg.GetDevice()
+	var requestedClient string
+	if onAgentPlane(ctx) && req.Msg.GetExistingAgentId() != "" {
+		target, err := uuid.Parse(req.Msg.GetExistingAgentId())
+		if err != nil {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("invalid existing node ID"))
+		}
+		requestedClient = target.String()
+	}
 	meta := rpc.MetaFromContext(ctx)
 	remoteIP := ""
 	if meta != nil {
@@ -92,6 +109,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 		AgentVersion:    device.GetAgentVersion(),
 		HostFingerprint: device.GetFingerprint(),
 		RequestedScopes: req.Msg.GetRequestedScopes(),
+		RequestedClient: requestedClient,
 		RemoteIP:        remoteIP,
 	})
 	if err != nil {
@@ -117,7 +135,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 }
 
 func (s *enrollmentService) PollEnrollment(ctx context.Context, req *connect.Request[enrollmentv1.PollEnrollmentRequest]) (*connect.Response[enrollmentv1.PollEnrollmentResponse], error) {
-	attempt, issued, err := enrollment.Poll(req.Msg.GetDeviceCode())
+	attempt, issued, err := enrollment.PollWithKeyProof(req.Msg.GetDeviceCode(), req.Msg.GetKeyProof(), agentPlaneAlgorithm(ctx))
 	if errors.Is(err, enrollment.ErrSlowDown) {
 		return connect.NewResponse(&enrollmentv1.PollEnrollmentResponse{
 			State:        enrollmentv1.EnrollmentState_ENROLLMENT_STATE_SLOW_DOWN,
@@ -191,13 +209,17 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 		}
 		return nil, connectError(connect.CodeUnavailable, errors.New("credential lookup unavailable"))
 	}
+	if (record.KeyAlgorithm == int32(signatures.MLDSA65)) != onAgentPlane(ctx) ||
+		(onAgentPlane(ctx) && protocol != 2) {
+		return nil, refreshCredentialRejected(errors.New("refresh credential rejected by Agent transport policy"))
+	}
 	if err != nil {
 		return nil, connectError(connect.CodeUnauthenticated, errors.New("invalid refresh proof"))
 	}
 	// Resolve the active signing key before opening the rotation DB transaction
 	// so signing inside the transaction never contends on SQLite's single-conn
 	// pool and unavailable signing keys fail before consuming the refresh token.
-	signingKey, signKeyErr := enrollment.ActiveSigningKey()
+	signingKey, signKeyErr := enrollment.ActiveSigningKeyFor(agentPlaneAlgorithm(ctx))
 	if signKeyErr != nil {
 		return nil, connectError(connect.CodeUnavailable, enrollment.ErrRefreshSigningUnavailable)
 	}
@@ -225,9 +247,9 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 				return nil, err
 			}
 		}
-		sig := ed25519.Sign(signingKey.PrivateKey, payload)
-		response.Proof = &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{Algorithm: securityv1.SignatureAlgorithm(signingKey.Algorithm), Value: sig, KeyId: signingKey.KeyID}}}
-		return response, nil
+		proof, err := signingKey.Envelope(payload)
+		response.Proof = proof
+		return response, err
 	}
 
 	issued, sealedResponseBytes, err := enrollment.RotateVerifiedWithSeal(ctx, record, refreshToken, requestID, expected, protocol, func(candidate enrollment.Issued) ([]byte, error) {
@@ -293,10 +315,20 @@ func (s *enrollmentService) RevokeCredentials(ctx context.Context, req *connect.
 
 func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Request[enrollmentv1.GetTrustBundleRequest]) (*connect.Response[enrollmentv1.GetTrustBundleResponse], error) {
 	challenge := req.Msg.GetChallenge()
+	algorithm := agentPlaneAlgorithm(ctx)
+	if enrollment.ControlSigningAlgorithm() == signatures.MLDSA65 && !onAgentPlane(ctx) {
+		meta := rpc.MetaFromContext(ctx)
+		if len(challenge) == 0 && meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser &&
+			meta.Principal.HasRole(rpc.RoleAdmin) && meta.SessionToken != "" {
+			algorithm = signatures.MLDSA65
+		} else if !enrollment.AllowsLegacyAgentPlane() {
+			return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator session is required for public signing keys"))
+		}
+	}
 	if len(challenge) != 0 && (len(challenge) != 32 || len(req.Msg.GetAgentId()) > 128 || strings.TrimSpace(req.Msg.GetAgentId()) == "") {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("signed bundle requires a 32-byte challenge and agent ID"))
 	}
-	active, keys, err := enrollment.TrustSigningState()
+	active, keys, err := enrollment.TrustSigningState(algorithm)
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
 	}
@@ -321,7 +353,7 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 		SigningKeys: published,
 		Policy: &securityv1.VerificationPolicy{
 			AcceptedAlgorithms: []securityv1.SignatureAlgorithm{
-				securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519,
+				securityv1.SignatureAlgorithm(active.Algorithm),
 			},
 			// One verifying signature is sufficient today. Requiring all would
 			// break the moment a second algorithm is introduced, which is

@@ -11,7 +11,7 @@ import (
 )
 
 func signAgentControl(agentID, nonce string, deadline time.Time, message proto.Message) (*securityv1.SignedEnvelope, error) {
-	key, err := enrollment.ActiveSigningKey()
+	key, err := enrollment.ActiveSigningKeyForAgent(agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -35,5 +35,5 @@ func signControlWithKey(key enrollment.SigningKey, agentID, nonce string, deadli
 	if err != nil {
 		return nil, err
 	}
-	return key.Envelope(payload), nil
+	return key.Envelope(payload)
 }

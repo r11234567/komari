@@ -63,7 +63,7 @@ func TestInitForensicKeysDoesNotReplaceExistingKeys(t *testing.T) {
 	if !bytes.Contains(public.Bytes(), []byte("Recipient public key:")) || !bytes.Contains(public.Bytes(), []byte("Receipt public key:")) {
 		t.Fatal("missing public keys")
 	}
-	for name, wantSize := range map[string]int64{"forensic-recipient.key": 32, "forensic-receipt.key": 64} {
+	for name, wantSize := range map[string]int64{"forensic-recipient-v2.key": diagnostics.RecipientPrivateKeySize, "forensic-receipt-v2.key": 32} {
 		key := filepath.Join(dir, name)
 		info, err := os.Stat(key)
 		if err != nil || info.Mode().Perm() != 0o600 || info.Size() != wantSize {

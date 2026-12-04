@@ -198,6 +198,7 @@ type AgentEnrollment struct {
 	AgentVersion    string `json:"-" gorm:"type:varchar(64)"`
 	HostFingerprint string `json:"-" gorm:"type:varchar(128);index"`
 	RequestedScopes string `json:"-" gorm:"type:text;not null;default:''"`
+	RequestedClient string `json:"-" gorm:"type:varchar(36);not null;default:''"`
 	RemoteIP        string `json:"-" gorm:"type:varchar(64)"`
 	// Client is set once an approval binds this attempt to a machine, either a
 	// newly created one or an existing one being re-enrolled.
