@@ -258,13 +258,24 @@ func testListeners(t *testing.T, postQuantum bool) {
 		agentOrigin := "https://" + agentAddr
 		agentClient, err := agenttransport.NewClient(client, agentOrigin, caFile)
 		require.NoError(t, err)
-		health, err := agentClient.Get(agentOrigin + "/ping")
-		require.NoError(t, err)
-		health.Body.Close()
+		probe := func(client *http.Client, origin string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/ping", nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Komari-Agent-Nonce-For", "post-quantum-fixture")
+			response, err := client.Do(req)
+			require.NoError(t, err)
+			response.Body.Close()
+			return response
+		}
+		health := probe(agentClient, agentOrigin)
 		require.Equal(t, http.StatusOK, health.StatusCode)
+		require.NotEmpty(t, health.Header.Get("DPoP-Nonce"))
 		require.Equal(t, tls.VersionTLS13, int(health.TLS.Version))
 		require.Equal(t, tls.X25519MLKEM768, health.TLS.CurveID)
 		require.Equal(t, "h2", health.TLS.NegotiatedProtocol)
+		require.Empty(t, probe(client, "http://"+panAddr).Header.Get("DPoP-Nonce"))
+		require.Empty(t, probe(client, "http://"+pubAddr).Header.Get("DPoP-Nonce"))
 		for _, url := range []string{
 			"http://" + pubAddr + enrollmentconnect.EnrollmentServiceBeginEnrollmentProcedure,
 			"http://" + panAddr + enrollmentconnect.EnrollmentServiceBeginEnrollmentProcedure,

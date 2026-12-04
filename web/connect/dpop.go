@@ -160,6 +160,9 @@ func currentDPoPNonce(agentID string, now time.Time) string {
 // challenge is scoped to the supplied identifier and says nothing about
 // whether that identifier is registered.
 func AdvertiseAgentProof(c *gin.Context) {
+	if !onAgentPlane(c.Request.Context()) && !enrollment.AllowsLegacyAgentPlane() {
+		return
+	}
 	c.Writer.Header().Add("Vary", "X-Komari-Agent-Nonce-For")
 	agentID := c.GetHeader("X-Komari-Agent-Nonce-For")
 	if agentID == "" || len(agentID) > 128 ||
