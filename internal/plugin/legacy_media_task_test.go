@@ -18,6 +18,15 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestLegacyDetailedTaskKeepsTheTypedFailureCode(t *testing.T) {
+	result := legacyTaskRow("node", pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED,
+		pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED, time.Now(), true)
+	require.Equal(t, 1, result["exit_code"])
+	require.Equal(t, "LOCAL_APPROVAL_REQUIRED", result["error_code"])
+	require.Equal(t, "Plugin probe denied (LOCAL_APPROVAL_REQUIRED)", result["error"])
+	require.Equal(t, "", pluginJobErrorCode(pluginjobv1.JobError(999)))
+}
+
 func TestOriginalV1MediaProbeUsesSignedTaskQueue(t *testing.T) {
 	directory := os.Getenv("KOMARI_TEST_MARKET_DIR")
 	if directory == "" {

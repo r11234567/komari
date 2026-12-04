@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Calcium-Ion/moejs"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -16,7 +15,7 @@ import (
 func TestPluginRPCRejectsSystemNamespaces(t *testing.T) {
 	manager := &Manager{}
 	for _, method := range []string{"rpc.ping", "admin:newMethod", "client:report", "public:fake", "common:fake", "ADMIN:fake"} {
-		if err := manager.registerRPC("fixture", method, moejs.Undefined()); err == nil {
+		if err := manager.registerRPC(&Instance{}, method, nil); err == nil {
 			t.Fatalf("reserved RPC namespace accepted: %s", method)
 		}
 	}

@@ -1,6 +1,9 @@
 package plugin
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"time"
 
 	"github.com/Calcium-Ion/moejs"
@@ -49,37 +52,14 @@ func (m *Manager) OnConnect(info *connection.ConnInfo) (deny bool, reason string
 	if info == nil || protectedWorkspacePath(info.Path) {
 		return false, ""
 	}
-	for _, h := range m.wsHooksFor(hookWSConnect, info.Path) {
-		var denied bool
-		var why string
-		queued, timedOut := runHookTurn(h.host, "plugin wsConnect hook "+h.short, func(vm *moejs.Runtime) {
-			_ = h.host.RunJob(vm, "plugin wsConnect hook "+h.short, func() error {
-				res, err := vm.CallFunction(h.fn, moejs.Undefined(), engine.ObjectValue(wsHookContext(vm, info)))
-				if err != nil {
-					return err
-				}
-				if res.IsUndefined() || res.IsNull() {
-					return nil
-				}
-				obj := native.Object(vm, res)
-				if v := native.Get(vm, obj, "deny"); native.Bool(v) {
-					denied = true
-				}
-				if v := native.Get(vm, obj, "reason"); !v.IsUndefined() {
-					why = native.String(vm, v)
-				}
-				return nil
-			})
-		})
-		if !queued {
-			continue // runtime closed; later plugins still get a chance
-		}
-		if timedOut {
+	snapshot := *info
+	for _, h := range m.wsHooksFor(hookWSConnect, snapshot.Path) {
+		changes, err := h.handler(h.ctx, hookInvocation{Connection: &snapshot})
+		if errors.Is(err, context.DeadlineExceeded) {
 			m.logWSHookTimeout(h)
-			continue
 		}
-		if denied {
-			return true, why
+		if err == nil && changes.Deny {
+			return true, changes.Reason
 		}
 	}
 	return false, ""
@@ -107,49 +87,29 @@ func (m *Manager) runFrameHooks(kind hookKind, info *connection.ConnInfo, frameT
 	if len(hooks) == 0 || len(data) > maxWSFrameBytes {
 		return frameType, data, false
 	}
+	snapshot := *info
 	next := data
 	for _, h := range hooks {
-		var drop bool
-		var hookErr error
-		queued, timedOut := runHookTurnTimeout(h.host, "plugin "+string(kind)+" hook "+h.short, wsFrameHookTimeout, func(vm *moejs.Runtime) {
-			msg := wsFrameObject(vm, info, frameType, next)
-			hookErr = h.host.RunJob(vm, "plugin "+string(kind)+" hook "+h.short, func() error {
-				res, err := vm.CallFunction(h.fn, moejs.Undefined(), engine.ObjectValue(wsHookContext(vm, info)), engine.ObjectValue(msg))
-				if err != nil {
-					return err
-				}
-				if res.IsUndefined() || res.IsNull() {
-					return nil
-				}
-				obj := native.Object(vm, res)
-				if v := native.Get(vm, obj, "drop"); native.Bool(v) {
-					drop = true
-					return nil
-				}
-				if v := native.Get(vm, obj, "type"); !v.IsUndefined() {
-					frameType = int(native.Int(vm, v))
-				}
-				if v := native.Get(vm, obj, "data"); !v.IsUndefined() && !v.IsNull() {
-					if data := wsFrameBytes(vm, v); data != nil {
-						next = data
-					}
-				}
-				return nil
-			})
-		})
-		if !queued {
-			return frameType, next, false // runtime closed: pass the frame on
-		}
-		if timedOut {
+		frame := &hookFrame{Type: frameType, Data: bytes.Clone(next)}
+		changes, err := h.handler(h.ctx, hookInvocation{Connection: &snapshot, Frame: frame})
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			m.logWSHookTimeout(h)
 			continue
-		}
-		if hookErr != nil {
-			m.logHookError(h, hookErr)
+		case errors.Is(err, errPluginCallbackUnavailable):
+			return frameType, next, false
+		case err != nil:
+			m.logHookError(h, err)
 			continue
 		}
-		if drop {
+		if changes.Drop {
 			return frameType, nil, true
+		}
+		if changes.Type != nil {
+			frameType = *changes.Type
+		}
+		if changes.Data != nil {
+			next = changes.Data
 		}
 	}
 	return frameType, next, false
@@ -160,23 +120,16 @@ func (m *Manager) OnClose(info *connection.ConnInfo) {
 	if info == nil || protectedWorkspacePath(info.Path) {
 		return
 	}
-	for _, h := range m.wsHooksFor(hookWSClose, info.Path) {
-		var hookErr error
-		queued, timedOut := runHookTurn(h.host, "plugin wsClose hook "+h.short, func(vm *moejs.Runtime) {
-			hookErr = h.host.RunJob(vm, "plugin wsClose hook "+h.short, func() error {
-				_, err := vm.CallFunction(h.fn, moejs.Undefined(), engine.ObjectValue(wsHookContext(vm, info)))
-				return err
-			})
-		})
-		if !queued {
-			return
-		}
-		if timedOut {
+	snapshot := *info
+	for _, h := range m.wsHooksFor(hookWSClose, snapshot.Path) {
+		_, err := h.handler(h.ctx, hookInvocation{Connection: &snapshot})
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			m.logWSHookTimeout(h)
-			continue
-		}
-		if hookErr != nil {
-			m.logHookError(h, hookErr)
+		case errors.Is(err, errPluginCallbackUnavailable):
+			return
+		case err != nil:
+			m.logHookError(h, err)
 		}
 	}
 }

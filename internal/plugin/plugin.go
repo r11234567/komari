@@ -31,7 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Calcium-Ion/moejs"
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/datadir"
@@ -128,13 +127,20 @@ type Instance struct {
 	dir                  string
 	ctx                  context.Context
 	cancel               context.CancelFunc
-	runtime              *jsruntime.Runtime
-	host                 *jsruntime.Host
-	handlers             map[string]moejs.Value   // "METHOD path" -> current route handler
-	statics              map[string]*staticConfig // mount path -> static folder config
-	rpcMethods           map[string]moejs.Value   // registered RPC method -> JS handler
-	cronJobs             []string                 // scheduler job names, removed on unload
+	runtime              pluginRuntime
+	timeout              time.Duration
+	handlers             map[string]pluginRouteCallback // "METHOD path" -> current route handler
+	statics              map[string]*staticConfig       // mount path -> static folder config
+	rpcMethods           map[string]pluginCallback      // registered RPC method -> handler
+	cronJobs             []string                       // scheduler job names, removed on unload
 	notificationChannels map[string]struct{}
+}
+
+type pluginRuntime interface {
+	HasFunction(string) bool
+	CallVoid(string, ...any) error
+	Call(string, ...any) error
+	Close()
 }
 
 var runtimeGeneration atomic.Uint64
@@ -348,7 +354,7 @@ func (m *Manager) load(short string) error {
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), packageDigest: packageDigest, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	inst := &Instance{generation: runtimeGeneration.Add(1), packageDigest: packageDigest, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]pluginRouteCallback), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()
@@ -374,11 +380,13 @@ func (m *Manager) load(short string) error {
 		Console:             logs,
 		ConfigureHost: func(host *jsruntime.Host, registry *require.Registry) {
 			inst.mu.Lock()
-			inst.host = host
+			inst.timeout = host.Timeout()
 			inst.mu.Unlock()
-			m.registerServerModule(host, registry, inst)
+			registerServerModule(host, registry, info, m.serverOperations(inst))
 			if v2AgentJobs {
-				m.registerPluginV2Module(registry, inst)
+				registerPluginV2Module(registry, func(operation string, params any) (any, error) {
+					return m.callPluginAgentJobs(inst, operation, params)
+				})
 			}
 		},
 	}
@@ -439,7 +447,6 @@ func (m *Manager) dropInstance(short string, inst *Instance) {
 	}
 	removeCronJobs(inst.cronJobs)
 	inst.runtime = nil
-	inst.host = nil
 	clear(inst.handlers)
 	inst.closeStaticRoots()
 	clear(inst.rpcMethods)
@@ -498,7 +505,6 @@ func (m *Manager) unload(short string) error {
 	}
 	removeCronJobs(inst.cronJobs)
 	inst.runtime = nil
-	inst.host = nil
 	clear(inst.handlers)
 	inst.closeStaticRoots()
 	clear(inst.rpcMethods)
@@ -962,18 +968,17 @@ func (m *Manager) hooksOf(kind hookKind) []*hookEntry {
 // during script evaluation; it takes the manager lock itself. matcher is
 // nil for unfiltered hooks; the plugin-declared body limit is captured at
 // registration so unloaded plugins never contribute a stale limit.
-func (m *Manager) registerHook(short string, kind hookKind, fn moejs.Value, matcher *hookMatcher) {
+func (m *Manager) registerHook(inst *Instance, kind hookKind, callback pluginHookCallback, matcher *hookMatcher) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inst := m.instances[short]
-	if inst == nil {
-		return
+	if m.instances[inst.info.Short] != inst {
+		return errNotLoaded
 	}
-	inst.mu.RLock()
-	host := inst.host
-	bodyLimit := inst.info.Permissions.MaxHTTPBodyBytes
-	inst.mu.RUnlock()
-	m.hooks = append(m.hooks, &hookEntry{short: short, kind: kind, fn: fn, host: host, matcher: matcher, bodyLimit: bodyLimit})
+	m.hooks = append(m.hooks, &hookEntry{
+		short: inst.info.Short, kind: kind, handler: callback, ctx: inst.ctx,
+		matcher: matcher, bodyLimit: inst.info.Permissions.MaxHTTPBodyBytes,
+	})
+	return nil
 }
 
 // removeHooksLocked drops all hooks of one plugin. The caller must hold the
@@ -999,13 +1004,15 @@ func (m *Manager) injectsSnapshot() []*injectEntry {
 // registerInject appends one plugin's HTML head/body fragments. Called from
 // the plugin's own event loop during script evaluation; it takes the manager
 // lock itself.
-func (m *Manager) registerInject(short, head, body string) {
+func (m *Manager) registerInject(inst *Instance, head, body string) error {
+	short := inst.info.Short
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.instances[short] == nil {
-		return
+	if m.instances[short] != inst {
+		return errNotLoaded
 	}
 	m.injects = append(m.injects, &injectEntry{short: short, head: head, body: body})
+	return nil
 }
 
 // removeInjectsLocked drops all injection fragments of one plugin. The

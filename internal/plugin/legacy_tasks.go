@@ -297,7 +297,7 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 	}
 	rows := make([]any, 0, len(batch.jobs)+len(batch.rejected))
 	for node, outcome := range batch.rejected {
-		rows = append(rows, legacyTaskRow(node, outcome, batch.created, detailed))
+		rows = append(rows, legacyTaskRow(node, outcome, pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED, batch.created, detailed))
 	}
 	type completed struct {
 		report *pluginjobv1.ReportPluginJobRequest
@@ -309,14 +309,14 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 			if slices.Contains(targets, node) {
 				reports[node] = completed{job.done, job.finishedAt}
 			} else {
-				rows = append(rows, legacyTaskRow(node, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, job.finishedAt, detailed))
+				rows = append(rows, legacyTaskRow(node, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED, job.finishedAt, detailed))
 			}
 		}
 	}
 	q.mu.Unlock()
 	for node, finished := range reports {
 		report := finished.report
-		row := legacyTaskRow(node, report.Outcome, finished.at, detailed)
+		row := legacyTaskRow(node, report.Outcome, report.Error, finished.at, detailed)
 		if report.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED {
 			if value, valid := batch.task.Result(report); valid {
 				result, ok := project(value)
@@ -325,6 +325,7 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 					row["result"] = result
 					if detailed {
 						row["exit_code"] = 0
+						delete(row, "error")
 					}
 				}
 			}
@@ -334,12 +335,17 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 	return rows, nil
 }
 
-func legacyTaskRow(node string, outcome pluginjobv1.JobOutcome, at time.Time, detailed bool) map[string]any {
+func legacyTaskRow(node string, outcome pluginjobv1.JobOutcome, failure pluginjobv1.JobError, at time.Time, detailed bool) map[string]any {
 	row := map[string]any{"client": node, "status": "failed"}
 	if detailed {
 		row["finished_at"] = at.UTC().Format(time.RFC3339Nano)
 		row["exit_code"] = 1
-		row["error"] = "Plugin probe " + pluginOutcome(outcome)
+		message := "Plugin probe " + pluginOutcome(outcome)
+		if code := pluginJobErrorCode(failure); code != "" {
+			row["error_code"] = code
+			message += " (" + code + ")"
+		}
+		row["error"] = message
 	}
 	return row
 }
