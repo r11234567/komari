@@ -73,8 +73,11 @@ func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
 			lines[i+3] != `  echo "__IPQA_FILE_END__"` || lines[i+4] != "fi" {
 			return nil, false
 		}
-		family, _ := strconv.Atoi(match[1])
-		files = append(files, &pluginjobv1.IpqaArchiveKey{IpFamily: uint32(family), Name: match[2]})
+		family := uint32(4)
+		if match[1] == "6" {
+			family = 6
+		}
+		files = append(files, &pluginjobv1.IpqaArchiveKey{IpFamily: family, Name: match[2]})
 	}
 	return files, true
 }

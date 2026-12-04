@@ -51,8 +51,13 @@ code=$(cat "$RUN_DIR/exit"); cat "$RUN_DIR/output.log"; exit "$code"`:
 	}
 	// The body is never evaluated. The only fields crossing the transport are
 	// catalog groups and the IP mode. The installed probe limits concurrency.
-	mode, _ := strconv.Atoi(args[0][2])
-	request := &pluginjobv1.MediaUnlockProbeRequest{IpMode: uint32(mode)}
+	request := &pluginjobv1.MediaUnlockProbeRequest{}
+	switch args[0][2] {
+	case "4":
+		request.IpMode = 4
+	case "6":
+		request.IpMode = 6
+	}
 	for _, field := range strings.Split(args[0][1], ",") {
 		group, _ := strconv.ParseUint(field, 10, 32)
 		request.Groups = append(request.Groups, uint32(group))
