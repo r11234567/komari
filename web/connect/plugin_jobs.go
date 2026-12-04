@@ -45,81 +45,89 @@ func (s *pluginJobService) LeasePluginJobs(ctx context.Context, req *connect.Req
 	}
 	heartbeat := time.NewTicker(12 * time.Second)
 	defer heartbeat.Stop()
-	// Refresh the Agent's local grant snapshot when the stream is idle.
-	// Once a lease is sent, only the task deadline bounds its execution.
-	idle := time.NewTimer(time.Minute)
-	defer idle.Stop()
+	sequential := req.Header().Get("Komari-Plugin-Lease-Mode") == "sequential-v1"
+	// Refresh the local grant snapshot at a job boundary, without truncating
+	// a running task. Older Agents use a fresh stream for each lease.
+	refreshAt := time.Now().Add(time.Minute)
+	refresh := time.NewTimer(time.Until(refreshAt))
+	defer refresh.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-agent.Closed:
 			return nil
-		case <-idle.C:
-			return nil
+		case <-refresh.C:
+			if plugin.PluginJobs.RefreshIdle(agent) {
+				return nil
+			}
 		case <-heartbeat.C:
 			if err := stream.Send(heartbeatFrame); err != nil {
 				return err
 			}
 		case job := <-agent.Jobs:
-			return sendPluginLease(ctx, agent, job, stream, heartbeat.C, heartbeatFrame)
+			reusable, err := sendPluginLease(ctx, agent, job, stream, heartbeat.C, heartbeatFrame)
+			if err != nil || !sequential || !reusable || !time.Now().Before(refreshAt) ||
+				!plugin.PluginJobs.Advance(agent, job) {
+				return err
+			}
 		}
 	}
 }
 
-func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plugin.PluginJob, stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse], heartbeat <-chan time.Time, heartbeatFrame *pluginjobv1.LeasePluginJobsResponse) error {
+func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plugin.PluginJob, stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse], heartbeat <-chan time.Time, heartbeatFrame *pluginjobv1.LeasePluginJobsResponse) (bool, error) {
 	lease := job.Lease
 	deadline := lease.Deadline.AsTime()
 	if !plugin.PluginJobs.ConfirmDispatch(agent, job) {
 		plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED)
-		return nil
+		return true, nil
 	}
 	envelope, err := signAgentControl(lease.AgentId, "plugin-job:"+lease.JobId, deadline, lease)
 	if err != nil {
 		plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED)
-		return connectError(connect.CodeUnavailable, errors.New("plugin task signing unavailable"))
+		return false, connectError(connect.CodeUnavailable, errors.New("plugin task signing unavailable"))
 	}
 	if !plugin.PluginJobs.ConfirmDispatch(agent, job) {
 		plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED)
-		return nil
+		return true, nil
 	}
 	if err := stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Lease{
 		Lease: &pluginjobv1.SignedPluginLease{Lease: lease, Envelope: envelope},
 	}}); err != nil {
-		return err
+		return false, err
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-agent.Closed:
-			return nil
+			return false, nil
 		case <-job.Done:
-			return nil
+			return true, nil
 		case <-heartbeat:
 			if err := stream.Send(heartbeatFrame); err != nil {
-				return err
+				return false, err
 			}
 		case <-job.Ctx.Done():
 			// Reporting closes both channels. Only an unfinished, cancelled
 			// execution needs a cancellation frame.
 			select {
 			case <-job.Done:
-				return nil
+				return true, nil
 			default:
 			}
 			if errors.Is(job.Ctx.Err(), context.DeadlineExceeded) {
 				plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED)
-				return nil
+				return false, nil
 			}
 			plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED)
 			message := &pluginjobv1.PluginCancellation{Lease: lease}
 			envelope, err := signAgentControl(lease.AgentId, "plugin-cancel:"+lease.LeaseId, deadline, message)
 			if err != nil {
-				return nil // Closing the stream also cancels the running task.
+				return false, nil // Closing the stream also cancels the running task.
 			}
-			return stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Cancellation{
+			return false, stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Cancellation{
 				Cancellation: &pluginjobv1.SignedPluginCancellation{Cancellation: message, Envelope: envelope},
 			}})
 		}

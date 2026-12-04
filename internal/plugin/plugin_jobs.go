@@ -147,6 +147,21 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 func (q *PluginJobQueue) Detach(agent *PluginJobAgent) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.detachWithReconnectLocked(agent)
+}
+
+// RefreshIdle ends an idle stream without racing queued work.
+func (q *PluginJobQueue) RefreshIdle(agent *PluginJobAgent) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if agent.active != nil {
+		return false
+	}
+	q.detachWithReconnectLocked(agent)
+	return true
+}
+
+func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent) {
 	if q.agents[agent.Request.AgentId] == agent {
 		if len(agent.Request.Grants) != 0 || len(agent.Request.GetVersioned().GetGrants()) != 0 {
 			now := time.Now()
@@ -393,6 +408,19 @@ func (q *PluginJobQueue) ConfirmDispatch(agent *PluginJobAgent, job *PluginJob) 
 	defer q.mu.Unlock()
 	return q.agents[agent.Request.AgentId] == agent && agent.active == job && job.done == nil && job.Ctx.Err() == nil &&
 		pluginJobStillAuthorized(job.Lease)
+}
+
+// Advance releases the finished slot on this stream and binds the next lease
+// to the same stream challenge. Only the stream that consumed Jobs may call it.
+func (q *PluginJobQueue) Advance(agent *PluginJobAgent, job *PluginJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.agents[agent.Request.AgentId] != agent || agent.active != job || job.done == nil {
+		return false
+	}
+	agent.active = nil
+	q.dispatchNextLocked(agent, time.Now())
+	return true
 }
 
 func (q *PluginJobQueue) Finish(job *PluginJob, outcome pluginjobv1.JobOutcome) {

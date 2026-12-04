@@ -150,16 +150,12 @@ func CallPluginPageBridge(c *gin.Context) {
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var payload struct {
-		Short      string              `json:"short"`
-		File       string              `json:"file"`
-		Generation string              `json:"generation"`
-		Token      string              `json:"token"`
-		Request    *rpc.JsonRpcRequest `json:"request"`
-		HTTP       *struct {
-			Method string `json:"method"`
-			Target string `json:"target"`
-			Body   string `json:"body"`
-		} `json:"http"`
+		Short      string                        `json:"short"`
+		File       string                        `json:"file"`
+		Generation string                        `json:"generation"`
+		Token      string                        `json:"token"`
+		Request    *rpc.JsonRpcRequest           `json:"request"`
+		HTTP       *plugin.LegacyPageHTTPRequest `json:"http"`
 	}
 	if err := c.ShouldBindJSON(&payload); err != nil {
 		c.AbortWithStatus(http.StatusBadRequest)
@@ -177,8 +173,7 @@ func CallPluginPageBridge(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	if payload.HTTP != nil {
-		request := payload.HTTP
-		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, session, generation, payload.Token, request.Method, request.Target, request.Body)
+		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, session, generation, payload.Token, *payload.HTTP)
 		return
 	}
 	if payload.Request.Validate() != nil {

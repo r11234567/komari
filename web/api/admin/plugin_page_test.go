@@ -125,6 +125,20 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 					res.end(req.headers.cookie || req.headers.authorization || req.context.user_uuid || p.user_uuid || p.client_uuid || p.is_api_key
 						? "credential reached the plugin" : "fixture response");
 				});
+				server.route("POST", "/original-route", (req, res) => {
+					if (req.headers["authorization"] || req.headers["cookie"] || req.headers["x-extra"]) {
+						res.statusCode = 400;
+						res.end("unexpected forwarded header");
+						return;
+					}
+					res.setHeader("Content-Type", req.headers["content-type"]);
+					if (req.bodyBytes) {
+						res.write(new Uint8Array(req.bodyBytes));
+						res.end();
+					} else {
+						res.end(req.body);
+					}
+				});
 			}`,
 	} {
 		entry, err := archive.Create(name)
@@ -147,7 +161,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	engine.GET("/api/admin/plugin/:short/*filepath", ServePluginFile)
 	engine.POST("/api/admin/plugin-page/bridge", CallPluginPageBridge)
 	const origin = "http://example.com"
-	const session = "route-session"
+	const session = "page-test-session"
 	cookie := &http.Cookie{Name: security.SessionCookieName, Value: session}
 	page := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, origin+"/api/admin/plugin/route-fixture/admin.html", nil)
@@ -161,11 +175,15 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, document, start+remainder)
 
 	generation, token, routes := plugin.LegacyAdminPageSession("route-fixture", "admin.html", session)
-	require.Equal(t, []string{"GET /original-route"}, routes)
-	call := func(method, target string) *httptest.ResponseRecorder {
+	require.Equal(t, []string{"GET /original-route", "POST /original-route"}, routes)
+	call := func(method, target string, fields map[string]string) *httptest.ResponseRecorder {
+		httpRequest := map[string]string{"method": method, "target": target}
+		for key, value := range fields {
+			httpRequest[key] = value
+		}
 		body, err := json.Marshal(map[string]any{
 			"short": "route-fixture", "file": "admin.html", "generation": strconv.FormatUint(generation, 10), "token": token,
-			"http": map[string]string{"method": method, "target": target},
+			"http": httpRequest,
 		})
 		require.NoError(t, err)
 		request := httptest.NewRequest(http.MethodPost, origin+"/api/admin/plugin-page/bridge", bytes.NewReader(body))
@@ -177,13 +195,39 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 		engine.ServeHTTP(result, request)
 		return result
 	}
-	result := call(http.MethodGet, "/original-route?param=value")
+	result := call(http.MethodGet, "/original-route?param=value", nil)
 	require.Equal(t, http.StatusOK, result.Code)
 	require.Empty(t, result.Header().Get("Set-Cookie"))
 	require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte("fixture response")))
-	require.Equal(t, http.StatusForbidden, call(http.MethodPost, "/original-route").Code)
-	require.Equal(t, http.StatusForbidden, call(http.MethodGet, "/unowned-route").Code)
-	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/api/admin/system").Code)
+	binary := base64.StdEncoding.EncodeToString([]byte{0, 255, 254, 128, 65})
+	result = call(http.MethodPost, "/original-route", map[string]string{"bodyBase64": binary, "contentType": "application/octet-stream"})
+	require.Equal(t, http.StatusOK, result.Code)
+	require.JSONEq(t, `{"status":200,"bodyBase64":"`+binary+`","contentType":"application/octet-stream"}`, result.Body.String())
+	result = call(http.MethodPost, "/original-route", map[string]string{"body": "legacy text"})
+	require.Equal(t, http.StatusOK, result.Code)
+	require.JSONEq(t, `{"status":200,"bodyBase64":"bGVnYWN5IHRleHQ=","contentType":"application/json"}`, result.Body.String())
+	for _, fields := range []map[string]string{
+		{"bodyBase64": "!"},
+		{"bodyBase64": binary, "body": ""},
+		{"contentType": "text/plain\r\nCookie: secret"},
+	} {
+		require.Equal(t, http.StatusBadRequest, call(http.MethodPost, "/original-route", fields).Code)
+	}
+	require.Equal(t, http.StatusRequestEntityTooLarge, call(http.MethodPost, "/original-route", map[string]string{"bodyBase64": base64.StdEncoding.EncodeToString(make([]byte, (80<<10)+1))}).Code)
+	require.Equal(t, http.StatusForbidden, call(http.MethodPut, "/original-route", nil).Code)
+	require.Equal(t, http.StatusForbidden, call(http.MethodGet, "/unowned-route", nil).Code)
+	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/api/admin/system", nil).Code)
+	if script := os.Getenv("KOMARI_TEST_V1_BROWSER"); script != "" {
+		server := httptest.NewServer(engine)
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "node", script, server.URL)
+		cmd.Env = append(os.Environ(), "KOMARI_TEST_V1_BRIDGE_MODE=binary")
+		output, err := cmd.CombinedOutput()
+		t.Log(string(output))
+		require.NoError(t, err)
+	}
 }
 
 func TestOriginalV1AdminPagesUseOnlyTheirApprovedBridgeMethods(t *testing.T) {

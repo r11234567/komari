@@ -110,6 +110,8 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NotNil(t, queuedJob)
 	require.Nil(t, queuedJob.Lease.Deadline)
 	require.Empty(t, allowed.Jobs)
+	require.False(t, PluginJobs.RefreshIdle(allowed))
+	require.False(t, PluginJobs.Advance(allowed, job))
 	cancelled, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
 	require.NoError(t, err)
 	cancelledResult, err := PluginJobs.v2Result(inst, cancelled, true)
@@ -132,6 +134,13 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.NoError(t, PluginJobs.Report(report))
 	require.Equal(t, report.GetCpuStealSample().TotalTicks, job.done.GetCpuStealSample().TotalTicks)
 	require.NoError(t, inst.runtime.Call("verifyResult"))
+	require.True(t, PluginJobs.Advance(allowed, job))
+	require.Len(t, allowed.Jobs, 1)
+	dispatched := <-allowed.Jobs
+	require.Same(t, queuedJob, dispatched)
+	require.Equal(t, job.Lease.StreamChallenge, dispatched.Lease.StreamChallenge)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
+	require.Error(t, PluginJobs.Report(report))
 
 	PluginJobs.Detach(allowed)
 	reconnecting, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
@@ -141,10 +150,15 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.Nil(t, gapJob.Lease.Deadline)
 	allowed = attach("selected", staged.Digest, true, true)
 	require.Len(t, allowed.Jobs, 1)
-	dispatched := <-allowed.Jobs
-	require.Same(t, queuedJob, dispatched)
+	dispatched = <-allowed.Jobs
+	require.Same(t, gapJob, dispatched)
 	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
 	require.WithinDuration(t, time.Now().Add(task.Timeout), dispatched.Lease.Deadline.AsTime(), time.Second)
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob = PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
 	PluginJobs.Detach(allowed)
 	allowed = attach("selected", staged.Digest, false, true)
 	require.Empty(t, allowed.Jobs)

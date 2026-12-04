@@ -880,6 +880,9 @@ func (state *routeResponse) finish(status int, body []byte) {
 func routeRequest(vm *moejs.Runtime, c *gin.Context, body []byte) *engine.Object {
 	allowForeignAuth := c.GetString("api_token_id") == "" && c.GetString("client_uuid") == ""
 	req := hookRequestObjectWithHeaders(vm, c.Request, body, sanitizedPluginHeaders(c.Request.Header, allowForeignAuth))
+	if c.GetBool(legacyPageBinaryBodyKey) {
+		_ = native.Set(vm, req, "bodyBytes", newFrameBuffer(vm, body))
+	}
 	_ = native.Set(vm, req, "context", routeRequestContext(vm, c))
 	return req
 }

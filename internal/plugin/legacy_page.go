@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -23,6 +24,19 @@ import (
 )
 
 var legacyPageKey = []byte(rand.Text())
+
+const (
+	maxLegacyPageRequestBody = 80 << 10
+	legacyPageBinaryBodyKey  = "plugin.legacy-page-binary-body"
+)
+
+type LegacyPageHTTPRequest struct {
+	Method      string  `json:"method"`
+	Target      string  `json:"target"`
+	Body        *string `json:"body"`
+	BodyBase64  *string `json:"bodyBase64"`
+	ContentType string  `json:"contentType"`
+}
 
 func legacyPageInstance(short, file string) *Instance {
 	inst := global.instanceFor(short)
@@ -125,22 +139,22 @@ func (w *legacyPageResponse) Write(data []byte) (int, error) {
 
 // ServeLegacyAdminPageHTTP projects an exact plugin-owned route into an
 // inert response envelope with a role-only identity for legacy route checks.
-func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token, method, target, body string) {
+func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token string, input LegacyPageHTTPRequest) {
 	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
 	if err != nil {
 		c.Status(http.StatusForbidden)
 		return
 	}
-	if len(target) == 0 || len(target) > 8192 {
+	if len(input.Target) == 0 || len(input.Target) > 8192 {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	parsed, parseErr := url.ParseRequestURI(target)
+	parsed, parseErr := url.ParseRequestURI(input.Target)
 	if parseErr != nil || parsed.RawPath != "" || parsed.Host != "" || parsed.Scheme != "" || !bridgeRoutePath(parsed.Path) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	key := method + " " + parsed.Path
+	key := input.Method + " " + parsed.Path
 	inst.mu.RLock()
 	_, owned := inst.handlers[key]
 	inst.mu.RUnlock()
@@ -148,12 +162,51 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		c.Status(http.StatusForbidden)
 		return
 	}
+	var body []byte
+	switch {
+	case input.Body != nil && input.BodyBase64 != nil:
+		c.Status(http.StatusBadRequest)
+		return
+	case input.BodyBase64 != nil:
+		if len(*input.BodyBase64) > base64.StdEncoding.EncodedLen(maxLegacyPageRequestBody) {
+			c.Status(http.StatusRequestEntityTooLarge)
+			return
+		}
+		body, parseErr = base64.StdEncoding.Strict().DecodeString(*input.BodyBase64)
+		if parseErr != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+	case input.Body != nil:
+		body = []byte(*input.Body)
+	}
+	if len(body) > maxLegacyPageRequestBody {
+		c.Status(http.StatusRequestEntityTooLarge)
+		return
+	}
+	headers := make(http.Header)
+	contentType := input.ContentType
+	if contentType == "" && input.BodyBase64 == nil {
+		contentType = "application/json" // Legacy text bridge default.
+	}
+	if contentType != "" {
+		if len(contentType) > 512 || strings.ContainsAny(contentType, "\r\n\x00") {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		if _, _, err := mime.ParseMediaType(contentType); err != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		headers.Set("Content-Type", contentType)
+	}
 	response := &legacyPageResponse{header: make(http.Header), status: http.StatusOK}
 	request, _ := gin.CreateTestContext(response)
 	request.Request = (&http.Request{
-		Method: method, URL: parsed, Header: http.Header{"Content-Type": {"application/json"}},
-		Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)),
+		Method: input.Method, URL: parsed, Header: headers,
+		Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)),
 	}).WithContext(c.Request.Context())
+	request.Set(legacyPageBinaryBodyKey, input.BodyBase64 != nil)
 	request.Set(principalContextKey, rpc.PrincipalFromRole(rpc.RoleAdmin))
 	request.Set("role", rpc.RoleAdmin)
 	global.routeHandler(short, key, func(current *Instance) bool { return current == inst })(request)

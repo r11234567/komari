@@ -14,6 +14,7 @@ const { chromium } = requireBrowser("playwright");
 const pages = {
   "load-notification": "admin.html",
   "komari-traffic-pool": "admin.html",
+  "route-fixture": "admin.html",
 };
 const parent = `<!doctype html><div id="root"></div><script type="module">
   import { createElement as h } from 'react';
@@ -56,7 +57,29 @@ try {
   await server.listen();
   const origin = new URL(server.resolvedUrls.local[0]).origin;
   browser = await chromium.launch({ channel: process.env.KOMARI_TEST_BROWSER_CHANNEL, headless: true });
-  for (const short of Object.keys(pages)) {
+  if (process.env.KOMARI_TEST_V1_BRIDGE_MODE === "binary") {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(12_000);
+    await page.goto(`${origin}/route-fixture`);
+    const frame = page.frameLocator("iframe");
+    const result = await frame.locator("body").evaluate(async () => {
+      const blob = new Blob([new Uint8Array([0, 255, 254, 128, 65])], { type: "application/octet-stream" });
+      const request = new Request(new URL("/original-route", location.href), {
+        method: "POST", body: blob,
+        headers: { Authorization: "Bearer iframe-only", "X-Extra": "do not forward" },
+      });
+      const response = await fetch(request);
+      return {
+        status: response.status,
+        contentType: response.headers.get("Content-Type"),
+        bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
+      };
+    });
+    assert.deepEqual(result, { status: 200, contentType: "application/octet-stream", bytes: [0, 255, 254, 128, 65] });
+    console.log("PASS: cross-origin sandbox bridge preserved request and response bytes");
+    await page.close();
+  } else {
+  for (const short of ["load-notification", "komari-traffic-pool"]) {
     const page = await browser.newPage();
     page.setDefaultTimeout(12_000);
     const calls = [];
@@ -176,6 +199,7 @@ try {
     assert.deepEqual(failedAssets, []);
     console.log(`PASS: ${short} original page and operations`);
     await page.close();
+  }
   }
 } finally {
   await browser?.close();

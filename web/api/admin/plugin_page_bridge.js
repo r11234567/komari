@@ -26,12 +26,42 @@
   window.parent.postMessage({ type: "komari:v1-page-ready", nonce, generation, token }, parentOrigin);
 
   const originalFetch = window.fetch.bind(window);
-  window.fetch = (url, init) => {
-    const method = (init?.method || "GET").toUpperCase();
-    const rpc = url === "/api/rpc2" && method === "POST" && typeof init.body === "string";
-    const http = typeof url === "string" && routes.has(`${method} ${url.split("?", 1)[0]}`);
+  async function encodeBody(request) {
+    if (!request.body) return "";
+    const reader = request.body.getReader();
+    let binary = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return btoa(binary);
+        if (binary.length + value.byteLength > 80 * 1024) {
+          await reader.cancel();
+          throw new TypeError("Plugin page request body is too large");
+        }
+        for (let offset = 0; offset < value.length; offset += 8192) {
+          binary += String.fromCharCode(...value.subarray(offset, offset + 8192));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  window.fetch = async (url, init) => {
+    const method = String(init?.method ?? (url instanceof Request ? url.method : "GET")).toUpperCase();
+    const parsed = new URL(url instanceof Request ? url.url : url, location.href);
+    const local = parsed.origin === parentOrigin && !parsed.username && !parsed.password;
+    const rpc = local && parsed.pathname === "/api/rpc2" && !parsed.search &&
+      method === "POST" && typeof init?.body === "string";
+    const http = local && routes.has(`${method} ${parsed.pathname}`);
     if (!rpc && !http) return originalFetch(url, init);
-    if (init?.body != null && typeof init.body !== "string") return Promise.reject(new TypeError("Invalid plugin page request body"));
+    const request = http && !rpc ? new Request(url instanceof Request ? url : parsed, init) : null;
+    const operation = request ? { http: {
+      method,
+      target: parsed.pathname + parsed.search,
+      contentType: request.headers.get("Content-Type") || "",
+      bodyBase64: await encodeBody(request),
+    } } : { body: init.body };
     return new Promise((resolve, reject) => {
       const id = ++nextId;
       const timer = setTimeout(() => {
@@ -42,7 +72,7 @@
         clearTimeout(timer);
         pending.delete(id);
         try {
-          if (http) {
+          if (request) {
             const { status, bodyBase64, contentType } = response;
             const body = status === 204 || status === 205 ? null :
               Uint8Array.from(atob(bodyBase64 || ""), (byte) => byte.charCodeAt(0));
@@ -59,7 +89,7 @@
       });
       connected.then((port) => {
         if (!pending.has(id)) return;
-        port.postMessage(rpc ? { id, body: init.body } : { id, http: { method, target: url, body: init?.body ?? "" } });
+        port.postMessage({ id, ...operation });
       });
     });
   };

@@ -44,7 +44,9 @@ continues to enforce its own public-site boundaries.
 
 The bridge handles bounded fetch calls. A verified plugin-owned HTTP route
 receives a synthetic administrator role without user identifiers or credentials
-and returns its result in a data envelope. The iframe loads packaged scripts and
+and returns its result in a data envelope. The bridge forwards up to 80 KiB of
+request bytes and the request's media type. Handlers can use `req.body` for
+text or `req.bodyBytes` for the original bytes. The iframe loads packaged scripts and
 styles and supports local form validation and dialog submission. The CSP blocks
 network form submissions, third-party scripts and direct fetch. Legacy themes
 use the iframe's own styles when the browser denies access to the parent document.
@@ -69,7 +71,10 @@ Each task requires a selected Agent, local per-package authorization through
 the Rescue helper, a Linux root systemd service and a configured sandbox. A
 submission during the 15-second reconnect window can wait for a fresh lease
 stream. Dispatch verifies current node selection and the reconnecting Agent's
-local task grant before signing the lease.
+local task grant before signing the lease. Agents that advertise sequential
+leases reuse the current stream after reporting completion. A stream refreshes
+its grant snapshot after one minute at the next task boundary. Cancellation or
+expiry closes the stream so the next lease waits for a fresh local snapshot.
 
 The original Unlock Test submits group and address-family options. The panel
 projects typed service results back into its expected layout. The installed
