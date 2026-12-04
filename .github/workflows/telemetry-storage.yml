@@ -63,7 +63,7 @@ jobs:
           test -r ci-artifacts/independent/chart/result.json
       - name: Retain independent measurements
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-independent-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -133,7 +133,7 @@ jobs:
         run: bash scripts/ci/run-audit-check.sh telemetry-retired-startup go test -race -count=1 -timeout=5m ./cmd -run '^TestAppInitStoresTelemetryLifecycle$'
       - name: Retain test events and context
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-storage-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/

@@ -36,7 +36,7 @@ jobs:
           KOMARI_TEST_LOG_DIR=ci-artifacts/package-proof scripts/ci/run-go-tests.sh -race -run 'Test(PluginPackage|Policy)' ./web/connect
       - name: Preserve complete logs, including compiler failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: plugin-subsystem-ci-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
