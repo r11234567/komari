@@ -192,7 +192,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 				return moejs.Undefined(), native.TypeError(vm, "server.hook requires a function handler")
 			}
 			if inst.info.APIVersion < 2 && matcher != nil && !matcher.prefix && matcher.path == "/api/clients/v2/rpc" {
-				if bindLegacyPresence(host, hookKind(kind), fn) {
+				if bindLegacyPresence(host, inst, hookKind(kind), fn) {
 					return moejs.Undefined(), nil
 				}
 			}

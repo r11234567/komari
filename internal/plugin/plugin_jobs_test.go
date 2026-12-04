@@ -88,7 +88,8 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	allowed := attach("selected", staged.Digest, true, false)
 	unselected := attach("unselected", staged.Digest, true, true)
 	missing := attach("missing", strings.Repeat("a", 64), true, false)
-	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaTask)
+	ipqaKey := pluginjob.TaskKey{Name: "ipqa.readSnapshot", Version: 1}
+	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaKey)
 	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, availability)
 	require.False(t, approved)
 	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
@@ -223,6 +224,37 @@ func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
 	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "failed"}}, result)
 	_, err = call("admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
 	require.Error(t, err)
+
+	task, _ := pluginjob.ByID(legacyCPUProbe)
+	grant := &pluginjobv1.PluginGrant{PluginId: staged.Short, PackageSha256: staged.Digest, GrantId: strings.Repeat("3", 32), TaskRef: task.Key().Ref()}
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"node-a"}, 0, func() error { return nil }))
+	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "node-a", StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportedTasks: []*pluginjobv1.TaskRef{task.Key().Ref()}, Grants: []*pluginjobv1.PluginGrant{grant},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agent) })
+	created, err = call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
+	require.NoError(t, err)
+	require.Len(t, agent.Jobs, 1)
+	job := <-agent.Jobs
+	require.NotNil(t, job.Lease.TaskParameters)
+	require.Nil(t, job.Lease.Parameters)
+	require.True(t, task.HasParameters(job.Lease))
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: job.Lease.AgentId, StreamChallenge: job.Lease.StreamChallenge, JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId,
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	sample := &pluginjobv1.CpuStealSampleResult{ObservedAt: timestamppb.Now(), TotalTicks: 1000, StealTicks: 10}
+	require.True(t, task.SetResult(report, sample))
+	require.Error(t, PluginJobs.Report(report))
+	require.True(t, task.SetWireResult(report, sample, true))
+	require.NoError(t, PluginJobs.Report(report))
+	result, err = call("admin:getTaskResultsByTaskId", created.(map[string]any))
+	require.NoError(t, err)
+	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "completed", "result": "STEALV1 1000 10"}}, result)
 }
 
 func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {

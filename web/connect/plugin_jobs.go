@@ -153,7 +153,7 @@ func (s *pluginJobService) GetPluginJobTargets(ctx context.Context, req *connect
 	for _, node := range nodes {
 		target := &pluginjobv1.PluginJobTarget{AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID)}
 		for _, task := range tasks {
-			availability, approved := plugin.PluginJobs.Status(node.UUID, req.Msg.PluginId, digest, task.ID)
+			availability, approved := plugin.PluginJobs.Status(node.UUID, req.Msg.PluginId, digest, task.Key())
 			target.Tasks = append(target.Tasks, &pluginjobv1.PluginJobTaskStatus{
 				Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved,
 			})

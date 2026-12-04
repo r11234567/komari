@@ -137,6 +137,7 @@ func TestPolicyDeclaresEveryGeneratedProcedure(t *testing.T) {
 		"/komari.plugin.v1.PluginService/SetPluginConfiguration",
 		"/komari.plugin.v1.PluginService/ListPluginPackages",
 		"/komari.plugin.v1.PluginService/DecidePluginPackage",
+		"/komari.plugin.v1.PluginService/SetLegacyPluginDataAccess",
 		networkv1connect.NetworkProbeServiceLeasePingProbeProcedure,
 		networkv1connect.NetworkProbeServiceSubmitPingProbeResultProcedure,
 		networkv1connect.NetworkProbeServiceLeaseReturnRouteProbeProcedure,

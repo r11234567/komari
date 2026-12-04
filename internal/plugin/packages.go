@@ -67,7 +67,7 @@ func (p *PackageReview) inspectEntry(dir string) error {
 	}
 	p.EntrySHA256 = scriptSHA256(source)
 	if p.Plugin.APIVersion < 2 {
-		p.LegacyAgentTasks = reviewedLegacyTasks(p.Plugin.Entry, source)
+		p.LegacyAgentTasks = reviewedLegacyTasks(dir, p.Plugin.Entry, source)
 	}
 	return nil
 }
@@ -699,6 +699,7 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 			st.ApprovedPackageDigest = ""
 			st.PluginJobPackageDigest = ""
 			st.PluginJobTargets = nil
+			st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 			if e = global.stateStore().set(short, st); e != nil {
 				return e
 			}
@@ -801,6 +802,9 @@ func activatePrepared(short, digest, prepared string, old PluginState, enabled b
 	st.ApprovedPackageDigest = digest
 	st.PluginJobPackageDigest = ""
 	st.PluginJobTargets = nil
+	if old.ApprovedPackageDigest != "" {
+		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
+	}
 	info, e := readManifest(short)
 	if e != nil {
 		return restore(e)

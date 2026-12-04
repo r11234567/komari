@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Calcium-Ion/moejs"
@@ -37,14 +38,23 @@ func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Insta
 				return nil, errors.New("create requires a task type and an Agent ID")
 			}
 			for key := range input {
-				if key != "nodeId" && key != "type" && key != "params" {
+				if key != "nodeId" && key != "type" && key != "version" && key != "params" {
 					return nil, errors.New("unknown plugin task request field")
 				}
 			}
 			target, targetOK := input["nodeId"].(string)
 			name, _ := input["type"].(string)
-			task, taskOK := pluginjob.ByName(name)
-			if !targetOK || !taskOK || !slices.Contains(inst.info.AgentTasks, name) {
+			version := uint32(1)
+			if raw, present := input["version"]; present {
+				bytes, marshalErr := json.Marshal(raw)
+				if marshalErr != nil || raw == nil || json.Unmarshal(bytes, &version) != nil || version == 0 {
+					return nil, errors.New("invalid plugin task version")
+				}
+			}
+			key := pluginjob.TaskKey{Name: name, Version: version}
+			task, taskOK := pluginjob.ByKey(key)
+			declared, _ := manifestPluginTasks(inst.info.AgentTasks)
+			if !targetOK || !taskOK || !slices.ContainsFunc(declared, func(item pluginjob.Task) bool { return item.Key() == key }) {
 				return nil, errors.New("unsupported plugin task")
 			}
 			params := []byte("{}")
@@ -56,8 +66,8 @@ func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Insta
 				}
 			}
 			digest, selected, _, err := PluginJobTargets(inst.info.Short)
-			if err != nil {
-				return nil, err
+			if err != nil || !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(item pluginjob.Task) bool { return item.Key() == key }) {
+				return nil, ErrPluginJobPackage
 			}
 			for _, node := range selected {
 				if node == target {
@@ -79,7 +89,7 @@ func (m *Manager) registerPluginV2Module(registry *require.Registry, inst *Insta
 }
 
 func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, error) {
-	digest, _, _, err := PluginJobTargets(inst.info.Short)
+	digest, targets, _, err := PluginJobTargets(inst.info.Short)
 	if err != nil {
 		return nil, err
 	}
@@ -92,20 +102,22 @@ func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, 
 		return nil, errors.New("plugin task not found")
 	}
 	for node, status := range batch.rejected {
-		return map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "status": pluginOutcome(status)}, nil
+		return map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "version": batch.task.Version, "status": pluginOutcome(status)}, nil
 	}
 	for node, job := range batch.jobs {
-		result := map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "status": "pending"}
-		if job.done == nil && cancel {
-			if job.cancel == nil {
-				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
-			} else {
-				job.cancel()
-				result["status"] = "cancelling"
-			}
+		result := map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "version": batch.task.Version, "status": "pending"}
+		if !slices.Contains(targets, node) {
+			result["status"] = "denied"
+			return result, nil
+		}
+		if cancel && q.cancelLocked(job) {
+			result["status"] = "cancelling"
 		}
 		if job.done != nil {
 			result["status"] = pluginOutcome(job.done.Outcome)
+			if job.done.Error != pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED {
+				result["errorCode"] = strings.TrimPrefix(job.done.Error.String(), "JOB_ERROR_")
+			}
 			if value, ok := batch.task.Result(job.done); ok {
 				encoded, err := (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(value)
 				if err != nil {

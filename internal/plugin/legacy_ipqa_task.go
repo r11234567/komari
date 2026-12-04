@@ -1,0 +1,115 @@
+package plugin
+
+import (
+	"encoding/base64"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+var legacyIPQAAdapter = legacyTaskAdapter{
+	task:     pluginjob.TaskKey{Name: "ipqa.readArchive", Version: 1},
+	detailed: true,
+	markers:  []string{"__IPQA_MANIFEST_BEGIN__", "__IPQA_STATUS__|OK", "__IPQA_BATCH_BEGIN__"},
+	decode:   decodeLegacyIPQA,
+	project:  projectLegacyIPQA,
+}
+
+var legacyIPQAAlertHeader = regexp.MustCompile(`^set -u\nSTART_EPOCH="([0-9]{1,12})"\nEND_EPOCH="([0-9]{1,12})"\n\nIPQA_HOME="\$\{IPQA_DIR:-\$HOME/\.ipqa\}"\nALERT_LOG="\$IPQA_HOME/data/alerts\.log"\n`)
+var legacyIPQABatchEntry = regexp.MustCompile(`^if \[ -f "\$IPQA_DIR/data/v([46])/([0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.json)" \]; then$`)
+
+const legacyIPQAPrefix = `IPQA_DIR="${IPQA_DIR:-$HOME/.ipqa}"
+[ ! -d "$IPQA_DIR" ] && IPQA_DIR="/root/.ipqa"
+`
+
+func decodeLegacyIPQA(command string) (legacyTaskInput, bool) {
+	// These fields select data from the node's dedicated export. The legacy
+	// command is discarded before the validated request is queued.
+	request := &pluginjobv1.IpqaArchiveRequest{}
+	switch {
+	case strings.HasPrefix(command, legacyIPQAPrefix+`echo "__IPQA_MANIFEST_BEGIN__"`+"\n") &&
+		strings.HasSuffix(command, "\n"+`echo "__IPQA_MANIFEST_END__"`):
+		request.Operation = &pluginjobv1.IpqaArchiveRequest_List{List: true}
+	case strings.HasPrefix(command, legacyIPQAPrefix+`echo "__IPQA_BATCH_BEGIN__"`+"\n"):
+		files, ok := decodeLegacyIPQAFiles(strings.TrimPrefix(command, legacyIPQAPrefix+`echo "__IPQA_BATCH_BEGIN__"`+"\n"))
+		if !ok {
+			return legacyTaskInput{}, false
+		}
+		request.Operation = &pluginjobv1.IpqaArchiveRequest_Read{Read: &pluginjobv1.IpqaArchiveSelection{Files: files}}
+	default:
+		window := legacyIPQAAlertHeader.FindStringSubmatch(command)
+		if len(window) != 3 || !strings.HasSuffix(command, "    ' \"$ALERT_LOG\"\n") {
+			return legacyTaskInput{}, false
+		}
+		start, _ := strconv.ParseInt(window[1], 10, 64)
+		end, _ := strconv.ParseInt(window[2], 10, 64)
+		request.Operation = &pluginjobv1.IpqaArchiveRequest_Alerts{Alerts: &pluginjobv1.IpqaAlertWindow{StartEpoch: start, EndEpoch: end}}
+	}
+	data, err := protojson.Marshal(request)
+	return legacyTaskInput{parameters: data}, err == nil
+}
+
+func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
+	lines := strings.Split(body, "\n")
+	if lines[len(lines)-1] != `echo "__IPQA_BATCH_END__"` || (len(lines)-1)%5 != 0 ||
+		len(lines) < 6 || (len(lines)-1)/5 > pluginjob.MaxIPQAArchiveSelection {
+		return nil, false
+	}
+	files := make([]*pluginjobv1.IpqaArchiveKey, 0, (len(lines)-1)/5)
+	for i := 0; i < len(lines)-1; i += 5 {
+		match := legacyIPQABatchEntry.FindStringSubmatch(lines[i])
+		if len(match) != 3 {
+			return nil, false
+		}
+		path := `"$IPQA_DIR/data/v` + match[1] + "/" + match[2] + `"`
+		if lines[i+1] != `  echo "__IPQA_FILE_BEGIN__|v`+match[1]+"|"+match[2]+`"` ||
+			lines[i+2] != "  base64 "+path+" 2>/dev/null || openssl base64 -in "+path+" 2>/dev/null" ||
+			lines[i+3] != `  echo "__IPQA_FILE_END__"` || lines[i+4] != "fi" {
+			return nil, false
+		}
+		family, _ := strconv.Atoi(match[1])
+		files = append(files, &pluginjobv1.IpqaArchiveKey{IpFamily: uint32(family), Name: match[2]})
+	}
+	return files, true
+}
+
+func projectLegacyIPQA(value proto.Message) (string, bool) {
+	result, ok := value.(*pluginjobv1.IpqaArchiveResult)
+	if !ok {
+		return "", false
+	}
+	var output strings.Builder
+	switch op := result.Operation.(type) {
+	case *pluginjobv1.IpqaArchiveResult_Alerts:
+		if !op.Alerts.LogPresent {
+			return "__IPQA_STATUS__|NOT_FOUND\n", true
+		}
+		output.WriteString("__IPQA_STATUS__|OK\n")
+		for _, alert := range op.Alerts.Alerts {
+			output.WriteString(alert.Line)
+			output.WriteByte('\n')
+		}
+	case *pluginjobv1.IpqaArchiveResult_List:
+		output.WriteString("__IPQA_MANIFEST_BEGIN__\n")
+		for _, entry := range op.List.Entries {
+			fmt.Fprintf(&output, "__IPQA_ENTRY__|v%d|%s|%d|%d\n", entry.Key.IpFamily, entry.Key.Name, entry.Size, entry.ModifiedEpoch)
+		}
+		output.WriteString("__IPQA_MANIFEST_END__\n")
+	case *pluginjobv1.IpqaArchiveResult_Read:
+		output.WriteString("__IPQA_BATCH_BEGIN__\n")
+		for _, entry := range op.Read.Entries {
+			fmt.Fprintf(&output, "__IPQA_FILE_BEGIN__|v%d|%s\n%s\n__IPQA_FILE_END__\n",
+				entry.Key.IpFamily, entry.Key.Name, base64.StdEncoding.EncodeToString([]byte(entry.Json)))
+		}
+		output.WriteString("__IPQA_BATCH_END__\n")
+	default:
+		return "", false
+	}
+	return output.String(), true
+}

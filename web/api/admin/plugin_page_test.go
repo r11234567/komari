@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/security"
@@ -199,7 +200,7 @@ func TestOriginalV1AdminPagesUseOnlyTheirApprovedBridgeMethods(t *testing.T) {
 	})
 	plugin.Init(gin.New())
 	for method, data := range map[string]any{
-		"common:getNodes":              map[string]any{"ddns-visible": map[string]string{"uuid": "ddns-visible", "name": "DNS source"}},
+		"common:getNodes":              map[string]models.Client{"ddns-visible": {UUID: "ddns-visible", Name: "DNS source"}},
 		"public:listMetricDefinitions": []map[string]string{{"name": "cpu.usage", "type": "gauge", "unit": "%"}},
 		"public:queryMetrics":          map[string]any{"series": []any{}},
 	} {

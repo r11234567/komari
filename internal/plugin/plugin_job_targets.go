@@ -93,6 +93,7 @@ func pluginJobStillAuthorized(lease *pluginjobv1.PluginLease) bool {
 		return false
 	}
 	digest, targets, _, err := PluginJobTargets(short)
+	key, valid, _ := pluginGrantKey(lease.Grant)
 	return err == nil && digest == lease.Grant.PackageSha256 && slices.Contains(targets, lease.AgentId) &&
-		slices.ContainsFunc(PluginJobTasks(short, digest), func(task pluginjob.Task) bool { return task.ID == lease.Grant.Task })
+		valid && slices.ContainsFunc(PluginJobTasks(short, digest), func(task pluginjob.Task) bool { return task.Key() == key })
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficledger"
+	"github.com/komari-monitor/komari/internal/outboundpolicy"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/messageSender"
@@ -24,16 +26,17 @@ type legacyOperation func(context.Context, *Instance, *rpc.JsonRpcRequest) (any,
 // V1 extensions attach at a host operation. The package identity and its
 // version play no part in resolving an API call.
 var legacyOperations = map[string]legacyOperation{
-	"admin:listClients": func(ctx context.Context, _ *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-		if !legacyMonitoringAllowed() {
+	"admin:listClients": func(ctx context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+		if !inst.legacyMonitoringAllowed() {
 			return nil, rpc.MakeError(rpc.PermissionDenied, "node inventory is private", nil)
 		}
-		return legacyVisibleClientList(ctx, req)
+		return legacyVisibleClientList(ctx, req, inst.legacyDataAccess().PublicAddresses)
 	},
 	"admin:sendNotification": func(ctx context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-		return nil, inst.legacyNotifications.send(ctx, req)
+		return nil, inst.legacyNotifications.send(ctx, req, inst.legacyMonitoringAllowed)
 	},
 	"admin:exec":                    legacySubmitTask,
+	"admin:getTaskById":             legacyGetTaskResults,
 	"admin:getTaskResultsByTaskId":  legacyGetTaskResults,
 	"common:getPublicInfo":          legacyGuestRead("common:getPublicInfo", false),
 	"common:getVersion":             legacyGuestRead("common:getVersion", false),
@@ -52,20 +55,23 @@ var legacyOperations = map[string]legacyOperation{
 	"public:getPingMetricStats":     legacyGuestRead("public:getPingMetricStats", true),
 }
 
-func legacyMonitoringAllowed() bool {
+func (inst *Instance) legacyMonitoringAllowed() bool {
 	private, err := config.GetAs[bool](config.PrivateSiteKey, false)
-	return err == nil && !private
+	return err == nil && (!private || inst.legacyDataAccess().PrivateMonitoring)
 }
 
 func legacyGuestRead(method string, requiresPublicSite bool) legacyOperation {
 	return func(ctx context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 		principal := rpc.NewAnonymousPrincipal()
-		if (requiresPublicSite && !legacyMonitoringAllowed()) || !rpc.HasMethod(method) ||
+		if (requiresPublicSite && !inst.legacyMonitoringAllowed()) || !rpc.HasMethod(method) ||
 			!rpc.CheckPrincipal(principal, method) || rpc.IsPluginMethod(method) || isForbiddenPluginRPCNamespace(method) {
 			return nil, rpc.MakeError(rpc.PermissionDenied, "plugin read capability unavailable", nil)
 		}
 		meta := &rpc.ContextMeta{Permission: rpc.RoleGuest, Principal: principal, RemoteIP: "plugin:" + inst.info.Short}
 		response := rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), nil, method, req.Params)
+		if response.Error == nil && method == "common:getNodes" {
+			return legacyNodeAddresses(ctx, response.Result, inst.legacyDataAccess().PublicAddresses)
+		}
 		return response.Result, response.Error
 	}
 }
@@ -154,7 +160,7 @@ func bindPluginNotification(req *rpc.JsonRpcRequest) (models.EventMessage, error
 	return event, nil
 }
 
-func legacyVisibleClientList(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func legacyVisibleClientList(ctx context.Context, req *rpc.JsonRpcRequest, addresses bool) (any, *rpc.JsonRpcError) {
 	if params, _ := req.Params.(map[string]any); req.Params != nil && (params == nil || len(params) > 0) {
 		return nil, rpc.MakeError(rpc.InvalidParams, "node inventory expects no parameters", nil)
 	}
@@ -165,7 +171,7 @@ func legacyVisibleClientList(ctx context.Context, req *rpc.JsonRpcRequest) (any,
 	}
 	visible := make([]any, 0, len(nodes))
 	for _, node := range nodes {
-		visible = append(visible, map[string]any{
+		item := map[string]any{
 			"uuid": node.UUID, "name": node.Name, "region": node.Region, "group": node.Group, "tags": node.Tags,
 			"weight": node.Weight, "cpu_name": node.CpuName, "cpu_cores": node.CpuCores, "cpu_physical_cores": node.CpuPhysicalCores,
 			"gpu_name": node.GpuName, "arch": node.Arch, "os": node.OS, "kernel_version": node.KernelVersion, "virtualization": node.Virtualization,
@@ -173,12 +179,71 @@ func legacyVisibleClientList(ctx context.Context, req *rpc.JsonRpcRequest) (any,
 			"price": node.Price, "currency": node.Currency, "billing_cycle": node.BillingCycle, "auto_renewal": node.AutoRenewal, "expired_at": node.ExpiredAt,
 			"traffic_limit": node.TrafficLimit, "traffic_limit_type": trafficledger.TrafficCountingRule(node),
 			"public_remark": node.PublicRemark, "created_at": node.CreatedAt,
-		})
+		}
+		if addresses {
+			if ip := legacyPublicAddress(node.IPv4, true); ip != "" {
+				item["ipv4"] = ip
+			}
+			if ip := legacyPublicAddress(node.IPv6, false); ip != "" {
+				item["ipv6"] = ip
+			}
+		}
+		visible = append(visible, item)
 	}
 	return visible, nil
 }
 
-func (b *legacyNotificationBudget) send(ctx context.Context, req *rpc.JsonRpcRequest) *rpc.JsonRpcError {
+func legacyPublicAddress(value string, ipv4 bool) string {
+	ip := net.ParseIP(value)
+	if outboundpolicy.BlockedAddress(ip) || (ip.To4() != nil) != ipv4 {
+		return ""
+	}
+	return ip.String()
+}
+
+func legacyNodeAddresses(ctx context.Context, result any, allowed bool) (any, *rpc.JsonRpcError) {
+	// Reuse the public node projection, including its hidden-node filtering.
+	// Fetch only the separately approved fields and only for visible nodes.
+	var rows map[string]models.Client
+	single, isSingle := result.(models.Client)
+	if isSingle {
+		rows = map[string]models.Client{single.UUID: single}
+	} else {
+		rows, _ = result.(map[string]models.Client)
+	}
+	if rows == nil || len(rows) > maxLegacyInventory {
+		return nil, rpc.MakeError(rpc.Unavailable, "node inventory unavailable", nil)
+	}
+	out := make(map[string]models.Client, len(rows))
+	for id, node := range rows {
+		node.IPv4, node.IPv6 = "", ""
+		out[id] = node
+	}
+	if allowed && len(out) != 0 {
+		ids := make([]string, 0, len(out))
+		for id := range out {
+			ids = append(ids, id)
+		}
+		var addresses []models.Client
+		err := dbcore.GetDBInstance().WithContext(ctx).Select("UUID", "IPv4", "IPv6").
+			Where("hidden = ? AND uuid IN ?", false, ids).Find(&addresses).Error
+		if err != nil {
+			return nil, rpc.MakeError(rpc.Unavailable, "node addresses unavailable", nil)
+		}
+		for _, address := range addresses {
+			node := out[address.UUID]
+			node.IPv4 = legacyPublicAddress(address.IPv4, true)
+			node.IPv6 = legacyPublicAddress(address.IPv6, false)
+			out[address.UUID] = node
+		}
+	}
+	if isSingle {
+		return out[single.UUID], nil
+	}
+	return out, nil
+}
+
+func (b *legacyNotificationBudget) send(ctx context.Context, req *rpc.JsonRpcRequest, monitoringAllowed func() bool) *rpc.JsonRpcError {
 	event, err := bindPluginNotification(req)
 	if err != nil {
 		return rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -191,7 +256,7 @@ func (b *legacyNotificationBudget) send(ctx context.Context, req *rpc.JsonRpcReq
 		return rpc.MakeError(rpc.InvalidParams, "plugin notification exceeds the limit", nil)
 	}
 	if len(event.Clients) > 0 {
-		if !legacyMonitoringAllowed() {
+		if !monitoringAllowed() {
 			return rpc.MakeError(rpc.PermissionDenied, "notification node inventory is private", nil)
 		}
 		ids := make([]string, 0, len(event.Clients))

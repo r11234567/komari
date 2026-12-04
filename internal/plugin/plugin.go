@@ -121,6 +121,7 @@ type Manager struct {
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
 	legacyNotifications  legacyNotificationBudget
+	packageDigest        string
 	generation           uint64
 	mu                   sync.RWMutex
 	info                 models.Plugin
@@ -326,6 +327,7 @@ func (m *Manager) load(short string) error {
 			return ErrPluginJobPackage
 		}
 	}
+	var packageDigest string
 	if info.APIVersion < 2 && info.Permissions.AllowSystemRPC {
 		digest := m.stateStore().get(short).ApprovedPackageDigest
 		review, err := readPackage(digest)
@@ -338,6 +340,7 @@ func (m *Manager) load(short string) error {
 		if entryDigest != review.EntrySHA256 {
 			return errors.New("plugin entry differs from the reviewed package")
 		}
+		packageDigest = digest
 	}
 
 	logs := m.logStore(short)
@@ -345,7 +348,7 @@ func (m *Manager) load(short string) error {
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	inst := &Instance{generation: runtimeGeneration.Add(1), packageDigest: packageDigest, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()

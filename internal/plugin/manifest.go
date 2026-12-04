@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/komari-monitor/komari/database/models"
@@ -94,13 +95,23 @@ func validateManifest(info *models.Plugin) error {
 
 func manifestPluginTasks(names []string) ([]pluginjob.Task, error) {
 	tasks := make([]pluginjob.Task, 0, len(names))
-	seen := make(map[string]bool, len(names))
-	for _, name := range names {
-		task, ok := pluginjob.ByName(name)
-		if !ok || seen[name] {
-			return nil, fmt.Errorf("unsupported or duplicate V2 Agent task %q", name)
+	seen := make(map[pluginjob.TaskKey]bool, len(names))
+	for _, declaration := range names {
+		name, rawVersion, explicit := strings.Cut(declaration, "@")
+		version := uint64(1)
+		if explicit {
+			var err error
+			version, err = strconv.ParseUint(rawVersion, 10, 32)
+			if err != nil || strconv.FormatUint(version, 10) != rawVersion {
+				return nil, fmt.Errorf("invalid Agent task version in %q", declaration)
+			}
 		}
-		seen[name] = true
+		key := pluginjob.TaskKey{Name: name, Version: uint32(version)}
+		task, ok := pluginjob.ByKey(key)
+		if !ok || seen[key] {
+			return nil, fmt.Errorf("unsupported or duplicate Agent task %q", declaration)
+		}
+		seen[key] = true
 		tasks = append(tasks, task)
 	}
 	return tasks, nil

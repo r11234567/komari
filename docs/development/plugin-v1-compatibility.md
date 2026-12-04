@@ -9,11 +9,20 @@ Use the same operation handler for every package that sends a compatible call.
 | V1 API | Host behavior |
 | --- | --- |
 | `server.registerNotificationChannel` | Registers the original channel ID. Event node data is projected to ordinary notification fields. Plugin channels cannot receive login notifications. |
-| `server.call` for metadata or public monitoring | Dispatches explicit read methods with a guest principal. Private sites keep monitoring data private. |
-| `admin:listClients` | Reads a bounded projection of visible nodes on public sites. Fields include display, hardware and billing information. |
+| `server.call` for metadata or monitoring | Dispatches explicit read methods with a guest principal. Private-site monitoring requires an additional package grant. |
+| `admin:listClients` | Reads a bounded projection of visible nodes. Fields include display, hardware and billing information. |
 | `admin:sendNotification` | Accepts the legacy flat event and nested event envelope. The host extracts node UUIDs, discards other node fields and verifies that the UUIDs are visible and unique. Login events are reserved. Event size and rate are bounded. |
-| `admin:exec` and `admin:getTaskResultsByTaskId` | The recognized legacy CPU sampling request resolves to `cpuSteal.sample` if the package review includes that capability. Results are scoped to the reviewed package and runtime generation. |
-| Legacy Agent connection hooks | Observe aggregate visible node presence on public sites. The host supplies a synthetic connection ID. |
+| `admin:exec`, `admin:getTaskById` and `admin:getTaskResultsByTaskId` | The host resolves supported requests to `cpuSteal.sample`, `mediaUnlock.probe` or `ipqa.readArchive`. Results are scoped to the reviewed package, runtime generation and selected nodes. The Agent receives the registered task and typed parameters. |
+| Legacy Agent connection hooks | Observe aggregate visible node presence with the same monitoring access. The host supplies a synthetic connection ID. |
+
+The active package's approval card has two separate data permissions. On a
+private site, enable monitoring to open the read methods, node-linked
+notifications and presence events. To expose full public IPv4 and IPv6 to
+`common:getNodes` and `admin:listClients`, enable public addresses separately.
+Private sites require both permissions for full public addresses. Expanding
+access requires scoped 2FA. Revocation is immediate for subsequent reads, and
+replacing a package drops both grants. Hidden nodes and nonpublic addresses
+remain filtered.
 
 To extend the table, define the input schema, capability check, data scope and
 result projection together. Keep the actual Core RPC allowlist separate. Add
@@ -50,18 +59,28 @@ access are rejected independently of the package name. The first approval
 under the expanded V1 system RPC capability requires fresh review for a package
 previously approved with that permission. Open Plugin Approvals to review the
 retained package and confirm with 2FA. Agent tasks are discovered during package
-review from recognized V1 operation and command literals in the entry script.
-The task registry applies the same exact request validation to every package.
+review from recognized V1 operation and command literals in the entry script
+and statically referenced relative JavaScript modules. The scan is bounded.
+Its result proposes tasks for human review. Dispatch remains bound to the
+current approval, the registered task schema and the selected nodes.
 
 A legacy typed task uses the same signed pipeline as the [V2 SDK](plugin-agent-jobs.md).
 Each task requires a selected Agent, local per-package authorization through
 the Rescue helper, a Linux root systemd service and a configured sandbox. A
 submission during the 15-second reconnect window can wait for a fresh lease
 stream. Dispatch verifies current node selection and the reconnecting Agent's
-local task grant before signing the lease. The original Unlock Test expects
-shell recovery and cancellation plus raw output. The original IPQA plugin
-expects date-filtered host log and archive data. The V2 probes expose structured
-media checks and a root-prepared JSON snapshot.
+local task grant before signing the lease.
+
+The original Unlock Test submits group and address-family options. The panel
+projects typed service results back into its expected layout. The installed
+probe uses fixed concurrency and omits host IP and ISP metadata. Recovery
+returns the current runtime's cached task ID, and cancellation stops that
+runtime's matching lease. The panel keeps results for seven minutes from
+submission. Restarting the panel or reloading the plugin starts a new scope.
+
+The original IPQA Alert Report uses the same registry for date-filtered alerts,
+the archive manifest and a batch of named exports. See the
+[IPQA export layout](plugin-agent-jobs.md#ipqa-archive-export) for node setup.
 
 The panel still runs MoeJS in its own process. A separate low-privilege
 panel Worker remains an outstanding isolation requirement.

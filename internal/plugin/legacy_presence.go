@@ -11,7 +11,7 @@ import (
 
 // Old connection hooks on the retired Agent path observe visible node
 // presence. The observer receives no transport frames or credentials.
-func bindLegacyPresence(host *jsruntime.Host, kind hookKind, callback moejs.Value) bool {
+func bindLegacyPresence(host *jsruntime.Host, inst *Instance, kind hookKind, callback moejs.Value) bool {
 	switch kind {
 	case hookWSMessage:
 		return true
@@ -24,7 +24,7 @@ func bindLegacyPresence(host *jsruntime.Host, kind hookKind, callback moejs.Valu
 			return
 		}
 		host.RunOnLoop(func(vm *moejs.Runtime) {
-			if !legacyMonitoringAllowed() {
+			if !inst.legacyMonitoringAllowed() {
 				return
 			}
 			var visible int64

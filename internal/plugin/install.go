@@ -115,6 +115,9 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 		return info, err
 	}
 	st := global.stateStore().get(info.Short)
+	if st.ApprovedPackageDigest != "" && st.ApprovedPackageDigest != digest {
+		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
+	}
 	st.ApprovedPackageDigest = digest
 	if err = global.stateStore().set(info.Short, st); err != nil {
 		return info, err

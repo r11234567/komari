@@ -17,7 +17,7 @@ import (
 )
 
 const MaxPluginJobTargets = 128
-const pluginJobRetention = 5 * time.Minute
+const pluginJobRetention = 7 * time.Minute
 const pluginJobMaxWait = 2 * time.Minute
 const pluginJobReconnectGrace = 15 * time.Second
 const maxPluginJobReconnectAgents = 1024
@@ -54,14 +54,17 @@ type PluginJobAgent struct {
 }
 
 type PluginJob struct {
-	Lease     *pluginjobv1.PluginLease
-	Ctx       context.Context
-	Done      chan struct{}
-	cancel    context.CancelFunc
-	done      *pluginjobv1.ReportPluginJobRequest
-	parent    context.Context
-	waitUntil time.Time
-	duration  time.Duration
+	Lease      *pluginjobv1.PluginLease
+	Ctx        context.Context
+	Done       chan struct{}
+	cancel     context.CancelFunc
+	done       *pluginjobv1.ReportPluginJobRequest
+	finishedAt time.Time
+	parent     context.Context
+	waitUntil  time.Time
+	duration   time.Duration
+	parameters []byte
+	task       pluginjob.Task
 }
 
 type pluginJobBatch struct {
@@ -72,10 +75,12 @@ type pluginJobBatch struct {
 	created    time.Time
 	jobs       map[string]*PluginJob
 	rejected   map[string]pluginjobv1.JobOutcome
+	legacyRun  string
 }
 
 func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*PluginJobAgent, error) {
 	if len(req.StreamChallenge) != 32 || req.AgentId == "" || len(req.Grants) > MaxPluginJobTargets ||
+		len(req.ProtoReflect().GetUnknown()) != 0 ||
 		(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(req.Grants) != 0) {
 		return nil, errors.New("invalid plugin capability report")
 	}
@@ -90,17 +95,38 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	}
 	type grantKey struct {
 		pluginID, digest string
-		task             pluginjobv1.PluginTask
+		task             pluginjob.TaskKey
 	}
-	seen := make(map[grantKey]bool, len(req.Grants))
-	for _, grant := range req.Grants {
-		key := grantKey{grant.GetPluginId(), grant.GetPackageSha256(), grant.GetTask()}
-		id, err := hex.DecodeString(grant.GetGrantId())
-		if err != nil || len(id) != 16 || !validShort(key.pluginID) || !validDigest(key.digest) || seen[key] ||
-			!supportsAgentTask(req, key.task) || len(grant.ProtoReflect().GetUnknown()) != 0 {
-			return nil, errors.New("invalid or duplicate local plugin approval")
+	versioned := req.GetVersioned()
+	if versioned != nil {
+		if len(versioned.SupportedTasks) > MaxPluginJobTargets || len(versioned.Grants) > MaxPluginJobTargets ||
+			len(versioned.ProtoReflect().GetUnknown()) != 0 ||
+			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
+			return nil, errors.New("invalid versioned plugin capability report")
 		}
-		seen[key] = true
+		seen := make(map[pluginjob.TaskKey]bool, len(versioned.SupportedTasks))
+		for _, ref := range versioned.SupportedTasks {
+			key, valid := pluginjob.KeyFromRef(ref)
+			if !valid || seen[key] {
+				return nil, errors.New("invalid or duplicate versioned task")
+			}
+			seen[key] = true
+		}
+	}
+	for index, grants := range [][]*pluginjobv1.PluginGrant{req.Grants, versioned.GetGrants()} {
+		seen := make(map[grantKey]bool, len(grants))
+		for _, grant := range grants {
+			key, valid, isVersioned := pluginGrantKey(grant)
+			identity := grantKey{grant.GetPluginId(), grant.GetPackageSha256(), key}
+			id, err := hex.DecodeString(grant.GetGrantId())
+			if !valid || isVersioned != (index == 1) || err != nil || len(id) != 16 ||
+				len(grant.ProtoReflect().GetUnknown()) != 0 ||
+				!validShort(identity.pluginID) || !validDigest(identity.digest) || seen[identity] ||
+				!supportsAgentTask(req, key, isVersioned) {
+				return nil, errors.New("invalid or duplicate local plugin approval")
+			}
+			seen[identity] = true
+		}
 	}
 
 	q.mu.Lock()
@@ -122,7 +148,7 @@ func (q *PluginJobQueue) Detach(agent *PluginJobAgent) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.agents[agent.Request.AgentId] == agent {
-		if len(agent.Request.Grants) != 0 {
+		if len(agent.Request.Grants) != 0 || len(agent.Request.GetVersioned().GetGrants()) != 0 {
 			now := time.Now()
 			q.pruneReconnectLocked(now)
 			if len(q.reconnecting) < maxPluginJobReconnectAgents {
@@ -173,15 +199,22 @@ func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time
 			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED})
 			continue
 		}
-		grant := findPluginGrant(agent.Request, lease.Grant.PluginId, lease.Grant.PackageSha256, lease.Grant.Task)
+		grant := findPluginGrant(agent.Request, lease.Grant.PluginId, lease.Grant.PackageSha256, job.task.Key())
+		if grant != nil {
+			lease.Grant = proto.CloneOf(grant)
+		}
 		if grant == nil || !pluginJobStillAuthorized(lease) {
 			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
 			continue
 		}
+		if err := job.task.DecodeParameters(lease, job.parameters); err != nil {
+			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED})
+			continue
+		}
+		job.parameters = nil
 		deadline := now.Add(job.duration)
 		lease.Deadline = timestamppb.New(deadline)
 		lease.StreamChallenge = agent.Request.StreamChallenge
-		lease.Grant = proto.CloneOf(grant)
 		job.Ctx, job.cancel = context.WithDeadline(job.parent, deadline)
 		agent.active = job
 		agent.Jobs <- job
@@ -217,30 +250,57 @@ func (q *PluginJobQueue) prunePendingLocked(now time.Time) {
 	}
 }
 
-func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjobv1.PluginTask) (pluginjobv1.Availability, bool) {
+func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjob.TaskKey) (pluginjobv1.Availability, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	agent := q.agents[agentID]
 	if agent == nil {
 		return pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, false
 	}
-	if agent.Request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(agent.Request, task) {
+	if agent.Request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(agent.Request, task, agent.Request.Versioned != nil) {
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
 	}
 	return agent.Request.Availability, findPluginGrant(agent.Request, short, digest, task) != nil
 }
 
-func supportsAgentTask(req *pluginjobv1.LeasePluginJobsRequest, task pluginjobv1.PluginTask) bool {
+func supportsAgentTask(req *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey, versioned bool) bool {
+	if versioned {
+		return slices.ContainsFunc(req.GetVersioned().GetSupportedTasks(), func(ref *pluginjobv1.TaskRef) bool {
+			advertised, valid := pluginjob.KeyFromRef(ref)
+			return valid && key == advertised
+		})
+	}
+	task, known := pluginjob.ByKey(key)
+	if !known {
+		return false
+	}
 	if len(req.SupportedTasks) == 0 {
 		// The first Agent implementation advertised only the CPU probe.
-		return task == pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
+		return task.ID == pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
 	}
-	return task != pluginjobv1.PluginTask_PLUGIN_TASK_UNSPECIFIED && slices.Contains(req.SupportedTasks, task)
+	return task.ID != pluginjobv1.PluginTask_PLUGIN_TASK_UNSPECIFIED && slices.Contains(req.SupportedTasks, task.ID)
 }
 
-func findPluginGrant(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, task pluginjobv1.PluginTask) *pluginjobv1.PluginGrant {
-	for _, grant := range request.Grants {
-		if grant.PluginId == short && grant.PackageSha256 == digest && grant.Task == task {
+func pluginGrantKey(grant *pluginjobv1.PluginGrant) (pluginjob.TaskKey, bool, bool) {
+	if grant == nil || len(grant.ProtoReflect().GetUnknown()) != 0 {
+		return pluginjob.TaskKey{}, false, false
+	}
+	if grant.TaskRef != nil {
+		key, valid := pluginjob.KeyFromRef(grant.TaskRef)
+		return key, valid && grant.Task == pluginjobv1.PluginTask_PLUGIN_TASK_UNSPECIFIED, true
+	}
+	task, known := pluginjob.ByID(grant.Task)
+	return task.Key(), known, false
+}
+
+func findPluginGrant(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, task pluginjob.TaskKey) *pluginjobv1.PluginGrant {
+	grants := request.Grants
+	if request.Versioned != nil {
+		grants = request.Versioned.Grants
+	}
+	for _, grant := range grants {
+		key, _, _ := pluginGrantKey(grant)
+		if grant.PluginId == short && grant.PackageSha256 == digest && key == task {
 			return grant
 		}
 	}
@@ -248,10 +308,14 @@ func findPluginGrant(request *pluginjobv1.LeasePluginJobsRequest, short, digest 
 }
 
 func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, generation uint64, task pluginjob.Task, params []byte, targets, denied []string) (string, error) {
+	return q.submitLegacy(ctx, short, digest, generation, task, params, targets, denied, "")
+}
+
+func (q *PluginJobQueue) submitLegacy(ctx context.Context, short, digest string, generation uint64, task pluginjob.Task, params []byte, targets, denied []string, runID string) (string, error) {
 	if len(targets)+len(denied) == 0 || len(targets) > MaxPluginJobTargets || len(denied) > maxLegacyInventory || generation == 0 {
 		return "", errors.New("invalid plugin job targets")
 	}
-	template := &pluginjobv1.PluginLease{}
+	template := &pluginjobv1.PluginLease{Grant: &pluginjobv1.PluginGrant{TaskRef: task.Key().Ref()}}
 	if err := task.DecodeParameters(template, params); err != nil {
 		return "", err
 	}
@@ -266,6 +330,9 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 	for id, batch := range q.batches {
 		if now.Sub(batch.created) >= pluginJobRetention {
 			delete(q.batches, id)
+		} else if runID != "" && batch.legacyRun == runID && batch.pluginID == short &&
+			batch.generation == generation && batch.digest == digest && batch.task.Key() == task.Key() {
+			return "", errors.New("plugin run identifier is already in use")
 		}
 	}
 	if len(q.batches) >= maxPluginJobs {
@@ -275,6 +342,7 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 	batch := &pluginJobBatch{
 		pluginID: short, digest: digest, generation: generation, task: task, created: now,
 		jobs: make(map[string]*PluginJob), rejected: make(map[string]pluginjobv1.JobOutcome),
+		legacyRun: runID,
 	}
 	for _, node := range denied {
 		batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
@@ -285,11 +353,11 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 		if agent != nil {
 			request, waitUntil = agent.Request, now.Add(pluginJobMaxWait)
 		}
-		if request == nil || request.Availability != pluginjobv1.Availability_AVAILABILITY_READY || !supportsAgentTask(request, task.ID) {
+		if request == nil || request.Availability != pluginjobv1.Availability_AVAILABILITY_READY || !supportsAgentTask(request, task.Key(), request.Versioned != nil) {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
 		}
-		grant := findPluginGrant(request, short, digest, task.ID)
+		grant := findPluginGrant(request, short, digest, task.Key())
 		if grant == nil {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
@@ -302,13 +370,13 @@ func (q *PluginJobQueue) submit(ctx context.Context, short, digest string, gener
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
 			continue
 		}
-		lease := proto.CloneOf(template)
+		lease := &pluginjobv1.PluginLease{}
 		lease.AgentId = node
 		lease.JobId, lease.LeaseId = uuid.NewString(), uuid.NewString()
 		lease.Grant, lease.RuntimeGeneration = proto.CloneOf(grant), generation
 		job := &PluginJob{
 			Done: make(chan struct{}), Lease: lease, parent: ctx,
-			waitUntil: waitUntil, duration: task.Timeout,
+			waitUntil: waitUntil, duration: task.Timeout, task: task, parameters: slices.Clone(params),
 		}
 		batch.jobs[node] = job
 		q.pending[node] = append(q.pending[node], job)
@@ -333,9 +401,23 @@ func (q *PluginJobQueue) Finish(job *PluginJob, outcome pluginjobv1.JobOutcome) 
 	q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: outcome})
 }
 
+// cancelLocked returns true while a dispatched lease still needs cancellation.
+func (q *PluginJobQueue) cancelLocked(job *PluginJob) bool {
+	if job.done != nil {
+		return false
+	}
+	if job.cancel != nil {
+		job.cancel()
+		return true
+	}
+	q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+	return false
+}
+
 func (q *PluginJobQueue) finishLocked(job *PluginJob, report *pluginjobv1.ReportPluginJobRequest) {
 	if job.done == nil {
 		job.done = report
+		job.finishedAt = time.Now()
 		if job.cancel != nil {
 			job.cancel()
 		}
@@ -363,21 +445,25 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 	if job.Ctx.Err() != nil || !pluginJobStillAuthorized(job.Lease) {
 		return errors.New("plugin lease has expired or permission has been withdrawn")
 	}
+	if len(report.ProtoReflect().GetUnknown()) != 0 || !pluginjob.ValidJobDiagnostic(report.Outcome, report.Error) {
+		return errors.New("invalid plugin job diagnostic")
+	}
 	switch report.Outcome {
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED:
-		task, ok := pluginjob.ByID(job.Lease.Grant.Task)
-		if !ok {
-			return errors.New("unknown plugin task")
+		task := job.task
+		if (job.Lease.Grant.TaskRef != nil) != (report.TaskResult != nil) {
+			return errors.New("plugin result does not match the lease encoding")
 		}
-		if _, valid := task.Result(report); !valid {
+		value, valid := task.Result(report)
+		if !valid {
 			return errors.New("invalid plugin task result")
 		}
-		if result := report.GetMediaUnlockProbe(); result != nil && !pluginjob.MediaUnlockResultMatches(job.Lease.GetMediaUnlockProbe(), result) {
-			return errors.New("media unlock results do not match the requested groups and address family")
+		if !task.ResultMatches(job.Lease, value) {
+			return errors.New("plugin result does not match the lease parameters")
 		}
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED,
 		pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED, pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED:
-		if report.Result != nil {
+		if report.Result != nil || report.TaskResult != nil {
 			return errors.New("failed plugin task must not carry a result")
 		}
 	default:

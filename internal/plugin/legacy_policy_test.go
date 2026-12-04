@@ -109,6 +109,68 @@ func TestV1NotificationDiscardsUnusedClientFields(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestV1PrivateMonitoringAndPublicAddressesAreIndependent(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	db := dbcore.GetDBInstance()
+	for _, node := range []models.Client{
+		{UUID: "data-visible", Token: "data-visible-token", IPv4: "8.8.4.4", IPv6: "fd00::1"},
+		{UUID: "data-hidden", Token: "data-hidden-token", IPv4: "8.8.8.8", Hidden: true},
+	} {
+		require.NoError(t, db.Create(&node).Error)
+		t.Cleanup(func() { _ = db.Delete(&models.Client{}, "uuid = ?", node.UUID).Error })
+	}
+	require.NoError(t, config.Set(config.PrivateSiteKey, true))
+	t.Cleanup(func() { _ = config.Delete(config.PrivateSiteKey) })
+	stage := func(version string) string {
+		zip := writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"Read fixture","short":"data-fixture","version":"` + version + `","permissions":{"allowSystemRPC":true}}`,
+			defaultEntry: "function load() {}",
+		})
+		item, err := InstallOrStageZip(zip, "test", "", "", "test")
+		require.NoError(t, err)
+		if item.RequiresApproval {
+			require.NoError(t, DecidePackage(item.Short, item.Digest, receiptDigest(item.Short), "activate", "test", func(PackageReview) error { return nil }))
+		}
+		return item.Digest
+	}
+	digest := stage("1")
+	const short = "data-fixture"
+	inst := global.instanceFor(short)
+	call := func() (any, *rpc.JsonRpcError) {
+		return global.callPluginHost(context.Background(), global.instanceFor(short), "admin:listClients", nil)
+	}
+	_, failure := call()
+	require.Equal(t, rpc.PermissionDenied, failure.Code)
+	var approvals int
+	approve := func() error { approvals++; return nil }
+	require.NoError(t, SetLegacyPluginDataAccess(short, digest, LegacyDataAccess{PublicAddresses: true}, approve))
+	_, failure = call()
+	require.Equal(t, rpc.PermissionDenied, failure.Code)
+	require.NoError(t, SetLegacyPluginDataAccess(short, digest, LegacyDataAccess{Revision: 1, PrivateMonitoring: true, PublicAddresses: true}, approve))
+	value, failure := call()
+	require.Nil(t, failure)
+	encoded, err := json.Marshal(value)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), "8.8.4.4")
+	for _, hidden := range []string{"data-hidden", "8.8.8.8", "fd00::1", "data-visible-token"} {
+		require.NotContains(t, string(encoded), hidden)
+	}
+	projected, failure := legacyNodeAddresses(context.Background(), models.Client{UUID: "data-visible", IPv4: "8.*.*.*"}, true)
+	require.Nil(t, failure)
+	require.Equal(t, "8.8.4.4", projected.(models.Client).IPv4)
+	require.NoError(t, SetLegacyPluginDataAccess(short, digest, LegacyDataAccess{Revision: 2, PrivateMonitoring: true}, approve))
+	_, failure = call()
+	require.Nil(t, failure)
+	require.False(t, inst.legacyDataAccess().PublicAddresses)
+	require.Equal(t, 2, approvals)
+	require.ErrorIs(t, SetLegacyPluginDataAccess(short, digest, LegacyDataAccess{Revision: 2}, approve), ErrLegacyDataConflict)
+	require.NotEqual(t, digest, stage("2"))
+	_, failure = call()
+	require.Equal(t, rpc.PermissionDenied, failure.Code)
+	require.Equal(t, LegacyDataAccess{}, inst.legacyDataAccess())
+}
+
 func TestV1MarketPackageDenialsRejectOriginalAndRenamedArchives(t *testing.T) {
 	directory := os.Getenv("KOMARI_TEST_MARKET_DIR")
 	if directory == "" {
