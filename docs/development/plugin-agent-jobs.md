@@ -2,6 +2,8 @@
 
 面板和 Agent 共同注册 `cpuSteal.sample`、`ipqa.readSnapshot`、`ipqa.readArchive` 和 `mediaUnlock.probe`。插件在包清单中声明使用已有任务。开发新的节点任务需要注册参数、结果和执行器。
 
+插件代码在[面板 Worker](plugin-v1-compatibility.md#panel-worker)中运行。SDK 通过宿主管道提交结构化参数。任务授权、节点选择、租约签名和结果检查由面板执行。
+
 ## 最小包
 
 `komari-plugin.json` 位于 ZIP 根目录。

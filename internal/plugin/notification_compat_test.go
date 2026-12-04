@@ -90,11 +90,12 @@ func TestOriginalEmailNotificationPackageUsesSTARTTLS(t *testing.T) {
 	}
 	if os.Getenv("KOMARI_TEST_SMTP_FIXTURE_CHILD") != "1" {
 		// Keep the process-wide fallback roots isolated from other plugin tests.
+		// TestSandboxWorkerProcess provides a separate sandboxed STARTTLS case.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOriginalEmailNotificationPackageUsesSTARTTLS$", "-test.v")
 		cmd.Dir = t.TempDir()
-		cmd.Env = append(os.Environ(), "KOMARI_TEST_SMTP_FIXTURE_CHILD=1",
+		cmd.Env = append(os.Environ(), "KOMARI_TEST_SMTP_FIXTURE_CHILD=1", "KOMARI_TEST_PLUGIN_WORKER=0",
 			"GODEBUG="+strings.TrimPrefix(os.Getenv("GODEBUG")+",x509usefallbackroots=1", ","))
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)

@@ -239,7 +239,7 @@ func TestPluginBoundaryP1IsolationAndServerHardening(t *testing.T) {
 	recStaticDot := httptest.NewRecorder()
 	wrapped.ServeHTTP(recStaticDot, httptest.NewRequest(http.MethodGet, "/root-static-status", nil))
 	if recStaticDot.Code != http.StatusOK || recStaticDot.Body.String() != "rejected" {
-		t.Fatalf("server.static(\".\") probe failed: code=%d body=%q", recStaticDot.Code, recStaticDot.Body.String())
+		t.Fatalf("server.static(\".\") probe failed: code=%d body=%q logs: %s", recStaticDot.Code, recStaticDot.Body.String(), GetLogs("bnd"))
 	}
 
 	// Ordinary and streaming server.route Set-Cookie headers strip reserved names.
@@ -253,7 +253,7 @@ func TestPluginBoundaryP1IsolationAndServerHardening(t *testing.T) {
 		rec := httptest.NewRecorder()
 		wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if rec.Code != http.StatusOK {
-			t.Fatalf("%s status = %d", tc.path, rec.Code)
+			t.Fatalf("%s status = %d, logs: %s", tc.path, rec.Code, GetLogs("bnd"))
 		}
 		got := rec.Header().Values("Set-Cookie")
 		if len(got) != 1 || got[0] != tc.keep {
@@ -265,12 +265,12 @@ func TestPluginBoundaryP1IsolationAndServerHardening(t *testing.T) {
 	recAsset := httptest.NewRecorder()
 	wrapped.ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, "/assets/index.html", nil))
 	if recAsset.Code != http.StatusOK || recAsset.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("static asset = %d, nosniff=%q", recAsset.Code, recAsset.Header().Get("X-Content-Type-Options"))
+		t.Fatalf("static asset = %d, nosniff=%q, logs: %s", recAsset.Code, recAsset.Header().Get("X-Content-Type-Options"), GetLogs("bnd"))
 	}
 	recLeak := httptest.NewRecorder()
 	wrapped.ServeHTTP(recLeak, httptest.NewRequest(http.MethodGet, "/assets/leak.txt", nil))
 	if recLeak.Code != http.StatusNotFound {
-		t.Fatalf("static symlink escape status = %d, want 404", recLeak.Code)
+		t.Fatalf("static symlink escape status = %d, want 404, logs: %s", recLeak.Code, GetLogs("bnd"))
 	}
 	t.Run("mount keeps the validated directory", func(t *testing.T) {
 		dist := filepath.Join(DataDir, "bnd", "dist")
@@ -286,7 +286,7 @@ func TestPluginBoundaryP1IsolationAndServerHardening(t *testing.T) {
 		rec := httptest.NewRecorder()
 		wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/index.html", nil))
 		if rec.Code != http.StatusOK || rec.Body.String() != "<h1>static-ok</h1>" {
-			t.Fatalf("static mount after directory replacement = %d %q", rec.Code, rec.Body.String())
+			t.Fatalf("static mount after directory replacement = %d %q, logs: %s", rec.Code, rec.Body.String(), GetLogs("bnd"))
 		}
 	})
 
@@ -298,7 +298,7 @@ func TestPluginBoundaryP1IsolationAndServerHardening(t *testing.T) {
 	hookRec := httptest.NewRecorder()
 	wrapped.ServeHTTP(hookRec, hookReq)
 	if hookRec.Code != http.StatusOK {
-		t.Fatalf("hook-check status = %d", hookRec.Code)
+		t.Fatalf("hook-check status = %d, logs: %s", hookRec.Code, GetLogs("bnd"))
 	}
 	var gotHeaders map[string]string
 	if err := json.Unmarshal(hookRec.Body.Bytes(), &gotHeaders); err != nil {

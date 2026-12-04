@@ -1,0 +1,179 @@
+package plugin
+
+import (
+	"context"
+	"debug/elf"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+)
+
+const (
+	workerPackageDir = "/package"
+	workerStorageDir = "/storage"
+)
+
+// pluginProcess owns the transport and the entire sandbox lifetime.
+type pluginProcess struct {
+	input  io.WriteCloser
+	output io.ReadCloser
+	exited chan struct{}
+	err    error
+	cancel context.CancelFunc
+}
+
+func startPluginProcess(ctx context.Context, executable, packageDir, storageDir, egress, streams string, args []string, logs io.Writer) (*pluginProcess, error) {
+	const launcher = "/usr/bin/bwrap"
+	if err := checkWorkerLauncher(launcher); err != nil {
+		return nil, fmt.Errorf("plugin sandbox: %w", err)
+	}
+	libraries, err := workerLibraries(executable)
+	if err != nil {
+		return nil, fmt.Errorf("plugin sandbox libraries: %w", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	options := []string{
+		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
+		"--disable-userns", "--die-with-parent", "--new-session", "--clearenv",
+		"--cap-drop", "ALL", "--uid", "65534", "--gid", "65534",
+		"--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", workerStorageDir,
+		"--ro-bind", executable, "/worker",
+		"--ro-bind", packageDir, workerPackageDir,
+		"--bind", storageDir, workerStorageDir,
+		"--chdir", workerPackageDir,
+	}
+	options = append(options, libraries...)
+	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/localtime"} {
+		options = append(options, "--ro-bind-try", path, path)
+	}
+	if egress != "" {
+		options = append(options, "--ro-bind", egress, workerEgressSocket)
+	}
+	if streams != "" {
+		options = append(options, "--ro-bind", streams, workerStreamSocket)
+	}
+	options = append(options, "--remount-ro", "/", "--", "/worker")
+	options = append(options, args...)
+	cmd := exec.CommandContext(ctx, launcher, options...)
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.Stderr = logs
+	cmd.WaitDelay = time.Second
+	stdin, childInput, err := os.Pipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	output, stdout, err := os.Pipe()
+	if err != nil {
+		cancel()
+		_ = stdin.Close()
+		_ = childInput.Close()
+		return nil, err
+	}
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	err = cmd.Start()
+	_ = stdin.Close()
+	_ = stdout.Close()
+	if err != nil {
+		cancel()
+		_ = childInput.Close()
+		_ = output.Close()
+		return nil, err
+	}
+	process := &pluginProcess{input: childInput, output: output, exited: make(chan struct{}), cancel: cancel}
+	go func() {
+		process.err = cmd.Wait()
+		_ = process.input.Close()
+		close(process.exited)
+	}()
+	return process, nil
+}
+
+func (p *pluginProcess) Close() {
+	p.cancel()
+	_ = p.output.Close()
+	<-p.exited
+}
+
+func checkWorkerLauncher(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != 0 || !info.Mode().IsRegular() ||
+		info.Mode().Perm()&0022 != 0 || info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return errors.New("bubblewrap must be a trusted non-setuid executable")
+	}
+	return nil
+}
+
+// Native distro builds may link libc dynamically. Mount their loader and
+// dependency files at the paths the loader searches inside the sandbox.
+func workerLibraries(executable string) ([]string, error) {
+	program, err := elf.Open(executable)
+	if err != nil {
+		return nil, err
+	}
+	defer program.Close()
+	var loader string
+	for _, header := range program.Progs {
+		if header.Type != elf.PT_INTERP {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(header.Open(), 512))
+		if err != nil || len(raw) < 2 || raw[len(raw)-1] != 0 {
+			return nil, errors.New("invalid worker ELF interpreter")
+		}
+		loader = string(raw[:len(raw)-1])
+		break
+	}
+	if loader == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(loader) || filepath.Clean(loader) != loader {
+		return nil, errors.New("invalid worker ELF interpreter path")
+	}
+	mounts := []string{"--ro-bind", loader, loader}
+	libraries, err := program.ImportedLibraries()
+	if err != nil {
+		return nil, err
+	}
+	for _, library := range libraries {
+		path, err := resolveWorkerLibrary(loader, library)
+		if err != nil {
+			return nil, err
+		}
+		if path != loader {
+			mounts = append(mounts, "--ro-bind", path, path)
+		}
+	}
+	return mounts, nil
+}
+
+func resolveWorkerLibrary(loader, library string) (string, error) {
+	if !filepath.IsLocal(library) || filepath.Base(library) != library {
+		return "", errors.New("invalid worker library name")
+	}
+	multiarch := map[string]string{
+		"386": "i386-linux-gnu", "amd64": "x86_64-linux-gnu",
+		"arm": "arm-linux-gnueabihf", "arm64": "aarch64-linux-gnu", "loong64": "loongarch64-linux-gnu",
+	}
+	for _, dir := range []string{
+		filepath.Dir(loader), filepath.Join("/lib", multiarch[runtime.GOARCH]),
+		"/lib", "/lib64", "/usr/lib", "/usr/lib64",
+	} {
+		path := filepath.Join(dir, library)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("worker library %q is unavailable", library)
+}

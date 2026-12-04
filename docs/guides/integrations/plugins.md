@@ -70,12 +70,24 @@ to administer its own/another plugin's lifecycle; these management mutations
 require a human identity. Existing configuration access keeps its original
 capability checks and does not become an unrelated package approval prompt.
 
-Saved configuration and `__storageDir__` survive updates. Runtime writes in the
-plugin directory remain allowed and do not trigger continuous reapproval. As
-before, updates replace the code directory; persistent data belongs in
-`__storageDir__`. Admission is not continuous filesystem-integrity enforcement.
-Approved same-origin scripts remain trusted code. This is not a sandbox for an
-approved malicious plugin or protection from a fully compromised panel process.
+Saved configuration and `__storageDir__` survive updates. The Worker mounts
+plugin code read-only. Plugins that previously wrote beside their script need
+to write to `__storageDir__`. Approved scripts injected into public pages
+still run in the public site's browser origin.
+
+## Worker requirements
+
+Server-side plugins require Linux with user and network namespaces and a
+root-owned, non-setuid Bubblewrap at `/usr/bin/bwrap`. The panel account must
+be able to start that sandbox and bind the plugin's package and storage
+directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
+including non-Linux systems, plugin startup fails and Plugin Management
+shows the error. The rest of the panel can still start.
+
+Containers need a sandbox configuration that permits the nested namespaces
+and mounts. The standard Docker policy may reject Worker startup. Private
+network destinations are denied by default. `KOMARI_PLUGIN_ALLOW_PRIVATE_NET`
+is a deployment-wide override that grants private TCP access to Workers.
 
 ## V1 packages
 
@@ -86,9 +98,10 @@ Previously approved packages with system RPC also need review when moving to
 the new V1 operation table.
 
 Notification channels use the existing channel IDs. Approved system RPC calls
-can read ordinary site metadata and, on public sites, visible monitoring and
-node data. The panel mediates ordinary notifications and the original CPU
-sampling request. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
+can read ordinary site metadata and visible monitoring and node data. Private
+site data and public node addresses each require their own package approval.
+The panel mediates ordinary notifications and translates recognized CPU,
+unlock and IPQA requests. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
 for the current operation list.
 
 Open declared admin pages from the plugin menu. The isolated iframe can use the
@@ -99,9 +112,10 @@ on external scripts or core admin calls may require an upstream update.
 Packages that require control of authentication, the panel path, host execution
 or unrestricted file access are blocked. The old Cloudflare DDNS package
 requires a Global API Key and is blocked. The Komari 1.5.0 theme patch is
-classified as inapplicable. The original unlock and IPQA packages cannot run
-their generic Agent commands. Use the [V2 Agent task interface](../plugin-agent-tasks.md)
-to integrate the installed typed probes with per-node authorization.
+classified as inapplicable. The original Unlock Test and IPQA Alert Report
+packages use the same typed jobs as V2. Follow the
+[Agent task setup](../plugin-agent-tasks.md) to select nodes and complete
+independent authorization and sandbox setup on each selected node.
 
 ## Migration and limits
 

@@ -144,7 +144,7 @@ func TestWSHookClose(t *testing.T) {
 			const server = require("server");
 			function load() {
 				server.hook("wsClose", (ctx) => {
-					fs.appendFileSync("closes.txt", ctx.path + "\n");
+					fs.appendFileSync(__storageDir__ + "/closes.txt", ctx.path + "\n");
 				});
 			}
 		`,
@@ -160,7 +160,7 @@ func TestWSHookClose(t *testing.T) {
 	global.OnClose(wsInfo("/api/clients"))
 	global.OnClose(wsInfo("/api/clients"))
 
-	data, err := os.ReadFile(filepath.Join(DataDir, "ws", "closes.txt"))
+	data, err := os.ReadFile(filepath.Join(StorageDir, "ws", "closes.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

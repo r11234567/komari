@@ -28,6 +28,7 @@ type Module struct {
 	runtime         *bridge.Runtime
 	allowListen     bool
 	blockPrivateNet bool
+	outboundDial    func(context.Context, string, string) (net.Conn, error)
 	sockets         sync.Map
 }
 type socketState struct {
@@ -39,8 +40,8 @@ type socketState struct {
 	closed    atomic.Bool
 }
 
-func New(runtime *bridge.Runtime, allowListen bool, blockPrivateNet bool) *Module {
-	return &Module{runtime: runtime, allowListen: allowListen, blockPrivateNet: blockPrivateNet}
+func New(runtime *bridge.Runtime, allowListen bool, blockPrivateNet bool, outboundDial func(context.Context, string, string) (net.Conn, error)) *Module {
+	return &Module{runtime: runtime, allowListen: allowListen, blockPrivateNet: blockPrivateNet, outboundDial: outboundDial}
 }
 
 var blockedPrivatePrefixes = []netip.Prefix{
@@ -80,11 +81,15 @@ func RejectPrivateAddress(_, address string, _ syscall.RawConn) error {
 
 // DialContext opens an outbound TCP connection honoring blockPrivateNet.
 func (m *Module) DialContext(ctx context.Context, host string, port int) (net.Conn, error) {
+	address := net.JoinHostPort(host, strconv.Itoa(port))
+	if m.outboundDial != nil {
+		return m.outboundDial(ctx, "tcp", address)
+	}
 	dialer := &net.Dialer{Timeout: m.runtime.Timeout()}
 	if m.blockPrivateNet {
 		dialer.Control = RejectPrivateAddress
 	}
-	return dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	return dialer.DialContext(ctx, "tcp", address)
 }
 func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 	exports := vm.Realm().NewObject()
@@ -522,8 +527,8 @@ func (m *Module) configureNetSocket(vm *moejs.Runtime, socket *engine.Object, co
 				_, err = connection.Write(data)
 			}
 			if err == nil {
-				if tcp, ok := connection.(*net.TCPConn); ok {
-					err = tcp.CloseWrite()
+				if socket, ok := connection.(interface{ CloseWrite() error }); ok {
+					err = socket.CloseWrite()
 				} else {
 					closeSocket()
 				}

@@ -39,6 +39,27 @@ type routeWSCloseEvent struct {
 	message string
 }
 
+type routeWSTransport interface {
+	netConnection() net.Conn
+	ReadMessage() (int, []byte, error)
+	WriteMessage(int, []byte) error
+	WriteControl(int, []byte, time.Time) error
+	SetWriteDeadline(time.Time) error
+	SetCloseHandler(func(int, string) error)
+	SetPingHandler(func(string) error)
+	Close() error
+}
+
+type routeSafeTransport struct {
+	*connection.SafeConn
+	raw *websocket.Conn
+}
+
+func (t routeSafeTransport) netConnection() net.Conn { return t.raw.UnderlyingConn() }
+func (t routeSafeTransport) SetPingHandler(h func(string) error) {
+	t.raw.SetPingHandler(h)
+}
+
 // routeWebSocket is registered before hijacking: runtime shutdown must be able
 // to close the network connection even while UpgradeSafeConn waits for a
 // synchronous wsConnect hook. No SafeConn operation or hook runs on the VM loop.
@@ -49,8 +70,7 @@ type routeWebSocket struct {
 
 	resourceID uint64
 	netConn    net.Conn
-	conn       *connection.SafeConn
-	raw        *websocket.Conn
+	conn       routeWSTransport
 	state      int
 	started    bool
 	finished   bool
@@ -117,7 +137,11 @@ func (ws *routeWebSocket) attach(conn *connection.SafeConn) bool {
 	}
 	raw := conn.GetConn()
 	raw.SetReadLimit(maxWSFrameBytes)
-	raw.SetCloseHandler(func(code int, reason string) error {
+	return ws.attachTransport(routeSafeTransport{SafeConn: conn, raw: raw})
+}
+
+func (ws *routeWebSocket) attachTransport(conn routeWSTransport) bool {
+	conn.SetCloseHandler(func(code int, reason string) error {
 		ws.mu.Lock()
 		if !ws.finished {
 			ws.peerClosed, ws.peerCode, ws.peerReason = true, code, reason
@@ -137,7 +161,7 @@ func (ws *routeWebSocket) attach(conn *connection.SafeConn) bool {
 		ws.signal()
 		return nil // the writer, not the reader, sends the close reply
 	})
-	raw.SetPingHandler(func(data string) error {
+	conn.SetPingHandler(func(data string) error {
 		ws.mu.Lock()
 		if !ws.finished {
 			// A ping flood must not allocate an unbounded control queue. RFC 6455
@@ -152,13 +176,13 @@ func (ws *routeWebSocket) attach(conn *connection.SafeConn) bool {
 	ws.mu.Lock()
 	if ws.finished || ws.conn != nil {
 		ws.mu.Unlock()
-		_ = raw.Close()
+		_ = conn.netConnection().Close()
 		go func() { _ = conn.Close() }()
 		return false
 	}
-	ws.conn, ws.raw, ws.state = conn, raw, routeWSOpen
+	ws.conn, ws.state = conn, routeWSOpen
 	if ws.netConn == nil {
-		ws.netConn = raw.UnderlyingConn()
+		ws.netConn = conn.netConnection()
 	}
 	ws.mu.Unlock()
 	return true
@@ -277,7 +301,7 @@ func (ws *routeWebSocket) writePump() {
 			frame = routeWSFrame{kind: websocket.CloseMessage, data: websocket.FormatCloseMessage(ws.closeCode, ws.closeReason)}
 			control, haveFrame = true, true
 		}
-		conn, raw := ws.conn, ws.raw
+		conn := ws.conn
 		ws.mu.Unlock()
 		if !haveFrame {
 			select {
@@ -293,7 +317,7 @@ func (ws *routeWebSocket) writePump() {
 		if control {
 			err = conn.WriteControl(frame.kind, frame.data, deadline)
 		} else {
-			err = raw.SetWriteDeadline(deadline)
+			err = conn.SetWriteDeadline(deadline)
 			if err == nil {
 				err = conn.WriteMessage(frame.kind, frame.data)
 			}

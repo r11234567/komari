@@ -87,5 +87,24 @@ The original IPQA Alert Report uses the same registry for date-filtered alerts,
 the archive manifest and a batch of named exports. See the
 [IPQA export layout](plugin-agent-jobs.md#ipqa-archive-export) for node setup.
 
-The panel still runs MoeJS in its own process. A separate low-privilege
-panel Worker remains an outstanding isolation requirement.
+## Panel Worker
+
+The Linux panel starts one Bubblewrap Worker for each active package. The
+Worker evaluates the original entry and modules, mounts the package read-only
+and exposes persistent writable data through `__storageDir__`. The panel keeps
+its database, credentials and lease signing key outside the Worker filesystem.
+Use `__storageDir__` for plugin state that must survive a reload or update.
+
+V1 and V2 share the same host module and permission checks. The panel
+associates each IPC connection with the exact active instance. Configuration,
+notification registration, RPC, and the Agent SDK use bounded control messages.
+HTTP bodies and WebSocket frames travel on separate, bounded connections with
+backpressure and cancellation. The panel opens validated outbound TCP sockets
+and relays bytes over a Unix socket. The Worker negotiates TLS and SMTP
+STARTTLS with the destination.
+
+On unload or unexpected Worker exit, the panel closes the plugin's sockets,
+removes its callbacks and clears its active runtime. Unexpected exit disables
+the plugin and records an error visible in Plugin Management. See the
+[administrator guide](../guides/integrations/plugins.md#worker-requirements)
+for deployment and migration requirements.

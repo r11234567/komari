@@ -1,8 +1,8 @@
 // Package plugin manages Komari plugins: ZIP packages with a
 // komari-plugin.json manifest, mirroring the theme package format. A plugin
-// runs in its own jsruntime instance confined to its data/plugin/<short>
-// directory, plus its long-term data directory data/plugin-data/<short>
-// exposed as __storageDir__ (which survives plugin updates), declares runtime
+// runs in an isolated Worker with its read-only data/plugin/<short> package
+// and writable data/plugin-data/<short> directory, exposed as __storageDir__
+// (which survives plugin updates). Each plugin declares runtime
 // permissions in its manifest, and receives the host-injected "server" module
 // (server.route / server.call / server.hook, whose ws kinds can intercept
 // WebSocket connections and frames). Plugins never receive administrator
@@ -101,6 +101,7 @@ type Info struct {
 // state, per-plugin logs, and the host engine used by server.route.
 type Manager struct {
 	mu        sync.RWMutex
+	worker    bool
 	engine    *gin.Engine
 	instances map[string]*Instance
 	routes    map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
@@ -141,6 +142,25 @@ type pluginRuntime interface {
 	CallVoid(string, ...any) error
 	Call(string, ...any) error
 	Close()
+}
+
+func (inst *Instance) running() bool {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if inst.runtime == nil || inst.ctx.Err() != nil {
+		return false
+	}
+	if process, ok := inst.runtime.(interface{ Alive() bool }); ok {
+		return process.Alive()
+	}
+	return true
+}
+
+const WorkerProcessArg = "--internal-plugin-worker"
+
+// RequireWorker selects the sandbox for the production executable.
+func RequireWorker() {
+	global.worker = true
 }
 
 var runtimeGeneration atomic.Uint64
@@ -369,6 +389,20 @@ func (m *Manager) load(short string) error {
 		return fmt.Errorf("create plugin storage dir: %w", err)
 	}
 
+	if m.worker {
+		rt, err := startManagedPluginWorker(m, inst, storageDir, entryDigest, logs, v2AgentJobs)
+		if err != nil {
+			m.dropInstance(short, inst)
+			return fmt.Errorf("initialize plugin %q in Worker: %w", short, err)
+		}
+		if !m.publishRuntime(short, inst, rt) {
+			rt.Close()
+			return fmt.Errorf("plugin %q was unloaded while loading", short)
+		}
+		_, _ = logs.Write([]byte("[plugin] loaded " + short + "\n"))
+		return nil
+	}
+
 	opts := jsruntime.Options{
 		BaseDir:             dir,
 		StorageDir:          storageDir,
@@ -400,9 +434,14 @@ func (m *Manager) load(short string) error {
 		m.dropInstance(short, inst)
 		return fmt.Errorf("initialize plugin %q: %w", short, err)
 	}
-	inst.mu.Lock()
-	inst.runtime = rt
-	inst.mu.Unlock()
+	return m.finishLoad(short, inst, rt, logs)
+}
+
+func (m *Manager) finishLoad(short string, inst *Instance, rt pluginRuntime, logs *LogBuffer) error {
+	if !m.publishRuntime(short, inst, rt) {
+		rt.Close()
+		return fmt.Errorf("plugin %q was unloaded while loading", short)
+	}
 
 	if rt.HasFunction("load") {
 		if err := rt.CallVoid("load"); err != nil {
@@ -421,6 +460,18 @@ func (m *Manager) load(short string) error {
 	}
 	_, _ = logs.Write([]byte("[plugin] loaded " + short + "\n"))
 	return nil
+}
+
+func (m *Manager) publishRuntime(short string, inst *Instance, rt pluginRuntime) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.instances[short] != inst || inst.ctx.Err() != nil {
+		return false
+	}
+	inst.mu.Lock()
+	inst.runtime = rt
+	inst.mu.Unlock()
+	return true
 }
 
 // dropInstance removes a failed load from the manager: it detaches the
@@ -719,7 +770,7 @@ func (m *Manager) list() []Info {
 			Plugin:            info,
 			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
 			Enabled:           st.Enabled,
-			Running:           inst != nil,
+			Running:           inst != nil && inst.running(),
 			LastError:         st.LastError,
 		})
 	}

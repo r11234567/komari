@@ -275,6 +275,9 @@ func (m *Manager) runResponseHook(r *http.Request, bw *bufferedResponseWriter, h
 		return err
 	}
 	if changes.Status != nil {
+		if *changes.Status < 100 || *changes.Status > 599 {
+			return fmt.Errorf("invalid plugin response status %d", *changes.Status)
+		}
 		status = *changes.Status
 	}
 	if changes.Headers != nil {

@@ -27,6 +27,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/connection"
 )
 
 // registerServerModule registers the "server" native module for one plugin
@@ -407,14 +408,7 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 			return
 		}
 
-		state := &routeResponse{
-			headers:    make(http.Header),
-			statusCode: http.StatusOK,
-			done:       make(chan struct{}),
-			chunks:     make(chan []byte, 4),
-			abortCh:    make(chan struct{}),
-		}
-		state.upgrades = make(chan *routeUpgrade, 1)
+		state := newRouteResponse()
 		defer state.seal()
 		request := projectRouteRequest(c, body)
 		if !handler(request, state) {
@@ -743,14 +737,20 @@ type routeResponse struct {
 
 // routeUpgrade keeps the Promise on its original loop. No network goroutine
 // touches the resolver or socket object directly.
+type routeUpgradeSocket interface {
+	captureConn(net.Conn)
+	attach(*connection.SafeConn) bool
+	abort()
+}
+
 type routeUpgrade struct {
-	ws       *routeWebSocket
+	ws       routeUpgradeSocket
 	complete func(error)
 }
 
 type routeUpgradeWriter struct {
 	gin.ResponseWriter
-	ws *routeWebSocket
+	ws routeUpgradeSocket
 }
 
 func (w *routeUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -870,6 +870,14 @@ type pluginRouteRequest struct {
 }
 
 type pluginRouteCallback func(pluginRouteRequest, *routeResponse) bool
+
+func newRouteResponse() *routeResponse {
+	return &routeResponse{
+		headers: make(http.Header), statusCode: http.StatusOK,
+		done: make(chan struct{}), chunks: make(chan []byte, 4),
+		abortCh: make(chan struct{}), upgrades: make(chan *routeUpgrade, 1),
+	}
+}
 
 func projectRouteRequest(c *gin.Context, body []byte) pluginRouteRequest {
 	allowForeignAuth := c.GetString("api_token_id") == "" && c.GetString("client_uuid") == ""

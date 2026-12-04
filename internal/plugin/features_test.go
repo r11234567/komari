@@ -250,7 +250,7 @@ func TestCronRunsOnScheduleAndStopsOnUnload(t *testing.T) {
 			const server = require("server");
 			function load() {
 				server.cron("@every 100ms", () => {
-					fs.appendFileSync("tick.txt", "x");
+					fs.appendFileSync(__storageDir__ + "/tick.txt", "x");
 				});
 			}
 		`,
@@ -262,7 +262,7 @@ func TestCronRunsOnScheduleAndStopsOnUnload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tickFile := filepath.Join(DataDir, "cron", "tick.txt")
+	tickFile := filepath.Join(StorageDir, "cron", "tick.txt")
 	waitFor := func(minTicks int) int {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
