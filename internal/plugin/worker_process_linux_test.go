@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -88,7 +89,15 @@ func TestSandboxWorkerProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Remove(dir) })
-		broker, err := startWorkerEgress(ctx, dir, allow)
+		broker, err := startWorkerEgress(ctx, dir, func(grant EgressGrant) bool {
+			if !allow || grant.IP != "127.0.0.1" {
+				return false
+			}
+			if grant.Endpoint == strings.TrimPrefix(provider.URL, "http://") {
+				return true
+			}
+			return smtpConfig != nil && grant.Endpoint == fmt.Sprintf("127.0.0.1:%d", smtpConfig["port"])
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

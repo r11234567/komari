@@ -58,8 +58,7 @@ func LegacyAdminPageSession(short, file, session string) (uint64, string, []stri
 	if inst == nil || session == "" {
 		return 0, "", nil
 	}
-	stamp := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10) + "." + rand.Text()
-	token := stamp + "." + legacyPageMAC(inst, file, session, stamp)
+	token := mintLegacyPageToken(inst, file, session)
 	inst.mu.RLock()
 	defer inst.mu.RUnlock()
 	routes := make([]string, 0, len(inst.handlers))
@@ -71,6 +70,21 @@ func LegacyAdminPageSession(short, file, session string) (uint64, string, []stri
 	}
 	slices.Sort(routes)
 	return inst.generation, token, routes
+}
+
+func mintLegacyPageToken(inst *Instance, file, session string) string {
+	stamp := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10) + "." + rand.Text()
+	return stamp + "." + legacyPageMAC(inst, file, session, stamp)
+}
+
+// RenewLegacyPageSession refreshes a token for the same live page and login.
+// The authenticated parent must request renewal before its current token expires.
+func RenewLegacyPageSession(short, file, session string, generation uint64, token string) (string, bool) {
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
+	if err != nil {
+		return "", false
+	}
+	return mintLegacyPageToken(inst, file, session), true
 }
 
 func legacyPageMAC(inst *Instance, file, session, stamp string) string {
@@ -151,6 +165,28 @@ func matchLegacyPageRoute(pattern, target string) (gin.Params, bool) {
 	return params, target == ""
 }
 
+func legacyRouteMoreSpecific(candidate, current string) bool {
+	priority := func(segment string) int {
+		switch {
+		case strings.HasPrefix(segment, "*"):
+			return 0
+		case strings.HasPrefix(segment, ":"):
+			return 1
+		default:
+			return 2
+		}
+	}
+	for left, right := candidate, current; left != "" && right != ""; {
+		var a, b string
+		a, left, _ = strings.Cut(left, "/")
+		b, right, _ = strings.Cut(right, "/")
+		if pa, pb := priority(a), priority(b); pa != pb {
+			return pa > pb
+		}
+	}
+	return candidate < current
+}
+
 type legacyPageResponse struct {
 	header   http.Header
 	status   int
@@ -192,13 +228,15 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 	inst.mu.RLock()
 	_, owned := inst.handlers[key]
 	if !owned {
+		var bestPattern string
 		for candidate := range inst.handlers {
 			method, pattern, _ := strings.Cut(candidate, " ")
 			if method != input.Method || !bridgeRoutePattern(pattern) {
 				continue
 			}
-			if match, ok := matchLegacyPageRoute(pattern, parsed.Path); ok && (!owned || candidate < key) {
+			if match, ok := matchLegacyPageRoute(pattern, parsed.Path); ok && (!owned || legacyRouteMoreSpecific(pattern, bestPattern)) {
 				key, params, owned = candidate, match, true
+				bestPattern = pattern
 			}
 		}
 	}

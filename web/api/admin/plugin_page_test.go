@@ -116,6 +116,8 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 				server.registerRPC("plugin:route-fixture:echo", params => params);
 				server.route("GET", "/bridge-item/:id", (req, res) => res.end(req.params.id));
 				server.route("GET", "/bridge-files/*path", (req, res) => res.end(req.params.path));
+				server.route("GET", "/bridge-overlap/:kind/list", (req, res) => res.end("kind:" + req.params.kind));
+				server.route("GET", "/bridge-overlap/nodes/:id", (req, res) => res.end("id:" + req.params.id));
 				server.route("GET", "/original-route", (req, res) => {
 					const p = req.context.principal;
 					if (req.context.role !== "admin" || p.type !== "user" || !p.roles.includes("admin")) {
@@ -178,7 +180,15 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, document, start+remainder)
 
 	generation, token, routes := plugin.LegacyAdminPageSession("route-fixture", "admin.html", session)
-	require.Equal(t, []string{"GET /bridge-files/*path", "GET /bridge-item/:id", "GET /original-route", "POST /original-route"}, routes)
+	require.Equal(t, []string{"GET /bridge-files/*path", "GET /bridge-item/:id", "GET /bridge-overlap/:kind/list", "GET /bridge-overlap/nodes/:id", "GET /original-route", "POST /original-route"}, routes)
+	renewed, ok := plugin.RenewLegacyPageSession("route-fixture", "admin.html", session, generation, token)
+	require.True(t, ok)
+	require.NotEqual(t, token, renewed)
+	_, ok = plugin.RenewLegacyPageSession("route-fixture", "admin.html", "another-session", generation, token)
+	require.False(t, ok)
+	_, ok = plugin.RenewLegacyPageSession("route-fixture", "admin.html", session, generation+1, token)
+	require.False(t, ok)
+	token = renewed
 	call := func(method, target string, fields map[string]string) *httptest.ResponseRecorder {
 		httpRequest := map[string]string{"method": method, "target": target}
 		for key, value := range fields {
@@ -202,7 +212,10 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, result.Code)
 	require.Empty(t, result.Header().Get("Set-Cookie"))
 	require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte("fixture response")))
-	for target, expected := range map[string]string{"/bridge-item/node-17": "node-17", "/bridge-files/a/b": "/a/b"} {
+	for target, expected := range map[string]string{
+		"/bridge-item/node-17": "node-17", "/bridge-files/a/b": "/a/b",
+		"/bridge-overlap/nodes/list": "id:list", "/bridge-overlap/groups/list": "kind:groups",
+	} {
 		result = call(http.MethodGet, target, nil)
 		require.Equal(t, http.StatusOK, result.Code)
 		require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte(expected)))
@@ -224,6 +237,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, call(http.MethodPost, "/original-route", map[string]string{"bodyBase64": base64.StdEncoding.EncodeToString(make([]byte, (80<<10)+1))}).Code)
 	require.Equal(t, http.StatusForbidden, call(http.MethodPut, "/original-route", nil).Code)
 	require.Equal(t, http.StatusForbidden, call(http.MethodGet, "/unowned-route", nil).Code)
+	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/bridge-files/", nil).Code)
 	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/api/admin/system", nil).Code)
 	if script := os.Getenv("KOMARI_TEST_V1_BROWSER"); script != "" {
 		server := httptest.NewServer(engine)

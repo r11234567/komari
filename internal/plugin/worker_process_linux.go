@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"syscall"
 	"time"
@@ -59,6 +60,7 @@ func startPluginProcess(ctx context.Context, executable, packageDir, storageDir,
 	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/localtime"} {
 		options = append(options, "--ro-bind-try", path, path)
 	}
+	options = append(options, workerTimezoneArgs(os.Getenv("TZ"))...)
 	if egress != "" {
 		options = append(options, "--ro-bind", egress, workerEgressSocket)
 	}
@@ -108,6 +110,22 @@ func (p *pluginProcess) Close() {
 	p.cancel()
 	_ = p.output.Close()
 	<-p.exited
+}
+
+var workerTimezoneName = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
+
+func workerTimezoneArgs(tz string) []string {
+	if tz == "UTC" {
+		return []string{"--setenv", "TZ", tz}
+	}
+	if len(tz) > 128 || !workerTimezoneName.MatchString(tz) {
+		return nil
+	}
+	zone := filepath.Join("/usr/share/zoneinfo", tz)
+	if info, err := os.Stat(zone); err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return []string{"--ro-bind", zone, zone, "--setenv", "TZ", tz}
 }
 
 func checkWorkerLauncher(path string) error {

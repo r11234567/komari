@@ -46,9 +46,9 @@ sudo komari-host authorize-plugin-job --manifest "$manifest" \
 
 Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有任务都使用独立的签名下发流，沙箱中的进程使用受限 UID 和 GID。CPU 和 IPQA 关闭网络。解锁探测使用专用的出站代理，只访问节点管理员显式配置的公网目的地。
 
-IPQA 使用节点管理员生成的 JSON 快照。将文件写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。生成方应在同一目录写临时文件并以原子替换发布，确保 Agent 每次读取完整快照。
+### IPQA
 
-原版 `ipqa-alert-report` 0.2.6 使用 `version: 1` 的快照。`alerts` 接受 RFC 3339 时间、`INFO`、`WARNING` 或 `CRITICAL` 等级以及 `v4` 或 `v6`。`archives` 中的文件名使用 `YYYY-MM-DD_HHMMSS.json` 格式，`report` 填写允许面板读取的 IPQA 归档 JSON 对象。同一协议下的归档使用唯一文件名。旧插件按北京时间解释日期，读取目录和批量取档均使用同一份已返回的快照。
+上面的快照示例使用 `ipqa.readSnapshot`。将节点管理员生成的 JSON 写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。在同一目录写临时文件并原子替换，确保 Agent 每次读取完整快照。
 
 ```json
 {
@@ -58,10 +58,12 @@ IPQA 使用节点管理员生成的 JSON 快照。将文件写入 `/etc/komari/s
 }
 ```
 
+原版 `ipqa-alert-report` 0.2.6 和 V2 的 `ipqa.readArchive` 使用 `/etc/komari/services/<agent-service>.ipqa-export/`。授权时选 `ipqa.readArchive`。导出目录由 root 拥有，权限为 `0700`。导出 `alerts.log` 以及 `v4/` 和 `v6/` 下名为 `YYYY-MM-DD_HHMMSS.json` 的归档。每个文件须为 root 拥有的 `0600` 普通文件，并以同目录原子替换发布。日志示例为 `2026-12-03 08:05:00|ipv4|IPQA alert`，时间列使用节点 Agent 配置的时区。具体格式和大小限制见[归档导出](../development/plugin-agent-jobs.md#ipqa-archive-export)。
+
 ## 解锁检测
 
-新版插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。请按 Agent 沙箱文档在每个节点预置并校验 MediaUnlockTest、配置出站域名，再通过直连 SSH 授权该任务。旧版解锁包使用通用命令接口，需要上游更新以接入这个类型化任务。
+V2 插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。原版 `unlock-test` 通过 V1 转义层映射到同一任务。请按 Agent 沙箱文档在每个节点预置并校验 MediaUnlockTest、配置出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
 
 ## 扩展注册任务
 
-为新增任务定义稳定的协议枚举值和类型化请求与结果，将契约登记在 Proto 的 `pluginjob` 包。Agent 登记匹配的执行器、受信工具能力和沙箱入口。正式发布前覆盖参数和输出校验、任务批准、撤权、节点隔离、超时及实际沙箱。需要兼容旧包时，在通用 V1 层声明旧操作的输入验证和结果投影，并映射到已登记、节点侧已授权的任务。
+为新增任务定义稳定的任务名、版本和类型化请求与结果，将契约登记在 Proto 的 `pluginjob` 包。Agent 登记匹配的执行器、受信工具能力和沙箱入口。正式发布前覆盖参数和输出校验、任务批准、撤权、节点隔离、超时及实际沙箱。需要兼容旧包时，在通用 V1 层声明旧操作的输入验证和结果投影，并映射到已登记、节点侧已授权的任务。

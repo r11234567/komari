@@ -8,8 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +18,9 @@ import (
 const workerEgressSocket = "/egress.sock"
 const maxWorkerDialRequest = 512
 const workerEgressIdleTimeout = 2 * time.Minute
+
+var errWorkerEgressPolicy = errors.New("blocked by plugin network policy")
+var cloudPlatformIPv4 = netip.MustParseAddr("168.63.129.16")
 
 type workerDialRequest struct {
 	Network string
@@ -34,9 +35,12 @@ type workerEgress struct {
 	listener *net.UnixListener
 	cancel   context.CancelFunc
 	done     chan struct{}
+	allowed  func(EgressGrant) bool
+	mu       sync.Mutex
+	private  map[*net.TCPConn]EgressGrant
 }
 
-func startWorkerEgress(ctx context.Context, dir string, allowPrivate bool) (*workerEgress, error) {
+func startWorkerEgress(ctx context.Context, dir string, allowed func(EgressGrant) bool) (*workerEgress, error) {
 	path := filepath.Join(dir, "egress.sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -47,12 +51,9 @@ func startWorkerEgress(ctx context.Context, dir string, allowPrivate bool) (*wor
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	broker := &workerEgress{path: path, listener: listener, cancel: cancel, done: make(chan struct{})}
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	if !allowPrivate {
-		dialer.Control = rejectWorkerEgressAddress
-	}
-	go broker.serve(ctx, dialer)
+	broker := &workerEgress{path: path, listener: listener, cancel: cancel, done: make(chan struct{}),
+		allowed: allowed, private: make(map[*net.TCPConn]EgressGrant)}
+	go broker.serve(ctx)
 	return broker, nil
 }
 
@@ -62,6 +63,9 @@ func rejectWorkerEgressAddress(network, address string, conn syscall.RawConn) er
 	}
 	host, _, _ := net.SplitHostPort(address)
 	target, _ := netip.ParseAddr(host)
+	if target.Unmap() == cloudPlatformIPv4 {
+		return errWorkerEgressPolicy
+	}
 	addresses, err := net.InterfaceAddrs()
 	if err != nil {
 		return errors.New("cannot verify local interface addresses for plugin egress")
@@ -74,7 +78,7 @@ func rejectWorkerEgressAddress(network, address string, conn syscall.RawConn) er
 	return nil
 }
 
-func (b *workerEgress) serve(ctx context.Context, dialer *net.Dialer) {
+func (b *workerEgress) serve(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { _ = b.listener.Close() })
 	defer stop()
 	var workers sync.WaitGroup
@@ -95,7 +99,7 @@ func (b *workerEgress) serve(ctx context.Context, dialer *net.Dialer) {
 				defer conn.Close()
 				stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 				defer stop()
-				_ = serveWorkerDial(ctx, dialer, conn)
+				_ = b.serveDial(ctx, conn)
 			})
 		default:
 			_ = conn.Close()
@@ -110,11 +114,31 @@ func (b *workerEgress) Close() {
 
 type workerDialReply struct {
 	Remote net.TCPAddr
+	Error  string
+}
+
+func (b *workerEgress) validatePrivate(endpoint, address string) (EgressGrant, bool) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return EgressGrant{}, false
+	}
+	grant, err := ValidateEgressGrant(EgressGrant{Endpoint: endpoint, IP: host})
+	return grant, err == nil && b.allowed != nil && b.allowed(grant)
+}
+
+func (b *workerEgress) revoke(grant EgressGrant) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for conn, active := range b.private {
+		if active == grant {
+			_ = conn.Close()
+		}
+	}
 }
 
 // The relay remains active after DialContext returns. Closing it or exiting
 // the Worker cancels the associated upstream I/O.
-func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn) error {
+func (b *workerEgress) serveDial(ctx context.Context, conn *net.UnixConn) error {
 	_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var request workerDialRequest
@@ -124,13 +148,21 @@ func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn
 	if request.Network != "tcp" && request.Network != "tcp4" && request.Network != "tcp6" {
 		return errors.New("worker egress requires TCP")
 	}
-	host, port, err := net.SplitHostPort(request.Address)
-	if err != nil || len(host) == 0 || len(host) > 253 || strings.ContainsAny(host, "\x00\r\n\t /\\") {
-		return errors.New("invalid worker egress address")
+	endpoint, err := canonicalEgressEndpoint(request.Address)
+	if err != nil {
+		return err
 	}
-	number, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || number == 0 {
-		return errors.New("invalid worker egress port")
+	dialer := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialer.Control = func(network, address string, raw syscall.RawConn) error {
+		if rejectWorkerEgressAddress(network, address, raw) == nil {
+			return nil
+		}
+		workerEgressPolicyMu.RLock()
+		defer workerEgressPolicyMu.RUnlock()
+		if _, ok := b.validatePrivate(endpoint, address); ok {
+			return nil
+		}
+		return errWorkerEgressPolicy
 	}
 	// Detect abandonment during DNS resolution or TCP connect. Requests send
 	// only the address until the broker acknowledges it.
@@ -152,6 +184,16 @@ func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn
 	_ = conn.SetReadDeadline(time.Now())
 	abandoned := <-monitorDone
 	if err != nil {
+		if !abandoned {
+			code := "connect"
+			var dnsError *net.DNSError
+			if errors.Is(err, errWorkerEgressPolicy) {
+				code = "policy"
+			} else if errors.As(err, &dnsError) {
+				code = "dns"
+			}
+			_ = writeWorkerFrame(conn, workerDialReply{Error: code}, maxWorkerDialRequest)
+		}
 		return err
 	}
 	defer upstream.Close()
@@ -159,6 +201,25 @@ func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn
 		return context.Canceled
 	}
 	tcp := upstream.(*net.TCPConn)
+	if rejectWorkerEgressAddress(request.Network, tcp.RemoteAddr().String(), nil) != nil {
+		workerEgressPolicyMu.RLock()
+		grant, ok := b.validatePrivate(endpoint, tcp.RemoteAddr().String())
+		if ok {
+			b.mu.Lock()
+			b.private[tcp] = grant
+			b.mu.Unlock()
+		}
+		workerEgressPolicyMu.RUnlock()
+		if !ok {
+			_ = writeWorkerFrame(conn, workerDialReply{Error: "policy"}, maxWorkerDialRequest)
+			return errWorkerEgressPolicy
+		}
+		defer func() {
+			b.mu.Lock()
+			delete(b.private, tcp)
+			b.mu.Unlock()
+		}()
+	}
 	stop := context.AfterFunc(ctx, func() { _ = tcp.Close() })
 	defer stop()
 	remote := tcp.RemoteAddr().(*net.TCPAddr)
@@ -253,6 +314,17 @@ func dialWorkerEgress(ctx context.Context, socket, network, address string) (net
 	if !stop() && ctx.Err() != nil {
 		_ = conn.Close()
 		return nil, ctx.Err()
+	}
+	if response.Error != "" {
+		_ = conn.Close()
+		switch response.Error {
+		case "policy":
+			return nil, errWorkerEgressPolicy
+		case "dns":
+			return nil, errors.New("plugin network DNS lookup failed")
+		default:
+			return nil, errors.New("plugin network TCP connection failed")
+		}
 	}
 	return &workerBrokerConn{UnixConn: conn, remote: response.Remote}, nil
 }

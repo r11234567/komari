@@ -94,10 +94,14 @@ and mounts. Docker's default seccomp profile blocks the namespace creation
 required by Bubblewrap. A host AppArmor profile may also restrict user
 namespaces. Keep the container's outer confinement and use a host-approved
 profile for the sandbox launcher, or run plugins on a native Linux panel.
-Run `/app/komari plugin-sandbox-check` inside the panel container to validate
-the effective policy under its deployed user. Private network destinations
-are denied by default. `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` is a deployment-wide
-override that grants private TCP access to Workers.
+Open Plugin Management for the sandbox status, or run
+`/app/komari plugin-sandbox-check` as the panel user in the container.
+To allow a plugin to reach a private service, open **Private network** on
+that plugin and approve the exact TCP host, port and destination IP. Grants
+take effect immediately and apply to the installed package digest. Review
+them again after installing a package with a different digest.
+Deployments that set `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` must migrate the
+required destinations to individual plugin grants.
 
 ## V1 packages
 

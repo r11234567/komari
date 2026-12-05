@@ -82,6 +82,7 @@ const (
 // ErrPermissionApprovalRequired is returned when enabling a plugin whose
 // declared permissions have not been approved, or changed since approval.
 var ErrPermissionApprovalRequired = errors.New("plugin permissions require approval")
+var errLegacyReviewRequired = errors.New("V1 plugin permissions changed. Approve the package again in Plugin Approvals")
 
 var errNotLoaded = errors.New("plugin is not loaded")
 
@@ -361,7 +362,7 @@ func (m *Manager) load(short string) error {
 			return ErrPermissionApprovalRequired
 		}
 		if legacyReviewRequired(review) {
-			return errors.New("V1 plugin permissions changed. Approve the package again in Plugin Approvals")
+			return errLegacyReviewRequired
 		}
 		if entryDigest != review.EntrySHA256 {
 			return errors.New("plugin entry differs from the reviewed package")
@@ -776,6 +777,20 @@ func (m *Manager) list() []Info {
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Short < infos[j].Short })
 	return infos
+}
+
+// LegacyReviewRequiredPlugins reports plugins actually stopped by the V1 migration.
+func LegacyReviewRequiredPlugins() []string {
+	names := make([]string, 0)
+	for _, item := range List() {
+		if !item.Enabled && item.LastError == errLegacyReviewRequired.Error() {
+			state := global.stateStore().get(item.Short)
+			if review, err := readPackage(state.ApprovedPackageDigest); err == nil && legacyReviewRequired(review) {
+				names = append(names, item.Short)
+			}
+		}
+	}
+	return names
 }
 
 // Delete removes an installed plugin: it unloads the runtime, deletes the

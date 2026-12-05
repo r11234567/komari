@@ -53,10 +53,10 @@ jobs:
           export KOMARI_TEST_LEGACY_CPU_ZIP="$KOMARI_TEST_MARKET_DIR/cpu-steal-monitor.zip"
           export KOMARI_TEST_V1_BROWSER="$GITHUB_WORKSPACE/scripts/ci/v1-plugin-pages.mjs"
           scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
-      - name: Worker control protocol and cancellation
+      - name: Worker control, network grants and cancellation
         if: ${{ inputs.package_security_only != true }}
         run: |
-          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^TestWorkerControl' ./internal/plugin
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress|PluginEgress)' ./internal/plugin
       - name: Focused package admission and real native 2FA regressions
         if: ${{ inputs.package_security_only == true }}
         run: |

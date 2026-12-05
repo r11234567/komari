@@ -64,6 +64,7 @@ func TestV1PackageWithHistoricalApprovalNeedsFreshReview(t *testing.T) {
 	review.EntrySHA256, review.LegacyAgentTasks = "", nil
 	require.NoError(t, savePackage(review))
 	require.ErrorContains(t, Reload(staged.Short), "Approve the package again")
+	require.Equal(t, []string{staged.Short}, LegacyReviewRequiredPlugins())
 	rows, err := ListPackages()
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -79,6 +80,7 @@ func TestV1PackageWithHistoricalApprovalNeedsFreshReview(t *testing.T) {
 		return nil
 	}))
 	require.NotNil(t, global.instanceFor(staged.Short))
+	require.Empty(t, LegacyReviewRequiredPlugins())
 	require.NoError(t, os.WriteFile(filepath.Join(DataDir, staged.Short, defaultEntry), []byte("function load() { return 1; }"), 0600))
 	require.ErrorContains(t, Reload(staged.Short), "entry differs from the reviewed package")
 }

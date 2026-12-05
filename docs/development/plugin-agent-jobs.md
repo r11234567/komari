@@ -82,8 +82,8 @@ const { id } = agentJobs.create({
 
 原版 IPQA Alert Report 和 V2 `ipqa.readArchive` 使用同一导出目录。节点管理员将愿意提供的记录定期导出至
 `/etc/komari/services/<服务名>.ipqa-export/`，根目录须归 root 所有、权限为 `0700`。
-可选的 `alerts.log` 采用 UTC 的 `YYYY-MM-DD HH:MM:SS|级别|消息|IP 版本`。
-原数据使用本地时区时，可在导出时将时间列规范为 UTC。
+可选的 `alerts.log` 保留 IPQA 管道符分隔的日志行，首列为 `YYYY-MM-DD HH:MM:SS`，例如 `2026-12-03 08:05:00|ipv4|IPQA alert`。
+时间列应使用 Agent 服务配置的时区。源文件使用其他时区时，导出程序应转换时间列。
 档案置于 `v4/` 和 `v6/`，名为 `YYYY-MM-DD_HHMMSS.json`。
 文件须为 root 所有的 `0600` 普通文件。导出时用同目录临时文件再原子替换。
 每个请求最多列出 256 项或读取 8 项。每份 JSON 上限 16 KiB，单次记录或档案内容上限 46 KiB。

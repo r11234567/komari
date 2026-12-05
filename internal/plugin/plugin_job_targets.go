@@ -78,12 +78,25 @@ func SetPluginJobTargets(short, digest string, targets []string, expectedRevisio
 	state := global.stateStore().get(short)
 	state.PluginJobPackageDigest = current
 	state.PluginJobTargets = slices.Clone(targets)
+	state.PluginJobTargetDraft = nil
 	state.PluginJobTargetRevision++
 	if err := global.stateStore().set(short, state); err != nil {
 		return err
 	}
 	PluginJobs.cancelDeselected(short, digest, targets)
 	return nil
+}
+
+func PluginJobTargetDraft(short, digest string) []string {
+	current, _, _, err := PluginJobTargets(short)
+	if err != nil || current != digest {
+		return nil
+	}
+	state := global.stateStore().get(short)
+	if state.ApprovedPackageDigest != digest {
+		return nil
+	}
+	return slices.Clone(state.PluginJobTargetDraft)
 }
 
 func pluginJobStillAuthorized(lease *pluginjobv1.PluginLease) bool {

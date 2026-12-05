@@ -25,8 +25,11 @@ type PluginState struct {
 	ApprovedPackageDigest   string           `json:"approved_package_digest,omitempty"`
 	PluginJobPackageDigest  string           `json:"plugin_job_package_digest,omitempty"`
 	PluginJobTargets        []string         `json:"plugin_job_targets,omitempty"`
+	PluginJobTargetDraft    []string         `json:"plugin_job_target_draft,omitempty"`
 	PluginJobTargetRevision uint64           `json:"plugin_job_target_revision,omitempty"`
 	LegacyDataAccess        LegacyDataAccess `json:"legacy_data_access,omitzero"`
+	WorkerEgressGrants      []EgressGrant    `json:"worker_egress_grants,omitempty"`
+	WorkerEgressRevision    uint64           `json:"worker_egress_revision,omitempty"`
 }
 
 func openState(path string) *State {

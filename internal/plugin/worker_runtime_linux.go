@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,8 +132,12 @@ func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest str
 			worker.Close()
 		}
 	}()
-	private := strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true")
-	worker.egress, err = startWorkerEgress(ctx, socketDir, private)
+	approvedDigest := receiptDigest(inst.info.Short)
+	worker.egress, err = startWorkerEgress(ctx, socketDir, func(grant EgressGrant) bool {
+		state := m.stateStore().get(inst.info.Short)
+		return inst.ctx.Err() == nil && approvedDigest != "" && state.ApprovedPackageDigest == approvedDigest &&
+			slices.Contains(state.WorkerEgressGrants, grant)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +195,18 @@ func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest str
 	return worker, nil
 }
 
+func closeWorkerEgressGrant(short string, grant EgressGrant) {
+	inst := global.instanceFor(short)
+	if inst == nil {
+		return
+	}
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if worker, ok := inst.runtime.(*managedPluginWorker); ok {
+		worker.egress.revoke(grant)
+	}
+}
+
 func (w *managedPluginWorker) watch(m *Manager, inst *Instance, logs *LogBuffer) {
 	select {
 	case <-w.peer.ctx.Done():
@@ -203,7 +220,9 @@ func (w *managedPluginWorker) watch(m *Manager, inst *Instance, logs *LogBuffer)
 		return
 	}
 	reason := errors.New("plugin Worker disconnected")
-	if w.process.err != nil {
+	if errors.Is(context.Cause(w.peer.ctx), errWorkerControlWriteTimeout) {
+		reason = errWorkerControlWriteTimeout
+	} else if w.process.err != nil {
 		reason = fmt.Errorf("plugin Worker exited: %w", w.process.err)
 	}
 	m.dropInstance(inst.info.Short, inst)
@@ -354,7 +373,7 @@ func restrictPluginWorker() error {
 
 func monitorWorkerMemory() {
 	const memoryCeiling = 320 << 20
-	ticker := time.NewTicker(20 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/total:bytes"},

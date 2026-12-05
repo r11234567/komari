@@ -13,6 +13,9 @@ import (
 const maxWorkerControlFrame = 1 << 20
 const maxWorkerControlCalls = 32
 const defaultWorkerControlTimeout = 5 * time.Minute
+const workerControlWriteTimeout = 10 * time.Second
+
+var errWorkerControlWriteTimeout = errors.New("plugin Worker control channel stopped accepting messages")
 
 type workerControlMessage struct {
 	ID       uint64          `json:"id"`
@@ -27,24 +30,31 @@ type workerControlMessage struct {
 type workerControlHandler func(context.Context, *workerControl, string, json.RawMessage) (any, error)
 
 type workerControl struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	send   chan workerControlMessage
-	logs   chan json.RawMessage
-	nextID atomic.Uint64
-	mu     sync.Mutex
-	calls  map[uint64]chan workerControlMessage
-	active map[uint64]context.CancelFunc
+	ctx          context.Context
+	cancel       func()
+	fail         context.CancelCauseFunc
+	send         chan workerControlMessage
+	logs         chan json.RawMessage
+	writeTimeout time.Duration
+	nextID       atomic.Uint64
+	mu           sync.Mutex
+	calls        map[uint64]chan workerControlMessage
+	active       map[uint64]context.CancelFunc
 }
 
 // Both peers can make a request while handling another one. In particular,
 // an initializing worker can register its callbacks before replying to load.
 func startWorkerControl(ctx context.Context, in io.ReadCloser, out io.WriteCloser, handler workerControlHandler) *workerControl {
-	ctx, cancel := context.WithCancel(ctx)
+	return startWorkerControlWithTimeout(ctx, in, out, handler, workerControlWriteTimeout)
+}
+
+func startWorkerControlWithTimeout(ctx context.Context, in io.ReadCloser, out io.WriteCloser, handler workerControlHandler, writeTimeout time.Duration) *workerControl {
+	ctx, cancel := context.WithCancelCause(ctx)
 	peer := &workerControl{
-		ctx: ctx, cancel: cancel, send: make(chan workerControlMessage, maxWorkerControlCalls),
-		logs:  make(chan json.RawMessage, maxWorkerControlCalls),
-		calls: make(map[uint64]chan workerControlMessage), active: make(map[uint64]context.CancelFunc),
+		ctx: ctx, cancel: func() { cancel(nil) }, fail: cancel, send: make(chan workerControlMessage, maxWorkerControlCalls),
+		writeTimeout: writeTimeout,
+		logs:         make(chan json.RawMessage, maxWorkerControlCalls),
+		calls:        make(map[uint64]chan workerControlMessage), active: make(map[uint64]context.CancelFunc),
 	}
 	context.AfterFunc(ctx, func() {
 		_ = in.Close()
@@ -58,17 +68,19 @@ func startWorkerControl(ctx context.Context, in io.ReadCloser, out io.WriteClose
 func (p *workerControl) write(out io.Writer) {
 	defer p.cancel()
 	for {
+		var msg workerControlMessage
 		select {
 		case <-p.ctx.Done():
 			return
-		case msg := <-p.send:
-			if err := writeWorkerFrame(out, msg, maxWorkerControlFrame); err != nil {
-				return
-			}
+		case msg = <-p.send:
 		case data := <-p.logs:
-			if err := writeWorkerFrame(out, workerControlMessage{Method: "host.log", Data: data}, maxWorkerControlFrame); err != nil {
-				return
-			}
+			msg = workerControlMessage{Method: "host.log", Data: data}
+		}
+		// Canceling the peer closes both pipe ends and releases a blocked Write.
+		timer := time.AfterFunc(p.writeTimeout, func() { p.fail(errWorkerControlWriteTimeout) })
+		err := writeWorkerFrame(out, msg, maxWorkerControlFrame)
+		if !timer.Stop() || err != nil {
+			return
 		}
 	}
 }
@@ -168,7 +180,13 @@ func (p *workerControl) handle(ctx context.Context, handler workerControlHandler
 			}
 		}
 	}
-	p.enqueue(p.ctx, reply)
+	// The handler may have exhausted its deadline and still need to send an
+	// error reply. Bound delivery separately from execution.
+	sendCtx, cancel := context.WithTimeout(p.ctx, p.writeTimeout)
+	defer cancel()
+	if !p.enqueue(sendCtx, reply) {
+		p.fail(errWorkerControlWriteTimeout)
+	}
 }
 
 func (p *workerControl) enqueue(ctx context.Context, msg workerControlMessage) bool {

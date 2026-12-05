@@ -10,10 +10,13 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
@@ -76,6 +79,116 @@ func requirePluginAdministrator(c *gin.Context) bool {
 		return false
 	}
 	return true
+}
+
+var pluginSandboxCheck = struct {
+	sync.Mutex
+	checkedAt time.Time
+	detail    string
+}{}
+
+// CheckPluginSandbox probes the same Worker used to start installed plugins.
+func CheckPluginSandbox(c *gin.Context) {
+	if !requirePluginAdministrator(c) {
+		return
+	}
+	pluginSandboxCheck.Lock()
+	if time.Since(pluginSandboxCheck.checkedAt) >= 30*time.Second {
+		pluginSandboxCheck.detail = ""
+		if err := plugin.CheckWorkerSandbox(); err != nil {
+			detail := []rune(err.Error())
+			pluginSandboxCheck.detail = string(detail[:min(len(detail), 768)])
+		}
+		pluginSandboxCheck.checkedAt = time.Now()
+	}
+	detail := pluginSandboxCheck.detail
+	pluginSandboxCheck.Unlock()
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail,
+		"legacyEgress": strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true")})
+}
+
+func GetPluginEgress(c *gin.Context) {
+	if !requirePluginAdministrator(c) {
+		return
+	}
+	digest, grants, revision, err := plugin.PluginEgress(c.Param("short"))
+	if err != nil {
+		api.RespondError(c, http.StatusConflict, err.Error())
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"digest": digest, "grants": grants, "revision": strconv.FormatUint(revision, 10)})
+}
+
+func ListPluginsAwaitingLegacyReview(c *gin.Context) {
+	if !requirePluginAdministrator(c) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"plugins": plugin.LegacyReviewRequiredPlugins()})
+}
+
+func GetPluginJobTargetDraft(c *gin.Context) {
+	if !requirePluginAdministrator(c) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	nodes := plugin.PluginJobTargetDraft(c.Param("short"), c.Query("digest"))
+	c.JSON(http.StatusOK, gin.H{"agentIds": nodes})
+}
+
+func SetPluginEgress(c *gin.Context) {
+	RequireLegacyPluginOrigin(c)
+	if c.IsAborted() {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	var request struct {
+		Digest   string             `json:"digest"`
+		Revision string             `json:"revision"`
+		Grant    plugin.EgressGrant `json:"grant"`
+		Remove   bool               `json:"remove"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	revision, err := strconv.ParseUint(request.Revision, 10, 64)
+	if err != nil || strconv.FormatUint(revision, 10) != request.Revision {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	short := c.Param("short")
+	grant, err := plugin.ValidateEgressGrant(request.Grant)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	session, _ := c.Cookie(security.SessionCookieName)
+	if session == "" {
+		c.Status(http.StatusUnauthorized)
+		return
+	}
+	principal := api.GetPrincipal(c)
+	ctx := rpc.NewContextWithMeta(c.Request.Context(), &rpc.ContextMeta{
+		Principal: principal, UserUUID: principal.UserUUID, SessionToken: session,
+	})
+	err = plugin.SetPluginEgress(short, request.Digest, revision, grant, request.Remove, func() error {
+		return credentialaction.RequireAction(credentialaction.WithToken(ctx, c.GetHeader(credentialaction.Header)),
+			"plugin-egress:add", short, request.Digest, request.Revision, request.Grant.Endpoint, request.Grant.IP)
+	})
+	if err != nil {
+		status := http.StatusForbidden
+		if err == plugin.ErrEgressConflict {
+			status = http.StatusConflict
+		}
+		api.RespondError(c, status, err.Error())
+		return
+	}
+	auditlog.Log(c.ClientIP(), principal.UserUUID, "update plugin egress:"+short+":"+grant.Endpoint+":"+grant.IP+
+		":remove="+strconv.FormatBool(request.Remove), "info")
+	c.Status(http.StatusNoContent)
 }
 
 // ServePluginFile serves a declared iframe page asset from an installed plugin
@@ -154,6 +267,7 @@ func CallPluginPageBridge(c *gin.Context) {
 		File       string                        `json:"file"`
 		Generation string                        `json:"generation"`
 		Token      string                        `json:"token"`
+		Renew      bool                          `json:"renew"`
 		Request    *rpc.JsonRpcRequest           `json:"request"`
 		HTTP       *plugin.LegacyPageHTTPRequest `json:"http"`
 	}
@@ -162,7 +276,8 @@ func CallPluginPageBridge(c *gin.Context) {
 		return
 	}
 	generation, err := strconv.ParseUint(payload.Generation, 10, 64)
-	if err != nil || generation == 0 || (payload.Request == nil) == (payload.HTTP == nil) {
+	if err != nil || generation == 0 || (payload.Renew && (payload.Request != nil || payload.HTTP != nil)) ||
+		(!payload.Renew && (payload.Request == nil) == (payload.HTTP == nil)) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
@@ -172,6 +287,15 @@ func CallPluginPageBridge(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
+	if payload.Renew {
+		token, ok := plugin.RenewLegacyPageSession(payload.Short, payload.File, session, generation, payload.Token)
+		if !ok {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"token": token})
+		return
+	}
 	if payload.HTTP != nil {
 		plugin.ServeLegacyAdminPageHTTP(c, payload.Short, payload.File, session, generation, payload.Token, *payload.HTTP)
 		return
