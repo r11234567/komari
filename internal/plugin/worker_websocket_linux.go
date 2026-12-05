@@ -17,6 +17,7 @@ import (
 type workerWSTransport struct {
 	net.Conn
 	onClose func(int, string) error
+	writeMu sync.Mutex
 }
 
 func (s *workerWSTransport) netConnection() net.Conn                    { return s.Conn }
@@ -39,14 +40,19 @@ func (s *workerWSTransport) ReadMessage() (int, []byte, error) {
 }
 
 func (s *workerWSTransport) WriteMessage(kind int, data []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	return writeWorkerWSMessage(s.Conn, kind, data)
 }
 
 func (s *workerWSTransport) WriteControl(kind int, data []byte, deadline time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if err := s.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	return writeWorkerWSMessage(s.Conn, kind, data)
+	err := writeWorkerWSMessage(s.Conn, kind, data)
+	return errors.Join(err, s.SetWriteDeadline(time.Time{}))
 }
 
 type workerHostUpgrade struct {
@@ -132,6 +138,8 @@ func relayWorkerUpgrade(ctx context.Context, conn net.Conn, state *routeResponse
 			if err != nil {
 				var closing *websocket.CloseError
 				if !errors.As(err, &closing) || closing.Code == websocket.CloseAbnormalClosure ||
+					conn.SetReadDeadline(time.Now().Add(routeWSCloseTimeout)) != nil ||
+					conn.SetWriteDeadline(time.Now().Add(routeWSCloseTimeout)) != nil ||
 					writeWorkerWSMessage(conn, websocket.CloseMessage, websocket.FormatCloseMessage(closing.Code, closing.Text)) != nil {
 					_ = conn.Close()
 				}

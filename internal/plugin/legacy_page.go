@@ -65,7 +65,7 @@ func LegacyAdminPageSession(short, file, session string) (uint64, string, []stri
 	routes := make([]string, 0, len(inst.handlers))
 	for key := range inst.handlers {
 		_, route, _ := strings.Cut(key, " ")
-		if bridgeRoutePath(route) {
+		if bridgeRoutePattern(route) {
 			routes = append(routes, key)
 		}
 	}
@@ -118,6 +118,39 @@ func bridgeRoutePath(target string) bool {
 		!protectedWorkspacePath(target)
 }
 
+func bridgeRoutePattern(pattern string) bool {
+	parts := strings.Split(pattern, "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, ":") && len(part) > 1 && !strings.ContainsAny(part[1:], ":*") {
+			parts[i] = "parameter"
+		} else if strings.HasPrefix(part, "*") && len(part) > 1 && i == len(parts)-1 && !strings.ContainsAny(part[1:], ":*") {
+			parts[i] = "parameter"
+		}
+	}
+	return bridgeRoutePath(strings.Join(parts, "/"))
+}
+
+func matchLegacyPageRoute(pattern, target string) (gin.Params, bool) {
+	var params gin.Params
+	for pattern != "" {
+		part, rest, more := strings.Cut(pattern, "/")
+		if strings.HasPrefix(part, "*") {
+			return append(params, gin.Param{Key: part[1:], Value: "/" + target}), target != ""
+		}
+		value, next, found := strings.Cut(target, "/")
+		if strings.HasPrefix(part, ":") && value != "" {
+			params = append(params, gin.Param{Key: part[1:], Value: value})
+		} else if part != value {
+			return nil, false
+		}
+		if more != found {
+			return nil, false
+		}
+		pattern, target = rest, next
+	}
+	return params, target == ""
+}
+
 type legacyPageResponse struct {
 	header   http.Header
 	status   int
@@ -137,7 +170,7 @@ func (w *legacyPageResponse) Write(data []byte) (int, error) {
 	return w.body.Write(data)
 }
 
-// ServeLegacyAdminPageHTTP projects an exact plugin-owned route into an
+// ServeLegacyAdminPageHTTP projects a plugin-owned route into an
 // inert response envelope with a role-only identity for legacy route checks.
 func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token string, input LegacyPageHTTPRequest) {
 	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
@@ -155,8 +188,20 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		return
 	}
 	key := input.Method + " " + parsed.Path
+	var params gin.Params
 	inst.mu.RLock()
 	_, owned := inst.handlers[key]
+	if !owned {
+		for candidate := range inst.handlers {
+			method, pattern, _ := strings.Cut(candidate, " ")
+			if method != input.Method || !bridgeRoutePattern(pattern) {
+				continue
+			}
+			if match, ok := matchLegacyPageRoute(pattern, parsed.Path); ok && (!owned || candidate < key) {
+				key, params, owned = candidate, match, true
+			}
+		}
+	}
 	inst.mu.RUnlock()
 	if !owned {
 		c.Status(http.StatusForbidden)
@@ -202,6 +247,7 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 	}
 	response := &legacyPageResponse{header: make(http.Header), status: http.StatusOK}
 	request, _ := gin.CreateTestContext(response)
+	request.Params = params
 	request.Request = (&http.Request{
 		Method: input.Method, URL: parsed, Header: headers,
 		Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)),

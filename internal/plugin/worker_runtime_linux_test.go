@@ -128,3 +128,28 @@ func TestWorkerControlCancelsRemoteWork(t *testing.T) {
 		t.Fatal("remote call did not stop")
 	}
 }
+
+func TestWorkerControlPropagatesLongDeadlineAndDropsQueuedLogs(t *testing.T) {
+	panelRead, workerWrite := io.Pipe()
+	workerRead, panelWrite := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	worker := startWorkerControl(ctx, workerRead, workerWrite, func(ctx context.Context, _ *workerControl, _ string, _ json.RawMessage) (any, error) {
+		deadline, _ := ctx.Deadline()
+		return deadline, nil
+	})
+	panel := startWorkerControl(ctx, panelRead, panelWrite, nil)
+	callCtx, stop := context.WithTimeout(ctx, 90*time.Second)
+	defer stop()
+	console := workerConsole{worker}
+	for range 512 {
+		n, err := console.Write([]byte("plugin output"))
+		require.NoError(t, err)
+		require.Equal(t, len("plugin output"), n)
+	}
+	var deadline time.Time
+	require.NoError(t, panel.call(callCtx, "deadline", nil, &deadline))
+	want, _ := callCtx.Deadline()
+	require.True(t, want.Equal(deadline))
+	require.NoError(t, panel.ctx.Err())
+}

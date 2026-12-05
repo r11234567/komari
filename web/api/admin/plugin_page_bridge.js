@@ -2,7 +2,10 @@
   const nonce = new URLSearchParams(location.hash.slice(1)).get("komariBridge");
   const generation = document.currentScript.dataset.generation;
   const token = document.currentScript.dataset.session;
-  const routes = new Set((document.currentScript.dataset.routes || "").split("\n"));
+  const routes = (document.currentScript.dataset.routes || "").split("\n").filter(Boolean).map((key) => {
+    const separator = key.indexOf(" ");
+    return [key.slice(0, separator), key.slice(separator + 1).split("/")];
+  });
   if (!nonce || window.parent === window) return;
 
   const parentOrigin = new URL(location.href).origin;
@@ -26,7 +29,15 @@
   window.parent.postMessage({ type: "komari:v1-page-ready", nonce, generation, token }, parentOrigin);
 
   const originalFetch = window.fetch.bind(window);
-  async function encodeBody(request) {
+  function matchesRoute(method, pathname) {
+    const segments = pathname.split("/");
+    return routes.some(([verb, pattern]) => verb === method && pattern.every((part, index) => {
+      if (part.startsWith("*")) return index < segments.length;
+      const value = segments[index];
+      return part.startsWith(":") ? Boolean(value) : part === value;
+    }) && (pattern.at(-1)?.startsWith("*") || pattern.length === segments.length));
+  }
+  async function encodeBody(request, limit) {
     if (!request.body) return "";
     const reader = request.body.getReader();
     let binary = "";
@@ -34,7 +45,7 @@
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return btoa(binary);
-        if (binary.length + value.byteLength > 80 * 1024) {
+        if (binary.length + value.byteLength > limit) {
           await reader.cancel();
           throw new TypeError("Plugin page request body is too large");
         }
@@ -51,17 +62,17 @@
     const method = String(init?.method ?? (url instanceof Request ? url.method : "GET")).toUpperCase();
     const parsed = new URL(url instanceof Request ? url.url : url, location.href);
     const local = parsed.origin === parentOrigin && !parsed.username && !parsed.password;
-    const rpc = local && parsed.pathname === "/api/rpc2" && !parsed.search &&
-      method === "POST" && typeof init?.body === "string";
-    const http = local && routes.has(`${method} ${parsed.pathname}`);
+    const rpc = local && parsed.pathname === "/api/rpc2" && !parsed.search && method === "POST";
+    const http = local && matchesRoute(method, parsed.pathname);
     if (!rpc && !http) return originalFetch(url, init);
-    const request = http && !rpc ? new Request(url instanceof Request ? url : parsed, init) : null;
-    const operation = request ? { http: {
+    const request = new Request(url instanceof Request ? url : parsed, init);
+    const encoded = await encodeBody(request, rpc ? 120_000 : 80 * 1024);
+    const operation = !rpc ? { http: {
       method,
       target: parsed.pathname + parsed.search,
       contentType: request.headers.get("Content-Type") || "",
-      bodyBase64: await encodeBody(request),
-    } } : { body: init.body };
+      bodyBase64: encoded,
+    } } : { body: new TextDecoder().decode(Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0))) };
     return new Promise((resolve, reject) => {
       const id = ++nextId;
       const timer = setTimeout(() => {
@@ -72,7 +83,7 @@
         clearTimeout(timer);
         pending.delete(id);
         try {
-          if (request) {
+          if (!rpc) {
             const { status, bodyBase64, contentType } = response;
             const body = status === 204 || status === 205 ? null :
               Uint8Array.from(atob(bodyBase64 || ""), (byte) => byte.charCodeAt(0));

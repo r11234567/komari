@@ -85,9 +85,14 @@ including non-Linux systems, plugin startup fails and Plugin Management
 shows the error. The rest of the panel can still start.
 
 Containers need a sandbox configuration that permits the nested namespaces
-and mounts. The standard Docker policy may reject Worker startup. Private
-network destinations are denied by default. `KOMARI_PLUGIN_ALLOW_PRIVATE_NET`
-is a deployment-wide override that grants private TCP access to Workers.
+and mounts. Docker's default seccomp profile blocks the namespace creation
+required by Bubblewrap. A host AppArmor profile may also restrict user
+namespaces. Keep the container's outer confinement and use a host-approved
+profile for the sandbox launcher, or run plugins on a native Linux panel.
+Run `/app/komari plugin-sandbox-check` inside the panel container to validate
+the effective policy under its deployed user. Private network destinations
+are denied by default. `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` is a deployment-wide
+override that grants private TCP access to Workers.
 
 ## V1 packages
 
@@ -105,7 +110,8 @@ unlock and IPQA requests. See the [V1 development guide](../../development/plugi
 for the current operation list.
 
 Open declared admin pages from the plugin menu. The isolated iframe can use the
-RPC methods and exact HTTP routes registered by its own plugin. Refresh that
+RPC methods and HTTP routes registered by its own plugin, including named
+path parameters and terminal wildcards. Refresh that
 page after a reload, update or bridge-session expiry. Older pages that depend
 on external scripts or core admin calls may require an upstream update.
 

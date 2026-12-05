@@ -17,6 +17,7 @@ import (
 const (
 	workerPackageDir = "/package"
 	workerStorageDir = "/storage"
+	workerHeapLimit  = "192MiB"
 )
 
 // pluginProcess owns the transport and the entire sandbox lifetime.
@@ -37,19 +38,25 @@ func startPluginProcess(ctx context.Context, executable, packageDir, storageDir,
 	if err != nil {
 		return nil, fmt.Errorf("plugin sandbox libraries: %w", err)
 	}
+	filter, err := workerSandboxFilter()
+	if err != nil {
+		return nil, fmt.Errorf("plugin sandbox seccomp: %w", err)
+	}
+	defer filter.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	options := []string{
 		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
-		"--disable-userns", "--die-with-parent", "--new-session", "--clearenv",
+		"--die-with-parent", "--new-session", "--clearenv", "--seccomp", "3",
 		"--cap-drop", "ALL", "--uid", "65534", "--gid", "65534",
 		"--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", workerStorageDir,
+		"--setenv", "GOMEMLIMIT", workerHeapLimit, "--setenv", "GOMAXPROCS", "2",
 		"--ro-bind", executable, "/worker",
 		"--ro-bind", packageDir, workerPackageDir,
 		"--bind", storageDir, workerStorageDir,
 		"--chdir", workerPackageDir,
 	}
 	options = append(options, libraries...)
-	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/localtime"} {
+	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/localtime"} {
 		options = append(options, "--ro-bind-try", path, path)
 	}
 	if egress != "" {
@@ -61,6 +68,7 @@ func startPluginProcess(ctx context.Context, executable, packageDir, storageDir,
 	options = append(options, "--remount-ro", "/", "--", "/worker")
 	options = append(options, args...)
 	cmd := exec.CommandContext(ctx, launcher, options...)
+	cmd.ExtraFiles = []*os.File{filter}
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stderr = logs
 	cmd.WaitDelay = time.Second
@@ -142,18 +150,33 @@ func workerLibraries(executable string) ([]string, error) {
 		return nil, errors.New("invalid worker ELF interpreter path")
 	}
 	mounts := []string{"--ro-bind", loader, loader}
+	seen := map[string]bool{loader: true}
 	libraries, err := program.ImportedLibraries()
 	if err != nil {
 		return nil, err
 	}
-	for _, library := range libraries {
+	for len(libraries) != 0 {
+		library := libraries[0]
+		libraries = libraries[1:]
 		path, err := resolveWorkerLibrary(loader, library)
 		if err != nil {
 			return nil, err
 		}
-		if path != loader {
-			mounts = append(mounts, "--ro-bind", path, path)
+		if seen[path] {
+			continue
 		}
+		seen[path] = true
+		dependency, err := elf.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		imports, err := dependency.ImportedLibraries()
+		_ = dependency.Close()
+		if err != nil {
+			return nil, err
+		}
+		libraries = append(libraries, imports...)
+		mounts = append(mounts, "--ro-bind", path, path)
 	}
 	return mounts, nil
 }
@@ -168,6 +191,7 @@ func resolveWorkerLibrary(loader, library string) (string, error) {
 	}
 	for _, dir := range []string{
 		filepath.Dir(loader), filepath.Join("/lib", multiarch[runtime.GOARCH]),
+		filepath.Join("/usr/lib", multiarch[runtime.GOARCH]),
 		"/lib", "/lib64", "/usr/lib", "/usr/lib64",
 	} {
 		path := filepath.Join(dir, library)

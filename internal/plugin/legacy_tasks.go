@@ -124,6 +124,9 @@ func reviewedLegacyTasks(dir, entry string, source []byte) []string {
 				seenExec = seenExec || node.Value == "admin:exec"
 				markCandidate(node.Value)
 			case *syntax.TemplateLit:
+				if len(node.Quasis) == 1 && node.Quasis[0].Cooked == "admin:exec" {
+					seenExec = true
+				}
 				for _, text := range node.Quasis {
 					markCandidate(text.Cooked)
 				}
@@ -161,10 +164,10 @@ func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
 	if !filepath.IsLocal(module) {
 		return nil
 	}
-	if filepath.Ext(module) == ".js" {
+	if ext := filepath.Ext(module); ext == ".js" || ext == ".cjs" {
 		return []string{module}
 	}
-	return []string{module + ".js", filepath.Join(module, "index.js")}
+	return []string{module + ".js", module + ".cjs", filepath.Join(module, "index.js"), filepath.Join(module, "index.cjs")}
 }
 
 func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -346,6 +349,7 @@ func legacyTaskRow(node string, outcome pluginjobv1.JobOutcome, failure pluginjo
 			message += " (" + code + ")"
 		}
 		row["error"] = message
+		row["result"] = message
 	}
 	return row
 }

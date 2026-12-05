@@ -268,14 +268,19 @@ func (q *PluginJobQueue) prunePendingLocked(now time.Time) {
 func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjob.TaskKey) (pluginjobv1.Availability, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	agent := q.agents[agentID]
-	if agent == nil {
+	var request *pluginjobv1.LeasePluginJobsRequest
+	if agent := q.agents[agentID]; agent != nil {
+		request = agent.Request
+	} else if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
+		request = reconnect.request
+	}
+	if request == nil {
 		return pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, false
 	}
-	if agent.Request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(agent.Request, task, agent.Request.Versioned != nil) {
+	if request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(request, task, request.Versioned != nil) {
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
 	}
-	return agent.Request.Availability, findPluginGrant(agent.Request, short, digest, task) != nil
+	return request.Availability, findPluginGrant(request, short, digest, task) != nil
 }
 
 func supportsAgentTask(req *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey, versioned bool) bool {

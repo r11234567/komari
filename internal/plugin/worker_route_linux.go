@@ -75,6 +75,9 @@ func (s *workerStreams) runRoute(ctx context.Context, peer *workerControl, handl
 		if !request.CanUpgrade {
 			return errors.New("unexpected plugin route upgrade")
 		}
+		if err := s.reserveLong(conn); err != nil {
+			return err
+		}
 		return relayWorkerUpgrade(ctx, conn, state)
 	}
 	if kind[0] != workerRouteWrite {
@@ -85,6 +88,11 @@ func (s *workerStreams) runRoute(ctx context.Context, peer *workerControl, handl
 	}
 	if reply.Status < 200 || reply.Status > 599 {
 		return errors.New("invalid plugin route status")
+	}
+	if reply.Streaming {
+		if err := s.reserveLong(conn); err != nil {
+			return err
+		}
 	}
 	state.mu.Lock()
 	state.headers, state.statusCode, state.streaming = reply.Headers, reply.Status, reply.Streaming

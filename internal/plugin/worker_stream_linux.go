@@ -33,6 +33,7 @@ type workerStreams struct {
 	mu       sync.Mutex
 	offers   map[string]chan net.Conn
 	slots    chan struct{}
+	long     chan struct{}
 }
 
 func startWorkerStreams(ctx context.Context, dir string) (*workerStreams, error) {
@@ -45,7 +46,10 @@ func startWorkerStreams(ctx context.Context, dir string) (*workerStreams, error)
 		_ = listener.Close()
 		return nil, err
 	}
-	s := &workerStreams{listener: listener, offers: make(map[string]chan net.Conn), slots: make(chan struct{}, workerStreamLimit)}
+	s := &workerStreams{
+		listener: listener, offers: make(map[string]chan net.Conn),
+		slots: make(chan struct{}, workerStreamLimit), long: make(chan struct{}, workerStreamLimit),
+	}
 	context.AfterFunc(ctx, func() { _ = listener.Close() })
 	go s.accept(ctx)
 	return s, nil
@@ -136,6 +140,19 @@ type workerInvocationConn struct {
 	once  sync.Once
 	slots chan struct{}
 	stop  func() bool
+}
+
+// Only the route goroutine transfers and releases its reservation. The
+// cancellation watcher closes the underlying socket without changing slots.
+func (s *workerStreams) reserveLong(conn *workerInvocationConn) error {
+	select {
+	case s.long <- struct{}{}:
+		<-conn.slots
+		conn.slots = s.long
+		return nil
+	default:
+		return errors.New("plugin worker has too many active long streams")
+	}
 }
 
 func (c *workerInvocationConn) Close() error {

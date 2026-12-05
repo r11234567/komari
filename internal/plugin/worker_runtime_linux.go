@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +57,39 @@ func (w *managedPluginWorker) Alive() bool {
 }
 
 var workerExecutable = os.Executable
+
+// CheckWorkerSandbox starts the same sandbox as an installed plugin and
+// checks the control channel without loading a package.
+func CheckWorkerSandbox() error {
+	dir, err := os.MkdirTemp("/tmp", "komari-plugin-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	storage := filepath.Join(dir, "storage")
+	if err := os.Mkdir(storage, 0700); err != nil {
+		return err
+	}
+	executable, err := workerExecutable()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	logs := newLogBuffer(defaultLogBufferSize)
+	process, err := startPluginProcess(ctx, executable, dir, storage, "", "", []string{WorkerProcessArg}, logs)
+	if err != nil {
+		return err
+	}
+	defer process.Close()
+	peer := startWorkerControl(ctx, process.output, process.input, nil)
+	var ready bool
+	if err := peer.call(ctx, "worker.ready", nil, &ready); err != nil || !ready {
+		process.Close()
+		return fmt.Errorf("plugin Worker sandbox is unavailable: %v (%s)", err, strings.TrimSpace(logs.String()))
+	}
+	return nil
+}
 
 func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest string, logs *LogBuffer, agentJobs bool) (_ pluginRuntime, err error) {
 	executable, err := workerExecutable()
@@ -205,7 +240,7 @@ func (w *managedPluginWorker) Close() {
 		if w.streams != nil {
 			_ = w.streams.listener.Close()
 		}
-		_ = os.Remove(w.dir)
+		_ = os.RemoveAll(w.dir)
 	})
 }
 
@@ -216,12 +251,16 @@ func RunWorker() error {
 	if err := restrictPluginWorker(); err != nil {
 		return err
 	}
+	go monitorWorkerMemory()
 	var mu sync.Mutex
 	var runtime *jsruntime.Runtime
 	loading := false
 	var started atomic.Bool
-	callbacks := &workerCallbacks{streams: make(chan struct{}, workerStreamLimit)}
+	callbacks := &workerCallbacks{streams: make(chan struct{}, 2*workerStreamLimit)}
 	peer := startWorkerControl(context.Background(), os.Stdin, os.Stdout, func(ctx context.Context, peer *workerControl, method string, data json.RawMessage) (any, error) {
+		if method == "worker.ready" {
+			return true, nil
+		}
 		if method == "worker.load" {
 			mu.Lock()
 			if loading || runtime != nil {
@@ -286,6 +325,7 @@ func RunWorker() error {
 }
 
 func restrictPluginWorker() error {
+	debug.SetMaxThreads(32)
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set plugin Worker no-new-privileges: %w", err)
 	}
@@ -305,6 +345,23 @@ func restrictPluginWorker() error {
 		}
 	}
 	return nil
+}
+
+func monitorWorkerMemory() {
+	const memoryCeiling = 320 << 20
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	for range ticker.C {
+		metrics.Read(samples)
+		if samples[0].Value.Uint64()-samples[1].Value.Uint64() > memoryCeiling {
+			_, _ = fmt.Fprintln(os.Stderr, "plugin Worker exceeded its Go memory limit")
+			os.Exit(1)
+		}
+	}
 }
 
 func loadWorkerScript(peer *workerControl, callbacks *workerCallbacks, request workerLoadRequest) (*jsruntime.Runtime, error) {
@@ -349,13 +406,14 @@ func loadWorkerScript(peer *workerControl, callbacks *workerCallbacks, request w
 type workerConsole struct{ peer *workerControl }
 
 func (w workerConsole) Write(data []byte) (int, error) {
+	size := len(data)
 	if len(data) > defaultLogBufferSize {
 		data = data[len(data)-defaultLogBufferSize:]
 	}
-	ctx, cancel := context.WithTimeout(w.peer.ctx, time.Second)
-	defer cancel()
-	if err := w.peer.call(ctx, "host.log", string(data), nil); err != nil {
-		return 0, err
+	payload, _ := json.Marshal(string(data))
+	select {
+	case w.peer.logs <- payload:
+	default:
 	}
-	return len(data), nil
+	return size, nil
 }

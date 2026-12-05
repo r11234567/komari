@@ -12,6 +12,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "plugin-sandbox-check" {
+		if err := plugin.CheckWorkerSandbox(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("Plugin Worker sandbox ready")
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == plugin.WorkerProcessArg {
 		if err := plugin.RunWorker(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

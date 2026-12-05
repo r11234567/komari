@@ -113,6 +113,8 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 		"script.js": `
 			const server = require("server");
 			function load() {
+				server.route("GET", "/bridge-item/:id", (req, res) => res.end(req.params.id));
+				server.route("GET", "/bridge-files/*path", (req, res) => res.end(req.params.path));
 				server.route("GET", "/original-route", (req, res) => {
 					const p = req.context.principal;
 					if (req.context.role !== "admin" || p.type !== "user" || !p.roles.includes("admin")) {
@@ -175,7 +177,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, document, start+remainder)
 
 	generation, token, routes := plugin.LegacyAdminPageSession("route-fixture", "admin.html", session)
-	require.Equal(t, []string{"GET /original-route", "POST /original-route"}, routes)
+	require.Equal(t, []string{"GET /bridge-files/*path", "GET /bridge-item/:id", "GET /original-route", "POST /original-route"}, routes)
 	call := func(method, target string, fields map[string]string) *httptest.ResponseRecorder {
 		httpRequest := map[string]string{"method": method, "target": target}
 		for key, value := range fields {
@@ -199,6 +201,11 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, result.Code)
 	require.Empty(t, result.Header().Get("Set-Cookie"))
 	require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte("fixture response")))
+	for target, expected := range map[string]string{"/bridge-item/node-17": "node-17", "/bridge-files/a/b": "/a/b"} {
+		result = call(http.MethodGet, target, nil)
+		require.Equal(t, http.StatusOK, result.Code)
+		require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte(expected)))
+	}
 	binary := base64.StdEncoding.EncodeToString([]byte{0, 255, 254, 128, 65})
 	result = call(http.MethodPost, "/original-route", map[string]string{"bodyBase64": binary, "contentType": "application/octet-stream"})
 	require.Equal(t, http.StatusOK, result.Code)

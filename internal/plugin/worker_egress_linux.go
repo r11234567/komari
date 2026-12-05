@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	netmodule "github.com/komari-monitor/komari/pkg/jsruntime/net"
@@ -17,6 +19,12 @@ import (
 
 const workerEgressSocket = "/egress.sock"
 const maxWorkerDialRequest = 512
+const workerEgressIdleTimeout = 2 * time.Minute
+
+type workerDialRequest struct {
+	Network string
+	Address string
+}
 
 // workerEgress retains TCP sockets in the panel and relays bytes over Unix
 // sockets. The destination check applies to the IP opened by each dial. TLS
@@ -42,10 +50,28 @@ func startWorkerEgress(ctx context.Context, dir string, allowPrivate bool) (*wor
 	broker := &workerEgress{path: path, listener: listener, cancel: cancel, done: make(chan struct{})}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	if !allowPrivate {
-		dialer.Control = netmodule.RejectPrivateAddress
+		dialer.Control = rejectWorkerEgressAddress
 	}
 	go broker.serve(ctx, dialer)
 	return broker, nil
+}
+
+func rejectWorkerEgressAddress(network, address string, conn syscall.RawConn) error {
+	if err := netmodule.RejectPrivateAddress(network, address, conn); err != nil {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(address)
+	target, _ := netip.ParseAddr(host)
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return errors.New("cannot verify local interface addresses for plugin egress")
+	}
+	for _, address := range addresses {
+		if local, err := netip.ParsePrefix(address.String()); err == nil && target.Unmap() == local.Addr().Unmap() {
+			return errors.New("plugin egress to a local interface is forbidden")
+		}
+	}
+	return nil
 }
 
 func (b *workerEgress) serve(ctx context.Context, dialer *net.Dialer) {
@@ -91,11 +117,14 @@ type workerDialReply struct {
 func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn) error {
 	_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var address string
-	if err := readWorkerFrame(conn, &address, maxWorkerDialRequest); err != nil {
+	var request workerDialRequest
+	if err := readWorkerFrame(conn, &request, maxWorkerDialRequest); err != nil {
 		return err
 	}
-	host, port, err := net.SplitHostPort(address)
+	if request.Network != "tcp" && request.Network != "tcp4" && request.Network != "tcp6" {
+		return errors.New("worker egress requires TCP")
+	}
+	host, port, err := net.SplitHostPort(request.Address)
 	if err != nil || len(host) == 0 || len(host) > 253 || strings.ContainsAny(host, "\x00\r\n\t /\\") {
 		return errors.New("invalid worker egress address")
 	}
@@ -119,7 +148,7 @@ func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn
 		}
 		monitorDone <- abandoned
 	}()
-	upstream, err := dialer.DialContext(dialCtx, "tcp", address)
+	upstream, err := dialer.DialContext(dialCtx, request.Network, request.Address)
 	_ = conn.SetReadDeadline(time.Now())
 	abandoned := <-monitorDone
 	if err != nil {
@@ -136,12 +165,11 @@ func serveWorkerDial(ctx context.Context, dialer *net.Dialer, conn *net.UnixConn
 	if err := writeWorkerFrame(conn, workerDialReply{Remote: *remote}, maxWorkerDialRequest); err != nil {
 		return err
 	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return err
-	}
+	activity := &workerEgressActivity{client: conn, upstream: tcp}
+	activity.refresh()
 	var pipes sync.WaitGroup
-	pipes.Go(func() { copyWorkerEgress(tcp, conn) })
-	copyWorkerEgress(conn, tcp)
+	pipes.Go(func() { copyWorkerEgress(tcp, conn, activity) })
+	copyWorkerEgress(conn, tcp, activity)
 	pipes.Wait()
 	return nil
 }
@@ -151,8 +179,35 @@ type workerRelayHalf interface {
 	CloseWrite() error
 }
 
-func copyWorkerEgress(dst, src workerRelayHalf) {
-	if _, err := io.Copy(dst, src); err != nil {
+type workerEgressActivity struct {
+	client   net.Conn
+	upstream net.Conn
+	mu       sync.Mutex
+}
+
+func (a *workerEgressActivity) refresh() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	deadline := time.Now().Add(workerEgressIdleTimeout)
+	_ = a.client.SetDeadline(deadline)
+	_ = a.upstream.SetDeadline(deadline)
+}
+
+type workerEgressWriter struct {
+	dst      io.Writer
+	activity *workerEgressActivity
+}
+
+func (w workerEgressWriter) Write(data []byte) (int, error) {
+	n, err := w.dst.Write(data)
+	if n != 0 {
+		w.activity.refresh()
+	}
+	return n, err
+}
+
+func copyWorkerEgress(dst, src workerRelayHalf, activity *workerEgressActivity) {
+	if _, err := io.Copy(workerEgressWriter{dst: dst, activity: activity}, src); err != nil {
 		_ = dst.Close()
 		_ = src.Close()
 		return
@@ -173,7 +228,7 @@ func (c *workerBrokerConn) RemoteAddr() net.Addr { return &c.remote }
 func (c *workerBrokerConn) LocalAddr() net.Addr  { return &net.TCPAddr{} }
 
 func dialWorkerEgress(ctx context.Context, socket, network, address string) (net.Conn, error) {
-	if network != "tcp" {
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, errors.New("worker egress requires TCP")
 	}
 	client, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -183,7 +238,7 @@ func dialWorkerEgress(ctx context.Context, socket, network, address string) (net
 	conn := client.(*net.UnixConn)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	if err := writeWorkerFrame(conn, address, maxWorkerDialRequest); err != nil {
+	if err := writeWorkerFrame(conn, workerDialRequest{Network: network, Address: address}, maxWorkerDialRequest); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

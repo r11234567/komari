@@ -4,6 +4,10 @@ package plugin
 
 import "errors"
 
+func CheckWorkerSandbox() error {
+	return errors.New("plugin Worker sandbox requires Linux")
+}
+
 func startManagedPluginWorker(*Manager, *Instance, string, string, *LogBuffer, bool) (pluginRuntime, error) {
 	return nil, errors.New("server-side plugins require a Linux host with the Komari Worker sandbox")
 }

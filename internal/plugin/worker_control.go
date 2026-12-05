@@ -12,14 +12,16 @@ import (
 
 const maxWorkerControlFrame = 1 << 20
 const maxWorkerControlCalls = 32
+const defaultWorkerControlTimeout = 5 * time.Minute
 
 type workerControlMessage struct {
-	ID     uint64          `json:"id"`
-	Method string          `json:"method,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
-	Error  string          `json:"error,omitempty"`
-	Status string          `json:"status,omitempty"`
-	Cancel bool            `json:"cancel,omitempty"`
+	ID       uint64          `json:"id"`
+	Method   string          `json:"method,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+	Error    string          `json:"error,omitempty"`
+	Status   string          `json:"status,omitempty"`
+	Cancel   bool            `json:"cancel,omitempty"`
+	Deadline time.Time       `json:"deadline,omitzero"`
 }
 
 type workerControlHandler func(context.Context, *workerControl, string, json.RawMessage) (any, error)
@@ -28,6 +30,7 @@ type workerControl struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	send   chan workerControlMessage
+	logs   chan json.RawMessage
 	nextID atomic.Uint64
 	mu     sync.Mutex
 	calls  map[uint64]chan workerControlMessage
@@ -40,6 +43,7 @@ func startWorkerControl(ctx context.Context, in io.ReadCloser, out io.WriteClose
 	ctx, cancel := context.WithCancel(ctx)
 	peer := &workerControl{
 		ctx: ctx, cancel: cancel, send: make(chan workerControlMessage, maxWorkerControlCalls),
+		logs:  make(chan json.RawMessage, maxWorkerControlCalls),
 		calls: make(map[uint64]chan workerControlMessage), active: make(map[uint64]context.CancelFunc),
 	}
 	context.AfterFunc(ctx, func() {
@@ -61,6 +65,10 @@ func (p *workerControl) write(out io.Writer) {
 			if err := writeWorkerFrame(out, msg, maxWorkerControlFrame); err != nil {
 				return
 			}
+		case data := <-p.logs:
+			if err := writeWorkerFrame(out, workerControlMessage{Method: "host.log", Data: data}, maxWorkerControlFrame); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -69,8 +77,17 @@ func (p *workerControl) read(in io.Reader, handler workerControlHandler) {
 	defer p.cancel()
 	for {
 		var msg workerControlMessage
-		if err := readWorkerFrame(in, &msg, maxWorkerControlFrame); err != nil || msg.ID == 0 {
+		if err := readWorkerFrame(in, &msg, maxWorkerControlFrame); err != nil {
 			return
+		}
+		if msg.ID == 0 {
+			if msg.Method != "host.log" {
+				return
+			}
+			if handler != nil {
+				_, _ = handler(p.ctx, p, msg.Method, msg.Data)
+			}
+			continue
 		}
 		if msg.Cancel {
 			p.mu.Lock()
@@ -98,10 +115,14 @@ func (p *workerControl) read(in io.Reader, handler workerControlHandler) {
 		}
 		if len(p.active) >= maxWorkerControlCalls {
 			p.mu.Unlock()
-			p.enqueue(workerControlMessage{ID: msg.ID, Error: "plugin worker has too many active calls"})
+			p.trySend(workerControlMessage{ID: msg.ID, Error: "plugin worker has too many active calls"})
 			continue
 		}
-		ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+		deadline := msg.Deadline
+		if deadline.IsZero() {
+			deadline = time.Now().Add(defaultWorkerControlTimeout)
+		}
+		ctx, cancel := context.WithDeadline(p.ctx, deadline)
 		p.active[msg.ID] = cancel
 		p.mu.Unlock()
 		go func() {
@@ -147,18 +168,24 @@ func (p *workerControl) handle(ctx context.Context, handler workerControlHandler
 			}
 		}
 	}
-	p.enqueue(reply)
+	p.enqueue(p.ctx, reply)
 }
 
-func (p *workerControl) enqueue(msg workerControlMessage) bool {
+func (p *workerControl) enqueue(ctx context.Context, msg workerControlMessage) bool {
 	select {
 	case p.send <- msg:
 		return true
 	case <-p.ctx.Done():
 		return false
-	default:
-		p.cancel()
+	case <-ctx.Done():
 		return false
+	}
+}
+
+func (p *workerControl) trySend(msg workerControlMessage) {
+	select {
+	case p.send <- msg:
+	default:
 	}
 }
 
@@ -169,6 +196,12 @@ func (p *workerControl) call(ctx context.Context, method string, data, dest any)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(defaultWorkerControlTimeout)
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	if method == "" || len(method) > 128 {
 		return errors.New("invalid plugin worker method")
 	}
@@ -193,7 +226,10 @@ func (p *workerControl) call(ctx context.Context, method string, data, dest any)
 		delete(p.calls, id)
 		p.mu.Unlock()
 	}()
-	if !p.enqueue(workerControlMessage{ID: id, Method: method, Data: payload}) {
+	if !p.enqueue(ctx, workerControlMessage{ID: id, Method: method, Data: payload, Deadline: deadline}) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return errPluginCallbackUnavailable
 	}
 	select {
@@ -212,7 +248,7 @@ func (p *workerControl) call(ctx context.Context, method string, data, dest any)
 		}
 		return json.Unmarshal(reply.Data, dest)
 	case <-ctx.Done():
-		p.enqueue(workerControlMessage{ID: id, Cancel: true})
+		p.trySend(workerControlMessage{ID: id, Cancel: true})
 		return ctx.Err()
 	case <-p.ctx.Done():
 		return errPluginCallbackUnavailable

@@ -883,6 +883,13 @@ func projectRouteRequest(c *gin.Context, body []byte) pluginRouteRequest {
 	allowForeignAuth := c.GetString("api_token_id") == "" && c.GetString("client_uuid") == ""
 	values := hookRequestValues(c.Request, body, sanitizedPluginHeaders(c.Request.Header, allowForeignAuth))
 	values["context"] = routeRequestContext(c)
+	if len(c.Params) != 0 {
+		params := make(map[string]string, len(c.Params))
+		for _, param := range c.Params {
+			params[param.Key] = param.Value
+		}
+		values["params"] = params
+	}
 	request := pluginRouteRequest{
 		Values: values, HasBinary: c.GetBool(legacyPageBinaryBodyKey),
 		CanUpgrade: c.Request.Method == http.MethodGet && websocket.IsWebSocketUpgrade(c.Request),
