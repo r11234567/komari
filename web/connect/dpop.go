@@ -26,6 +26,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/r11234567/komari-proto/agenttransport"
 	"github.com/r11234567/komari-proto/signatures"
 	"gorm.io/gorm"
 )
@@ -279,6 +280,9 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 	var pubKey []byte
 	var requireJWT bool
 	if principal != nil && principal.Type == rpc.PrincipalAgent && principal.ClientUUID != "" {
+		if agent := agenttransport.SessionAgent(c.Request.Context()); agent != "" && agent != principal.ClientUUID {
+			return errors.New("dpop: Agent session belongs to a different identity")
+		}
 		pk, pinned, err := enrollment.ResolveAgentProofKey(principal.ClientUUID)
 		if err != nil {
 			// Legacy un-enrolled agents have no row in agent_credentials; only
@@ -427,6 +431,10 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey []byte, rawJWT str
 	if math.Abs(float64(now.Unix()-claims.IAT)) > 120 {
 		return errors.New("dpop: iat drift exceeds allowed window (120s)")
 	}
+	if !verifyDPoPServerNonce(agentID, claims.Nonce, now) {
+		c.Header("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
+		return errors.New("dpop: missing, invalid or expired server nonce")
+	}
 	tokenDigest := sha256.Sum256([]byte(token))
 	expectedATH := base64.RawURLEncoding.EncodeToString(tokenDigest[:])
 	if subtle.ConstantTimeCompare([]byte(claims.ATH), []byte(expectedATH)) != 1 {
@@ -466,17 +474,15 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey []byte, rawJWT str
 		return errors.New("dpop: bh body hash mismatch")
 	}
 
-	if !verifyDPoPServerNonce(agentID, claims.Nonce, now) {
-		c.Header("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
-		return errors.New("dpop: missing, invalid or expired server nonce")
-	}
-
 	jtiTTL := time.Until(time.Unix(claims.IAT, 0).Add(125 * time.Second))
 	if jtiTTL < 120*time.Second {
 		jtiTTL = 120 * time.Second
 	}
 	if !dpopReplayCache.CheckAndRecord(agentID, claims.JTI, jtiTTL) {
 		return errors.New("dpop: jti replay detected")
+	}
+	if !agenttransport.AuthenticateSession(c.Request.Context(), agentID) {
+		return errors.New("dpop: Agent session is unavailable")
 	}
 	return nil
 }

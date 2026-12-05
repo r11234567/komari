@@ -28,7 +28,10 @@ during its regular configuration sync, then uses it on the next attachment.
 The default is Connect. With the setting enabled, updated Agents initiate native
 gRPC (`application/grpc` or `application/grpc+proto`) for
 `WebSSHService/AttachSession` and `FileService/AttachFileOperations`.
-Keep `X-Komari-Agent-Duplex-Protocol` on the config response through all proxies.
+With classic credentials, keep `X-Komari-Agent-Duplex-Protocol` on the config
+response through all proxies. The [same-origin post-quantum transport](../../agent-post-quantum.md)
+carries this header inside the encrypted response. Forward `/api/agent-pq/handshake`
+and the existing Agent routes to the same Komari instance.
 The two wire protocols use the same procedure URLs and backend handlers,
 including the same Agent authentication and workspace grants. Nginx routes by
 procedure path, and the backend decodes the protocol by request content type.

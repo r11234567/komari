@@ -14,6 +14,7 @@ package enrollment
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -37,7 +38,7 @@ import (
 var signingKeyLock sync.Mutex
 
 func ControlSigningAlgorithm() securityv1.SignatureAlgorithm {
-	if strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
+	if os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1" || strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
 		return signatures.MLDSA65
 	}
 	return signatures.Ed25519
@@ -109,6 +110,20 @@ func activeSigningKey(algorithm securityv1.SignatureAlgorithm) (SigningKey, erro
 // ListControlPlaneKeys returns every published key, newest first.
 func ListControlPlaneKeys() ([]models.ControlPlaneKey, error) {
 	return listControlPlaneKeys(ControlSigningAlgorithm())
+}
+
+func TransportParentKeys() ([]models.ControlPlaneKey, error) {
+	return listControlPlaneKeys(signatures.MLDSA65)
+}
+
+func LoadTransportParent(row models.ControlPlaneKey) (crypto.Signer, error) {
+	key, err := loadPrivateKey(row)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key.PrivateKey)
+	signer, _, err := signatures.ParseSigner(signatures.MLDSA65, key.PrivateKey)
+	return signer, err
 }
 
 func listControlPlaneKeys(algorithm securityv1.SignatureAlgorithm) ([]models.ControlPlaneKey, error) {
