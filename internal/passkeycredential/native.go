@@ -197,6 +197,24 @@ func CanInitializeAtOrigin(ctx context.Context) bool {
 	return err == nil
 }
 
+// CanConfigureSyncedForFirstPasskey limits password confirmation to a
+// recognized HTTPS origin before this installation has any Passkey credentials.
+func CanConfigureSyncedForFirstPasskey(ctx context.Context) bool {
+	origin, err := requestmeta.OriginFromContext(ctx)
+	if err != nil || !strings.HasPrefix(origin, "https://") {
+		return false
+	}
+	db := dbcore.TryGetDBInstance()
+	if db == nil {
+		return false
+	}
+	var count int64
+	if err := db.WithContext(ctx).Model(&models.UserPasskey{}).Limit(1).Count(&count).Error; err != nil || count != 0 {
+		return false
+	}
+	return AvailableAtOrigin(WithRequestOrigin(ctx, strings.TrimPrefix(origin, "https://"), true)) || CanInitializeAtOrigin(ctx)
+}
+
 // ActivePolicy returns the active native RP policy when valid native Passkey
 // settings are configured.
 func ActivePolicy() (rpID string, allowSynced bool, ok bool) {

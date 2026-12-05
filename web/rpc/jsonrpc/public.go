@@ -103,10 +103,11 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		"sso_id":      u.SSOID,
 		"2fa_enabled": u.TwoFactor != "",
 		// Unknown provider state must keep the browser gate closed.
-		"trusted_2fa_enabled":     hasFactor || factorErr != nil,
-		"passkey_setup_available": passkeycredential.CanInitializeAtOrigin(ctx),
-		"language":                u.Language,
-		"color":                   u.Color,
+		"trusted_2fa_enabled":                  hasFactor || factorErr != nil,
+		"passkey_setup_available":              passkeycredential.CanInitializeAtOrigin(ctx),
+		"passkey_synced_password_confirmation": !hasFactor && factorErr == nil && passkeycredential.CanConfigureSyncedForFirstPasskey(ctx),
+		"language":                             u.Language,
+		"color":                                u.Color,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package connectapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,6 +27,7 @@ import (
 	"github.com/komari-monitor/komari/internal/passkeycredential"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/komari-monitor/komari/web/rpc/jsonrpc"
 	"github.com/komari-monitor/komari/web/security"
 	"github.com/pquerna/otp/totp"
 	credentialv1 "github.com/r11234567/komari-proto/gen/go/komari/credential/v1"
@@ -303,6 +305,7 @@ func TestFirstPasskeyUsesAccountRegistrationWithoutBind(t *testing.T) {
 	t.Cleanup(func() {
 		credentialgateway.Default.RevokeUser(user.UUID)
 		_ = config.Delete(config.PasskeySetupKey)
+		_ = config.Delete(config.PasskeyAllowSyncedKey)
 		db := dbcore.GetDBInstance()
 		db.Where("user_uuid = ?", user.UUID).Delete(&models.UserPasskey{})
 		db.Where("user_uuid = ?", user.UUID).Delete(&models.PasskeyCounter{})
@@ -311,7 +314,35 @@ func TestFirstPasskeyUsesAccountRegistrationWithoutBind(t *testing.T) {
 	})
 
 	router := gin.New()
+	require.NoError(t, security.ConfigureRequestMetadata(router))
 	Register(router)
+	router.GET("/api/me", jsonrpc.Bind("public:getMe", jsonrpc.WithRaw()))
+	router.POST("/api/admin/settings", jsonrpc.Bind("admin:editSettings"))
+	accountInfo := func() map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, origin+"/api/me", nil)
+		req.AddCookie(&http.Cookie{Name: security.SessionCookieName, Value: session})
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(out.Body.Bytes(), &result))
+		return result
+	}
+	setSynced := func(browserOrigin string, settings map[string]any, useCookie bool) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(settings)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, origin+"/api/admin/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", browserOrigin)
+		if useCookie {
+			req.AddCookie(&http.Cookie{Name: security.SessionCookieName, Value: session})
+		}
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
 	post := func(address, browserOrigin, password string, useCookie bool) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(map[string]string{"displayName": "First key", "password": password})
@@ -333,6 +364,31 @@ func TestFirstPasskeyUsesAccountRegistrationWithoutBind(t *testing.T) {
 		require.NoError(t, err)
 		return response.Msg.GetEnabled()
 	}
+	require.False(t, status(host))
+	info := accountInfo()
+	require.Equal(t, true, info["passkey_setup_available"])
+	require.Equal(t, true, info["passkey_synced_password_confirmation"])
+	setting := map[string]any{config.PasskeyAllowSyncedKey: true, "passkey_setup_password": password}
+	require.NotEqual(t, http.StatusOK, setSynced(origin, setting, false).Code)
+	require.NotEqual(t, http.StatusOK, setSynced("https://unrelated.example.test", setting, true).Code)
+	require.NotEqual(t, http.StatusOK, setSynced(origin, map[string]any{
+		config.PasskeyAllowSyncedKey: true, "passkey_setup_password": password, config.AgentLegacyTransportKey: true,
+	}, true).Code)
+	require.NotEqual(t, http.StatusOK, setSynced(origin, map[string]any{
+		config.PasskeyAllowSyncedKey: true, "passkey_setup_password": "incorrect",
+	}, true).Code)
+	saved := setSynced(origin, setting, true)
+	require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+	allowSynced, err := passkeycredential.SyncedCredentialsAllowed()
+	require.NoError(t, err)
+	require.True(t, allowSynced)
+	_, err = config.GetAs[string]("passkey_setup_password")
+	require.Error(t, err)
+	turnedOff := setSynced(origin, map[string]any{config.PasskeyAllowSyncedKey: false, "passkey_setup_password": password}, true)
+	require.Equal(t, http.StatusOK, turnedOff.Code, turnedOff.Body.String())
+	allowSynced, err = passkeycredential.SyncedCredentialsAllowed()
+	require.NoError(t, err)
+	require.False(t, allowSynced)
 	require.False(t, status(host))
 	require.NotEqual(t, http.StatusOK, post(origin, origin, password, false).Code)
 	require.NotEqual(t, http.StatusOK, post(origin, "https://unrelated.example.test", password, true).Code)
@@ -369,6 +425,10 @@ func TestFirstPasskeyUsesAccountRegistrationWithoutBind(t *testing.T) {
 	require.Equal(t, http.StatusOK, out.Code, out.Body.String())
 	require.True(t, status(host))
 	require.False(t, status("other.example.test"))
+	info = accountInfo()
+	require.Equal(t, false, info["passkey_setup_available"])
+	require.Equal(t, false, info["passkey_synced_password_confirmation"])
+	require.NotEqual(t, http.StatusOK, setSynced(origin, setting, true).Code)
 	agentOrigin, _ := config.GetAs[string](config.AgentHTTPSOriginKey)
 	require.Empty(t, agentOrigin)
 	rp, _, ok := passkeycredential.ActivePolicy()

@@ -20,6 +20,7 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/agentsetup"
 	"github.com/komari-monitor/komari/internal/credentialaction"
+	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/internal/passkeycredential"
 	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/config"
@@ -235,11 +236,23 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err := req.BindParams(&cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
 	}
+	password, passwordProvided := cfg["passkey_setup_password"]
+	delete(cfg, "passkey_setup_password")
 	targets, err := sensitiveSettingTargets(cfg)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
-	if len(targets) != 0 {
+	if passwordProvided {
+		value, isString := password.(string)
+		_, isSyncedSetting := cfg[config.PasskeyAllowSyncedKey].(bool)
+		sameOrigin, _ := ctx.Value(settingsSameOriginKey{}).(bool)
+		if !sameOrigin || len(cfg) != 1 || !isSyncedSetting || !isString || value == "" {
+			return nil, rpc.MakeError(rpc.PermissionDenied, "Password confirmation is only available for first Passkey setup", nil)
+		}
+		if err := credentialgateway.Default.VerifyPasskeySetupPassword(ctx, value); err != nil {
+			return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
+		}
+	} else if len(targets) != 0 {
 		if err := credentialaction.RequireAction(ctx, "settings:edit", targets...); err != nil {
 			return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
 		}

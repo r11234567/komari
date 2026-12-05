@@ -12,6 +12,18 @@ import (
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 )
 
+// VerifyPasskeySetupPassword is the first-factor bootstrap for the Passkey policy.
+func (g *Gateway) VerifyPasskeySetupPassword(ctx context.Context, password string) error {
+	if !passkeycredential.CanConfigureSyncedForFirstPasskey(ctx) {
+		return credential.ErrProviderUnavailable
+	}
+	b, user, err := identity(ctx)
+	if err != nil {
+		return err
+	}
+	return g.authorizeEnrollment(ctx, b, user, "", "", password)
+}
+
 func (g *Gateway) BeginPasskeyRegistration(ctx context.Context, name, token, password string, allowSetup bool) (any, string, error) {
 	b, user, err := identity(ctx)
 	if err != nil {
