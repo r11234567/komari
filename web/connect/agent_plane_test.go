@@ -64,7 +64,6 @@ func TestSameOriginPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
 	t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	server, oldClient := newPQBoundaryServer(t, handler, true)
 	old, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
 	require.NoError(t, err)
 	clear(old.PrivateKey)
@@ -77,6 +76,11 @@ func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
 		require.NoError(t, db.Where("key_id = ?", current.KeyID).Delete(&models.ControlPlaneKey{}).Error)
 		require.NoError(t, db.Model(&models.ControlPlaneKey{}).Where("key_id = ?", old.KeyID).Update("not_after", nil).Error)
 	})
+	server, _ := newPQBoundaryServer(t, handler, true)
+	oldPin := filepath.Join(t.TempDir(), "old-panel.pub")
+	require.NoError(t, os.WriteFile(oldPin, []byte(base64.StdEncoding.EncodeToString(old.PublicKey)), 0600))
+	oldClient, err := agenttransport.NewSameOriginClient(server.Client(), server.URL, oldPin, nil)
+	require.NoError(t, err)
 	response, err := oldClient.Get(server.URL + "/ping")
 	require.NoError(t, err)
 	_, err = io.Copy(io.Discard, response.Body)
@@ -85,7 +89,10 @@ func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, response.StatusCode)
 
 	require.NoError(t, dbcore.GetDBInstance().Model(&models.ControlPlaneKey{}).Where("key_id = ?", old.KeyID).Update("not_after", time.Now().UTC().Add(-time.Minute)).Error)
-	_, err = oldClient.Get(server.URL + "/ping")
+	replacement, _ := newPQBoundaryServer(t, handler, true)
+	oldClient, err = agenttransport.NewSameOriginClient(replacement.Client(), replacement.URL, oldPin, nil)
+	require.NoError(t, err)
+	_, err = oldClient.Get(replacement.URL + "/ping")
 	require.ErrorIs(t, err, agenttransport.ErrAuthentication)
 }
 
@@ -394,13 +401,15 @@ func newPQBoundaryServer(t *testing.T, router http.Handler, sameOrigin bool) (*h
 		require.NoError(t, err)
 		return server, client
 	}
-	handler, err := SameOriginAgentPlane(router)
-	require.NoError(t, err)
 	key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
 	require.NoError(t, err)
+	clear(key.PrivateKey)
 	pin := filepath.Join(t.TempDir(), "panel.pub")
 	require.NoError(t, os.WriteFile(pin, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600))
-	origin := httptest.NewUnstartedServer(handler)
+	var handler http.Handler
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
 	origin.EnableHTTP2 = true
 	origin.StartTLS()
 	t.Cleanup(origin.Close)
@@ -415,6 +424,8 @@ func newPQBoundaryServer(t *testing.T, router http.Handler, sameOrigin bool) (*h
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	t.Cleanup(server.Close)
+	handler, err = SameOriginAgentPlane(t.Context(), router, server.URL)
+	require.NoError(t, err)
 	client, err := agenttransport.NewSameOriginClient(server.Client(), server.URL, pin, nil)
 	require.NoError(t, err)
 	return server, client

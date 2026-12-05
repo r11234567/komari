@@ -873,6 +873,21 @@ func (a *App) Run() error {
 	var publicHandler http.Handler = a.engine
 	var panelHandler http.Handler = a.panelEngine
 	agentAddr := strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN"))
+	sameOrigin := os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1"
+	if sameOrigin && agentAddr != "" {
+		return errors.New("KOMARI_AGENT_PQ_SAME_ORIGIN and KOMARI_AGENT_PQ_LISTEN are mutually exclusive")
+	}
+	if (sameOrigin || agentAddr != "") && !enrollment.AllowsLegacyAgentPlane() {
+		var remaining int64
+		err := dbcore.GetDBInstance().Model(&models.AgentCredential{}).
+			Where("revoked_at IS NULL AND key_algorithm IN ?", []int32{0, int32(signatures.Ed25519)}).
+			Count(&remaining).Error
+		if err != nil {
+			logger.Warnf("agent-transport", "Could not count unmigrated Agent credentials: %v", err)
+		} else if remaining > 0 {
+			logger.Warnf("agent-transport", "Legacy Agent transport is disabled with %d unrevoked classic Agent credentials still registered. Check the migration before cutting off legacy traffic.", remaining)
+		}
+	}
 	var agentLn net.Listener
 	if agentAddr != "" {
 		if flags.EffectivePanelOrigin() == "" {
@@ -894,17 +909,6 @@ func (a *App) Run() error {
 		// Serve the same handlers so session leases, replay state and
 		// one-shot transfers are shared with the management panel.
 		a.agentServer = newAgentTLSServer(agentAddr, connectapi.AgentPlane(agentHandler), cfg)
-		if !enrollment.AllowsLegacyAgentPlane() {
-			var remaining int64
-			err := dbcore.GetDBInstance().Model(&models.AgentCredential{}).
-				Where("revoked_at IS NULL AND key_algorithm IN ?", []int32{0, int32(signatures.Ed25519)}).
-				Count(&remaining).Error
-			if err != nil {
-				logger.Warnf("agent-tls", "Could not count unmigrated Agent credentials: %v", err)
-			} else if remaining > 0 {
-				logger.Warnf("agent-tls", "Legacy Agent transport is disabled with %d unrevoked classic Agent credentials still registered. Check the migration before cutting off legacy traffic.", remaining)
-			}
-		}
 		if a.panelEngine != nil {
 			panelHandler = connectapi.WithoutAgentPlane(panelHandler)
 		}
@@ -923,15 +927,15 @@ func (a *App) Run() error {
 	if a.agentServer != nil {
 		publicHandler = connectapi.WithoutAgentPlane(publicHandler)
 	}
-	if os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1" {
+	if sameOrigin {
 		if flags.EffectivePanelOrigin() == "" {
 			return errors.New("set KOMARI_PANEL_ORIGIN for Agent enrollment approval")
 		}
 		var err error
 		if a.panelEngine != nil {
-			panelHandler, err = connectapi.SameOriginAgentPlane(a.panelEngine)
+			panelHandler, err = connectapi.SameOriginAgentPlane(a.serverCtx, a.panelEngine, flags.EffectivePanelOrigin())
 		} else {
-			publicHandler, err = connectapi.SameOriginAgentPlane(a.engine)
+			publicHandler, err = connectapi.SameOriginAgentPlane(a.serverCtx, a.engine, flags.EffectivePanelOrigin())
 		}
 		if err != nil {
 			return fmt.Errorf("post-quantum Agent transport: %w", err)

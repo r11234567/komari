@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	dbenrollment "github.com/komari-monitor/komari/database/enrollment"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/r11234567/komari-proto/agenttransport"
@@ -43,37 +44,59 @@ func agentProcedure(path string, policies map[string]procedurePolicy) bool {
 
 // SameOriginAgentPlane unwraps protected Agent traffic before the same
 // routing and authorization middleware used for ordinary Agent traffic.
-func SameOriginAgentPlane(handler http.Handler) (http.Handler, error) {
-	key, err := dbenrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin string) (http.Handler, error) {
+	policy, err := requestmeta.FromEnvironment()
 	if err != nil {
 		return nil, err
 	}
-	clear(key.PrivateKey)
-	exchange := &agenttransport.ExchangeServer{Sign: func(pinDigest, message []byte) ([]byte, error) {
-		key, err := dbenrollment.AgentExchangeSigningKey(pinDigest)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(key.PrivateKey)
-		return signatures.Sign(signatures.MLDSA65, key.PrivateKey, message)
-	}}
+	origin, err = requestmeta.NormalizeOrigin(origin)
+	if err != nil {
+		return nil, err
+	}
+	exchange, err := agenttransport.NewExchangeServer(origin, requestmeta.ClientIP)
+	if err != nil {
+		return nil, err
+	}
+	if err := startTransportDelegations(ctx, exchange); err != nil {
+		return nil, err
+	}
 	policies := newPolicyInterceptor().policies
 	plain := WithoutAgentPlane(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == agenttransport.HandshakePath:
-			exchange.Handshake(w, r)
-		case r.Header.Get(agenttransport.ProtectedHeader) != "":
-			if r.Header.Get("Origin") != "" || !agentRequest(r, policies) {
-				http.NotFound(w, r)
-				return
-			}
-			r = r.WithContext(context.WithValue(r.Context(), agentPlaneKey{}, true))
-			exchange.ServeProtected(w, r, handler)
-		default:
+		handshake := r.URL.Path == agenttransport.HandshakePath
+		if !handshake && r.Header.Get(agenttransport.ProtectedHeader) == "" {
 			plain.ServeHTTP(w, r)
+			return
+		}
+		r = policy.BindRequest(r)
+		actual, err := requestmeta.Origin(r)
+		if agenttransport.HasOrigin(r.Header) || err != nil || actual != origin {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case handshake:
+			exchange.Handshake(w, r)
+		case agentRequest(r, policies):
+			r = r.WithContext(context.WithValue(r.Context(), agentPlaneKey{}, true))
+			path := r.URL.Path
+			exchange.ServeProtected(w, r, handler, agenttransport.RequestPolicy{
+				Bootstrap: path == "/ping" || agentBootstrapProcedure(path),
+				Streaming: isClientStreamingProcedure(path) || strings.HasPrefix(path, "/api/clients/transfer/"),
+			})
+		default:
+			http.NotFound(w, r)
 		}
 	}), nil
+}
+
+func agentBootstrapProcedure(path string) bool {
+	switch path {
+	case enrollment.EnrollmentServiceBeginEnrollmentProcedure, enrollment.EnrollmentServicePollEnrollmentProcedure,
+		enrollment.EnrollmentServiceRefreshCredentialsProcedure, enrollment.EnrollmentServiceGetTrustBundleProcedure:
+		return true
+	}
+	return false
 }
 
 func agentRequest(r *http.Request, policies map[string]procedurePolicy) bool {
@@ -98,11 +121,9 @@ func AgentPlane(handler http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		for name := range r.Header {
-			if strings.EqualFold(name, "Origin") {
-				http.NotFound(w, r)
-				return
-			}
+		if agenttransport.HasOrigin(r.Header) {
+			http.NotFound(w, r)
+			return
 		}
 		transferID, transfer := strings.CutPrefix(r.URL.Path, "/api/clients/transfer/")
 		isTransfer := transfer && transferID != "" && !strings.Contains(transferID, "/") &&

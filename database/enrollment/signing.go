@@ -14,6 +14,7 @@ package enrollment
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -71,31 +72,6 @@ func ActiveSigningKeyFor(algorithm securityv1.SignatureAlgorithm) (SigningKey, e
 	return activeSigningKey(algorithm)
 }
 
-// AgentExchangeSigningKey retrieves the independently pinned key during its
-// validity window, including the existing signing-key rotation grace period.
-func AgentExchangeSigningKey(digest []byte) (SigningKey, error) {
-	if len(digest) != sha256.Size {
-		return SigningKey{}, errors.New("invalid Agent transport key digest")
-	}
-	keyID := base64.RawURLEncoding.EncodeToString(digest[:16])
-	now := time.Now().UTC()
-	var row models.ControlPlaneKey
-	if err := dbcore.GetDBInstance().Where("key_id = ? AND algorithm = ? AND not_before <= ? AND (not_after IS NULL OR not_after > ?)",
-		keyID, signatures.MLDSA65, now, now).First(&row).Error; err != nil {
-		return SigningKey{}, err
-	}
-	key, err := loadPrivateKey(row)
-	if err != nil {
-		return SigningKey{}, err
-	}
-	actual := sha256.Sum256(key.PublicKey)
-	if !bytes.Equal(digest, actual[:]) {
-		clear(key.PrivateKey)
-		return SigningKey{}, errors.New("Agent transport key digest mismatch")
-	}
-	return key, nil
-}
-
 func ActiveSigningKeyForAgent(agentID string) (SigningKey, error) {
 	algorithm := ControlSigningAlgorithm()
 	if algorithm == signatures.MLDSA65 && AllowsLegacyAgentPlane() {
@@ -134,6 +110,20 @@ func activeSigningKey(algorithm securityv1.SignatureAlgorithm) (SigningKey, erro
 // ListControlPlaneKeys returns every published key, newest first.
 func ListControlPlaneKeys() ([]models.ControlPlaneKey, error) {
 	return listControlPlaneKeys(ControlSigningAlgorithm())
+}
+
+func TransportParentKeys() ([]models.ControlPlaneKey, error) {
+	return listControlPlaneKeys(signatures.MLDSA65)
+}
+
+func LoadTransportParent(row models.ControlPlaneKey) (crypto.Signer, error) {
+	key, err := loadPrivateKey(row)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key.PrivateKey)
+	signer, _, err := signatures.ParseSigner(signatures.MLDSA65, key.PrivateKey)
+	return signer, err
 }
 
 func listControlPlaneKeys(algorithm securityv1.SignatureAlgorithm) ([]models.ControlPlaneKey, error) {
