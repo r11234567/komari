@@ -14,7 +14,6 @@ package enrollment
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -31,6 +30,8 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/privilegeddelivery"
 	"github.com/komari-monitor/komari/utils"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -95,6 +96,7 @@ type Attempt struct {
 	HostFingerprint string
 	Reenrolled      bool
 	RequestedScopes []string
+	RequestedClient string
 	RemoteIP        string
 	Client          string
 	ApprovedBy      string
@@ -139,6 +141,7 @@ func beginDB(db *gorm.DB, publicKey []byte, keyID string, algorithm int32, devic
 		AgentVersion:    trim(device.AgentVersion, 64),
 		HostFingerprint: trim(device.HostFingerprint, 128),
 		RequestedScopes: encodeScopes(device.RequestedScopes),
+		RequestedClient: device.RequestedClient,
 		RemoteIP:        trim(device.RemoteIP, 64),
 		ExpiresAt:       now.Add(attemptLifetime),
 		CreatedAt:       now,
@@ -203,6 +206,10 @@ func CleanupPollGrace(now time.Time) {
 // It returns the attempt and, when approved, the credentials to hand over. The
 // approval itself happens in the panel; this only observes it.
 func Poll(deviceCode string) (Attempt, *Issued, error) {
+	return PollWithKeyProof(deviceCode, nil, signatures.Ed25519)
+}
+
+func PollWithKeyProof(deviceCode string, proof []byte, algorithm securityv1.SignatureAlgorithm) (Attempt, *Issued, error) {
 	code := strings.TrimSpace(deviceCode)
 	if code == "" {
 		return Attempt{}, nil, errors.New("a device code is required")
@@ -217,6 +224,12 @@ func Poll(deviceCode string) (Attempt, *Issued, error) {
 	// return the same issued credentials to handle network packet loss on the initial response.
 	if val, ok := pollGraceCache.Load(code); ok {
 		cached := val.(*cachedPollResult)
+		if securityv1.SignatureAlgorithm(cached.attempt.KeyAlgorithm) != algorithm {
+			return Attempt{}, nil, errors.New("enrollment algorithm is no longer accepted")
+		}
+		if !validPollKey(algorithm, cached.attempt.AgentPublicKey, code, proof) {
+			return Attempt{}, nil, errors.New("enrollment possession proof rejected")
+		}
 		if time.Now().UTC().Before(cached.expiresAt) && cached.epoch == dbcore.CurrentSecurityEpoch() {
 			issuedCopy := cached.issued
 			if id, _, err := LookupAccessToken(issuedCopy.AccessToken); err == nil && id == cached.attempt.Client {
@@ -235,6 +248,12 @@ func Poll(deviceCode string) (Attempt, *Issued, error) {
 		row, err := lockAttempt(tx, "device_code = ?", code)
 		if err != nil {
 			return err
+		}
+		if securityv1.SignatureAlgorithm(row.KeyAlgorithm) != algorithm {
+			return errors.New("enrollment algorithm is no longer accepted")
+		}
+		if !validPollKey(algorithm, row.AgentPublicKey, code, proof) {
+			return errors.New("enrollment possession proof rejected")
 		}
 		now := time.Now().UTC()
 
@@ -308,6 +327,14 @@ func Poll(deviceCode string) (Attempt, *Issued, error) {
 	return attempt, issued, nil
 }
 
+func validPollKey(algorithm securityv1.SignatureAlgorithm, public, code string, proof []byte) bool {
+	if algorithm == signatures.Ed25519 {
+		return true
+	}
+	key, err := base64.StdEncoding.DecodeString(public)
+	return err == nil && signatures.Verify(algorithm, key, signatures.EnrollmentPollMessage(code), proof)
+}
+
 // ErrSlowDown reports that an Agent is polling faster than allowed.
 var ErrSlowDown = errors.New("enrollment poll interval is too short")
 
@@ -344,6 +371,9 @@ func Approve(userCode, clientUUID, approvedBy string, createdClient bool) (Attem
 		now := time.Now().UTC()
 		if row.State != StatePending {
 			return errors.New("this enrollment request is no longer pending")
+		}
+		if row.RequestedClient != "" && (createdClient || row.RequestedClient != clientUUID) {
+			return errors.New("this migration must be approved for the originally enrolled node")
 		}
 		if now.After(row.ExpiresAt) {
 			_ = tx.Model(&row).Updates(map[string]any{"state": StateExpired, "updated_at": now}).Error
@@ -558,27 +588,36 @@ func GetCredential(clientUUID string) (models.AgentCredential, error) {
 	return row, err
 }
 
-// ResolveAgentPublicKey decodes and returns the registered Ed25519 public key for an agent.
-func ResolveAgentPublicKey(clientUUID string) (ed25519.PublicKey, error) {
+// ResolveAgentPublicKey returns the registered public key for an agent.
+func ResolveAgentPublicKey(clientUUID string) ([]byte, error) {
 	key, _, err := ResolveAgentProofKey(clientUUID)
 	return key, err
 }
 
 // ResolveAgentProofKey returns the pinned key and whether it has upgraded to JWT proofs.
-func ResolveAgentProofKey(clientUUID string) (ed25519.PublicKey, bool, error) {
+func ResolveAgentProofKey(clientUUID string) ([]byte, bool, error) {
 	cred, err := GetCredential(clientUUID)
 	if err != nil {
 		return nil, false, err
 	}
+	raw, err := CredentialPublicKey(cred)
+	return raw, cred.DPoPJWTRequired, err
+}
+
+func CredentialPublicKey(cred models.AgentCredential) ([]byte, error) {
 	raw, err := base64.StdEncoding.DecodeString(cred.AgentPublicKey)
-	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return nil, false, errors.New("invalid agent public key")
+	algorithm := securityv1.SignatureAlgorithm(cred.KeyAlgorithm)
+	if algorithm == 0 {
+		algorithm = signatures.Ed25519
 	}
-	return ed25519.PublicKey(raw), cred.DPoPJWTRequired, nil
+	if err != nil || signatures.PublicAlgorithm(raw) != algorithm {
+		return nil, errors.New("invalid agent public key")
+	}
+	return raw, nil
 }
 
 // RequireAgentDPoPJWT records the upgrade for the key that proved possession.
-func RequireAgentDPoPJWT(ctx context.Context, agentID string, key ed25519.PublicKey) error {
+func RequireAgentDPoPJWT(ctx context.Context, agentID string, key []byte) error {
 	return dbcore.GetDBInstance().WithContext(ctx).Model(&models.AgentCredential{}).
 		Where("client = ? AND agent_public_key = ? AND revoked_at IS NULL", agentID, base64.StdEncoding.EncodeToString(key)).
 		UpdateColumn("dpop_jwt_required", true).Error
@@ -607,6 +646,9 @@ func issueLocked(tx *gorm.DB, clientUUID, publicKey, keyID string, algorithm int
 	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("client = ?", clientUUID).First(&existing).Error
 	switch {
 	case err == nil:
+		if existing.KeyAlgorithm == int32(signatures.MLDSA65) && algorithm != int32(signatures.MLDSA65) {
+			return Issued{}, errors.New("an enrolled post-quantum agent cannot downgrade its signing key")
+		}
 		if existing.RevokedAt != nil && existing.AgentPublicKey == publicKey {
 			return Issued{}, errors.New("cannot issue credentials for a revoked agent")
 		}
@@ -682,7 +724,8 @@ func toAttempt(row models.AgentEnrollment) Attempt {
 	return Attempt{
 		DeviceCode: row.DeviceCode, UserCode: row.UserCode, State: row.State,
 		AgentPublicKey: row.AgentPublicKey, AgentKeyID: row.AgentKeyID, KeyAlgorithm: row.KeyAlgorithm,
-		Hostname: row.Hostname, OperatingSystem: row.OperatingSystem, Architecture: row.Architecture,
+		RequestedClient: row.RequestedClient,
+		Hostname:        row.Hostname, OperatingSystem: row.OperatingSystem, Architecture: row.Architecture,
 		AgentVersion: row.AgentVersion, HostFingerprint: row.HostFingerprint,
 		RequestedScopes: decodeScopes(row.RequestedScopes), RemoteIP: row.RemoteIP,
 		Client: row.Client, ApprovedBy: row.ApprovedBy, ApprovedAt: row.ApprovedAt,
@@ -765,6 +808,17 @@ type Candidate struct {
 // hosts can share a hostname, and the administrator decides either way.
 func Candidates(attempt Attempt) ([]Candidate, error) {
 	db := dbcore.GetDBInstance()
+	if attempt.RequestedClient != "" {
+		var client models.Client
+		err := db.Where("uuid = ?", attempt.RequestedClient).First(&client).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []Candidate{{ClientUUID: client.UUID, Name: client.Name, MatchReason: "existing node specified by the migration request"}}, nil
+	}
 	seen := make(map[string]bool)
 	var result []Candidate
 

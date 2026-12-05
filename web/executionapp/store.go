@@ -523,7 +523,7 @@ func buildExecutionEnvelope(agentID string, spec *execv1.ExecutionSpec, leaseExp
 	if err != nil {
 		return nil, err
 	}
-	keyID, algo, sigValue, err := enrollment.Sign(payloadBytes)
+	keyID, algo, sigValue, err := enrollment.SignForAgent(agentID, payloadBytes)
 	if err != nil {
 		return nil, err
 	}

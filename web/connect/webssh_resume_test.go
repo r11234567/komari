@@ -2,7 +2,6 @@ package connectapi
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
@@ -17,9 +16,11 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/remotemanagement"
 	"github.com/komari-monitor/komari/web/workspace"
+	"github.com/r11234567/komari-proto/agenttransport"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	websshv1 "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1"
 	websshv1connect "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1/websshv1connect"
+	"github.com/r11234567/komari-proto/signatures"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -27,6 +28,14 @@ import (
 // Real HTTP/2 and production Connect handler/store, with an isolated account
 // and a synthetic Agent wire peer. Real PTY preservation is tested in Agent.
 func TestWebSSHTransportResumesCheckpointsOverHTTP2(t *testing.T) {
+	testWebSSHTransportResume(t, false)
+}
+
+func TestPostQuantumWebSSHTransportResumesCheckpoints(t *testing.T) {
+	testWebSSHTransportResume(t, true)
+}
+
+func testWebSSHTransportResume(t *testing.T, postQuantum bool) {
 	_, user, login := actionFixture(t)
 	agent, _, err := clients.CreateClient()
 	require.NoError(t, err)
@@ -44,15 +53,30 @@ func TestWebSSHTransportResumesCheckpointsOverHTTP2(t *testing.T) {
 	assignment, err := remotemanagement.Lease(ctx, agent)
 	require.NoError(t, err)
 	_, handler := websshv1connect.NewWebSSHServiceHandler(&webSSHService{}, connect.WithInterceptors(newPolicyInterceptor()))
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var agentHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		meta := &rpc.ContextMeta{Principal: rpc.NewAgentPrincipal(agent), ClientUUID: agent}
 		handler.ServeHTTP(w, r.WithContext(rpc.NewContextWithMeta(r.Context(), meta)))
-	}))
+	})
+	algorithm := signatures.Ed25519
+	if postQuantum {
+		algorithm = signatures.MLDSA65
+		agentHandler = AgentPlane(agentHandler)
+	}
+	server := httptest.NewUnstartedServer(agentHandler)
+	var caFile string
+	if postQuantum {
+		server.TLS, caFile = pqAgentTestCertificate(t)
+	}
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
-	client := websshv1connect.NewWebSSHServiceClient(server.Client(), server.URL)
-	key, err := enrollment.ActiveSigningKey()
+	httpClient := server.Client()
+	if postQuantum {
+		httpClient, err = agenttransport.NewClient(nil, server.URL, caFile)
+		require.NoError(t, err)
+	}
+	client := websshv1connect.NewWebSSHServiceClient(httpClient, server.URL)
+	key, err := enrollment.ActiveSigningKeyFor(algorithm)
 	require.NoError(t, err)
 	attach := func(after uint64) (*connect.BidiStreamForClient[websshv1.AttachSessionRequest, websshv1.AttachSessionResponse], context.CancelFunc, func() (*websshv1.AttachSessionResponse, error)) {
 		connectionCtx, stop := context.WithCancel(ctx)
@@ -74,7 +98,8 @@ func TestWebSSHTransportResumesCheckpointsOverHTTP2(t *testing.T) {
 			frameNumber++
 			envelope := frame.GetEnvelope()
 			require.Len(t, envelope.GetSignatures(), 1)
-			require.True(t, ed25519.Verify(key.PublicKey, envelope.GetPayload(), envelope.GetSignatures()[0].GetValue()))
+			require.Equal(t, algorithm, envelope.GetSignatures()[0].GetAlgorithm())
+			require.True(t, signatures.Verify(algorithm, key.PublicKey, envelope.GetPayload(), envelope.GetSignatures()[0].GetValue()))
 			var instruction securityv1.SignedInstruction
 			require.NoError(t, proto.Unmarshal(envelope.GetPayload(), &instruction))
 			require.Equal(t, agent, instruction.GetAgentId())

@@ -2,9 +2,7 @@ package connectapi
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,8 +10,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/models"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 type refreshV2Request struct {
@@ -59,14 +59,15 @@ func verifyRefreshV2(envelope *securityv1.SignedEnvelope, record models.AgentCre
 	if envelope == nil || len(envelope.Payload) > 4096 {
 		return "", nil, denied
 	}
-	key, err := base64.StdEncoding.DecodeString(record.AgentPublicKey)
-	if err != nil || len(key) != ed25519.PublicKeySize {
+	key, err := enrollment.CredentialPublicKey(record)
+	if err != nil {
 		return "", nil, denied
 	}
 	var signature []byte
 	for _, sig := range envelope.Signatures {
-		if sig.Algorithm == securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519 && ed25519.Verify(key, envelope.Payload, sig.Value) {
-			signature = sig.Value
+		algorithm := sig.GetAlgorithm()
+		if algorithm == signatures.PublicAlgorithm(key) && signatures.Verify(algorithm, key, envelope.Payload, sig.GetValue()) {
+			signature = sig.GetValue()
 			break
 		}
 	}

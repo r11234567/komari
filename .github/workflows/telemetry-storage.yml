@@ -21,7 +21,7 @@ jobs:
       CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Raw-oracle historical windows after migration, retention and restart
@@ -63,7 +63,7 @@ jobs:
           test -r ci-artifacts/independent/chart/result.json
       - name: Retain independent measurements
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-independent-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Full storage race, real SQL drivers, restart and fault contracts
@@ -133,7 +133,7 @@ jobs:
         run: bash scripts/ci/run-audit-check.sh telemetry-retired-startup go test -race -count=1 -timeout=5m ./cmd -run '^TestAppInitStoresTelemetryLifecycle$'
       - name: Retain test events and context
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-storage-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/

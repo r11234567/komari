@@ -26,6 +26,8 @@ import (
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/r11234567/komari-proto/agenttransport"
+	"github.com/r11234567/komari-proto/signatures"
 	"gorm.io/gorm"
 )
 
@@ -36,7 +38,7 @@ const (
 	maxRefreshPerSubject   = 256
 	maxNonceLength         = 128
 	maxDPoPBodyBytes       = 10 << 20
-	maxDPoPJWTBytes        = 8192
+	maxDPoPJWTBytes        = 16 << 10
 	dpopNonceBucketSeconds = 60
 )
 
@@ -159,6 +161,9 @@ func currentDPoPNonce(agentID string, now time.Time) string {
 // challenge is scoped to the supplied identifier and says nothing about
 // whether that identifier is registered.
 func AdvertiseAgentProof(c *gin.Context) {
+	if !onAgentPlane(c.Request.Context()) && !enrollment.AllowsLegacyAgentPlane() {
+		return
+	}
 	c.Writer.Header().Add("Vary", "X-Komari-Agent-Nonce-For")
 	agentID := c.GetHeader("X-Komari-Agent-Nonce-For")
 	if agentID == "" || len(agentID) > 128 ||
@@ -219,10 +224,13 @@ type dpopJWTHeader struct {
 }
 
 type dpopJWTJWK struct {
-	Kty string          `json:"kty"`
-	Crv string          `json:"crv"`
-	X   string          `json:"x"`
-	D   json.RawMessage `json:"d,omitempty"`
+	Kty  string          `json:"kty"`
+	Crv  string          `json:"crv"`
+	X    string          `json:"x"`
+	D    json.RawMessage `json:"d,omitempty"`
+	Alg  string          `json:"alg"`
+	Pub  string          `json:"pub"`
+	Priv json.RawMessage `json:"priv,omitempty"`
 }
 
 type dpopJWTClaims struct {
@@ -269,9 +277,12 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 		return errors.New("dpop: Authorization DPoP requires a DPoP proof")
 	}
 
-	var pubKey ed25519.PublicKey
+	var pubKey []byte
 	var requireJWT bool
 	if principal != nil && principal.Type == rpc.PrincipalAgent && principal.ClientUUID != "" {
+		if agent := agenttransport.SessionAgent(c.Request.Context()); agent != "" && agent != principal.ClientUUID {
+			return errors.New("dpop: Agent session belongs to a different identity")
+		}
 		pk, pinned, err := enrollment.ResolveAgentProofKey(principal.ClientUUID)
 		if err != nil {
 			// Legacy un-enrolled agents have no row in agent_credentials; only
@@ -280,16 +291,20 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return fmt.Errorf("dpop: resolve agent public key: %w", err)
 			}
+			if onAgentPlane(c.Request.Context()) {
+				return errors.New("dpop: post-quantum enrollment required")
+			}
 			if dpopProof == "" && legacySig == "" {
 				return nil
 			}
 			return fmt.Errorf("dpop: resolve agent public key: %w", err)
 		}
-		if len(pk) != ed25519.PublicKeySize {
-			return errors.New("dpop: invalid stored agent public key")
+		algorithm := signatures.PublicAlgorithm(pk)
+		if (algorithm == signatures.MLDSA65) != onAgentPlane(c.Request.Context()) {
+			return errors.New("dpop: Agent credential is invalid for this listener")
 		}
 		pubKey = pk
-		requireJWT = pinned
+		requireJWT = pinned || algorithm == signatures.MLDSA65
 		if dpopProof == "" && legacySig == "" {
 			c.Header("DPoP-Nonce", currentDPoPNonce(principal.ClientUUID, time.Now()))
 			c.Header("WWW-Authenticate", `DPoP error="invalid_dpop_proof"`)
@@ -318,7 +333,7 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 	return verifyLegacyDPoP(c, principal.ClientUUID, pubKey, legacySig)
 }
 
-func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey, rawJWT string) error {
+func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey []byte, rawJWT string) error {
 	now := time.Now()
 	c.Header("DPoP-Nonce", currentDPoPNonce(agentID, now))
 
@@ -346,7 +361,7 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey,
 		return errors.New("dpop: invalid JWS claims encoding")
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(segments[2])
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+	if err != nil {
 		return errors.New("dpop: invalid JWS signature encoding")
 	}
 
@@ -354,20 +369,31 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey,
 	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
 		return errors.New("dpop: malformed JWS header JSON")
 	}
-	if !strings.EqualFold(hdr.Typ, "dpop+jwt") || hdr.Alg != "EdDSA" ||
-		hdr.JWK.Kty != "OKP" || hdr.JWK.Crv != "Ed25519" || len(hdr.JWK.D) != 0 {
+	if !strings.EqualFold(hdr.Typ, "dpop+jwt") || len(hdr.JWK.D) != 0 || len(hdr.JWK.Priv) != 0 {
 		return errors.New("dpop: unsupported JWS header parameters")
 	}
-	jwkPub, err := base64.RawURLEncoding.DecodeString(hdr.JWK.X)
-	if err != nil || len(jwkPub) != ed25519.PublicKeySize {
-		return errors.New("dpop: invalid OKP JWK public key")
+	algorithm := signatures.PublicAlgorithm(pubKey)
+	var encodedKey string
+	switch {
+	case algorithm == signatures.Ed25519 && hdr.Alg == "EdDSA" && hdr.JWK.Kty == "OKP" &&
+		hdr.JWK.Crv == "Ed25519" && hdr.JWK.Pub == "" && (hdr.JWK.Alg == "" || hdr.JWK.Alg == hdr.Alg):
+		encodedKey = hdr.JWK.X
+	case algorithm == signatures.MLDSA65 && hdr.Alg == "ML-DSA-65" && hdr.JWK.Kty == "AKP" &&
+		hdr.JWK.Alg == hdr.Alg && hdr.JWK.Crv == "" && hdr.JWK.X == "":
+		encodedKey = hdr.JWK.Pub
+	default:
+		return errors.New("dpop: unsupported JWS header parameters")
+	}
+	jwkPub, err := base64.RawURLEncoding.DecodeString(encodedKey)
+	if err != nil {
+		return errors.New("dpop: invalid JWK public key")
 	}
 	if subtle.ConstantTimeCompare(jwkPub, pubKey) != 1 {
 		return errors.New("dpop: JWK does not match enrolled agent public key")
 	}
 
 	signingInput := segments[0] + "." + segments[1]
-	if !ed25519.Verify(pubKey, []byte(signingInput), sigBytes) {
+	if !signatures.Verify(algorithm, pubKey, []byte(signingInput), sigBytes) {
 		return errors.New("dpop: JWS signature verification failed")
 	}
 
@@ -404,6 +430,10 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey,
 	}
 	if math.Abs(float64(now.Unix()-claims.IAT)) > 120 {
 		return errors.New("dpop: iat drift exceeds allowed window (120s)")
+	}
+	if !verifyDPoPServerNonce(agentID, claims.Nonce, now) {
+		c.Header("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
+		return errors.New("dpop: missing, invalid or expired server nonce")
 	}
 	tokenDigest := sha256.Sum256([]byte(token))
 	expectedATH := base64.RawURLEncoding.EncodeToString(tokenDigest[:])
@@ -444,17 +474,15 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey,
 		return errors.New("dpop: bh body hash mismatch")
 	}
 
-	if !verifyDPoPServerNonce(agentID, claims.Nonce, now) {
-		c.Header("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
-		return errors.New("dpop: missing, invalid or expired server nonce")
-	}
-
 	jtiTTL := time.Until(time.Unix(claims.IAT, 0).Add(125 * time.Second))
 	if jtiTTL < 120*time.Second {
 		jtiTTL = 120 * time.Second
 	}
 	if !dpopReplayCache.CheckAndRecord(agentID, claims.JTI, jtiTTL) {
 		return errors.New("dpop: jti replay detected")
+	}
+	if !agenttransport.AuthenticateSession(c.Request.Context(), agentID) {
+		return errors.New("dpop: Agent session is unavailable")
 	}
 	return nil
 }

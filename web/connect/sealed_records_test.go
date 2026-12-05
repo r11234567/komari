@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -17,8 +18,86 @@ import (
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+func TestPostQuantumArchiveMigration(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	classicPublic, classicSigning, err := signatures.Generate(signatures.Ed25519)
+	require.NoError(t, err)
+	pqPublic, pqSigning, err := signatures.Generate(signatures.MLDSA65)
+	require.NoError(t, err)
+	classicKey := filepath.Join(t.TempDir(), "classic")
+	pqKey := filepath.Join(t.TempDir(), "pq")
+	require.NoError(t, os.WriteFile(classicKey, classicSigning, 0o600))
+	require.NoError(t, os.WriteFile(pqKey, pqSigning, 0o600))
+	node := uuid.New()
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_NODE", node.String())
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE", dir)
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY", classicKey)
+	t.Setenv("KOMARI_AGENT_PQ_LISTEN", "127.0.0.1:1")
+	t.Setenv("KOMARI_AGENT_PQ_ALLOW_LEGACY", "1")
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY", "")
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY", "")
+
+	legacy, _, err := diagnostics.GenerateKey()
+	require.NoError(t, err)
+	pq, _, err := diagnostics.GenerateKeyV2()
+	require.NoError(t, err)
+	legacyEnvelope, err := diagnostics.Seal(legacy, diagnostics.Header{Node: node, Stream: uuid.New(), Sequence: 1}, []byte("classic record"))
+	require.NoError(t, err)
+	pqEnvelope, err := diagnostics.SealV2(pq, diagnostics.Header{Node: node, Stream: uuid.New(), Sequence: 1}, []byte("PQ record"))
+	require.NoError(t, err)
+	classicCtx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{
+		Principal: &rpc.Principal{Type: rpc.PrincipalAgent, ClientUUID: node.String()},
+	})
+	pqCtx := context.WithValue(classicCtx, agentPlaneKey{}, true)
+	submit := func(ctx context.Context, envelope []byte) (*connect.Response[wrapperspb.BytesValue], error) {
+		return submitSealedRecord(ctx, connect.NewRequest(wrapperspb.Bytes(envelope)))
+	}
+	resp, err := submit(classicCtx, legacyEnvelope)
+	require.NoError(t, err)
+	var receipt diagnostics.Receipt
+	require.NoError(t, json.Unmarshal(resp.Msg.Value, &receipt))
+	require.NoError(t, receipt.Verify(classicPublic, legacyEnvelope))
+	_, err = submit(pqCtx, pqEnvelope)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	_, err = submit(pqCtx, legacyEnvelope)
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+	reader, err := openDiagnosticArchive()
+	require.NoError(t, err)
+	entries, err := reader.List()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.NoError(t, reader.Close())
+
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY", pqKey)
+	resp, err = submit(pqCtx, pqEnvelope)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(resp.Msg.Value, &receipt))
+	require.NoError(t, receipt.Verify(pqPublic, pqEnvelope))
+	_, err = submit(classicCtx, legacyEnvelope)
+	require.NoError(t, err)
+
+	t.Setenv("KOMARI_AGENT_PQ_ALLOW_LEGACY", "")
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY", "")
+	t.Setenv("KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY", "  "+base64.StdEncoding.EncodeToString(classicPublic)+"\n")
+	_, err = submit(classicCtx, legacyEnvelope)
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	reader, err = openDiagnosticArchive()
+	require.NoError(t, err)
+	defer reader.Close()
+	for _, envelope := range [][]byte{legacyEnvelope, pqEnvelope} {
+		header, err := diagnostics.Inspect(envelope)
+		require.NoError(t, err)
+		data, _, err := reader.Read(header)
+		require.NoError(t, err)
+		require.Equal(t, envelope, data)
+	}
+}
 
 func TestSubmitSealedRecordsBindsRegisteredNode(t *testing.T) {
 	node := uuid.New()

@@ -1,27 +1,35 @@
 package connectapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/filemanager"
 	"github.com/komari-monitor/komari/web/workspace"
+	"github.com/r11234567/komari-proto/agenttransport"
 	filev1 "github.com/r11234567/komari-proto/gen/go/komari/file/v1"
 	filev1connect "github.com/r11234567/komari-proto/gen/go/komari/file/v1/filev1connect"
+	"github.com/r11234567/komari-proto/signatures"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
@@ -34,14 +42,20 @@ func TestWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T) {
 		t.Skip("runs only on the disposable GitHub runner with Nginx installed")
 	}
 	t.Run("Connect", func(t *testing.T) {
-		runWorkbenchNginxFileLeaseAndDuplexAttach(t, "application/connect+proto")
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, false, "application/connect+proto")
 	})
 	t.Run("gRPC", func(t *testing.T) {
-		runWorkbenchNginxFileLeaseAndDuplexAttach(t, "application/grpc", connect.WithGRPC())
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, false, "application/grpc", connect.WithGRPC())
+	})
+	t.Run("PostQuantumConnect", func(t *testing.T) {
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, true, "application/connect+proto")
+	})
+	t.Run("PostQuantumGRPC", func(t *testing.T) {
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, true, "application/grpc", connect.WithGRPC())
 	})
 }
 
-func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, contentType string, options ...connect.ClientOption) {
+func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, sameOrigin bool, contentType string, options ...connect.ClientOption) {
 	t.Helper()
 	nginx, err := exec.LookPath("nginx")
 	if err != nil {
@@ -62,18 +76,70 @@ func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, contentType string,
 	service := newFileService()
 	defer filemanager.SetDispatcher(nil)
 	_, handler := filev1connect.NewFileServiceHandler(service, connect.WithInterceptors(newPolicyInterceptor()))
-	upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var origin http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == filev1connect.FileServiceAttachFileOperationsProcedure {
 			if r.ProtoMajor != 2 || r.Header.Get("Content-Type") != contentType {
 				t.Errorf("attach arrived as %s with content type %q, expected HTTP/2 and %s", r.Proto, r.Header.Get("Content-Type"), contentType)
 			}
 		}
+		if onAgentPlane(r.Context()) != sameOrigin {
+			t.Error("Agent protection state was lost before routing")
+		}
 		meta := &rpc.ContextMeta{Principal: rpc.NewAgentPrincipal("fixture-agent"), ClientUUID: "fixture-agent"}
 		handler.ServeHTTP(w, r.WithContext(rpc.NewContextWithMeta(r.Context(), meta)))
+	})
+	var pinFile string
+	if sameOrigin {
+		t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
+		key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(key.PrivateKey)
+		pinFile = filepath.Join(t.TempDir(), "panel.pub")
+		if err := os.WriteFile(pinFile, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var protected atomic.Pointer[http.Handler]
+	upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handler := protected.Load(); handler != nil {
+			(*handler).ServeHTTP(w, r)
+			return
+		}
+		origin.ServeHTTP(w, r)
 	}), &http2.Server{}))
 	defer upstream.Close()
-	endpoint := startWorkbenchNginx(t, nginx, strings.TrimPrefix(upstream.URL, "http://"))
+	endpoint := startWorkbenchNginxAtEdge(t, nginx, strings.TrimPrefix(upstream.URL, "http://"), sameOrigin)
 	httpClient := workbenchHTTP2Client(t)
+	if sameOrigin {
+		t.Setenv("KOMARI_TRUSTED_PROXIES", "127.0.0.1/32")
+		nginxURL, err := url.Parse(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge := httptest.NewUnstartedServer(&httputil.ReverseProxy{
+			Transport: httpClient.Transport, FlushInterval: -1,
+			Rewrite: func(request *httputil.ProxyRequest) {
+				request.SetURL(nginxURL)
+				request.Out.Host = request.In.Host
+				request.SetXForwarded()
+			},
+		})
+		edge.EnableHTTP2 = true
+		edge.StartTLS()
+		t.Cleanup(edge.Close)
+		endpoint = edge.URL
+		protectedHandler, err := SameOriginAgentPlane(t.Context(), origin, endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protected.Store(&protectedHandler)
+		httpClient, err = agenttransport.NewSameOriginClient(edge.Client(), endpoint, pinFile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	client := filev1connect.NewFileServiceClient(httpClient, endpoint)
 	attachClient := filev1connect.NewFileServiceClient(httpClient, endpoint, options...)
 	leaseResult := make(chan *filev1.FileAssignment, 1)
@@ -190,6 +256,11 @@ func workbenchHTTP2Client(t *testing.T) *http.Client {
 
 func startWorkbenchNginx(t *testing.T, nginx, upstream string, defaults ...string) string {
 	t.Helper()
+	return startWorkbenchNginxAtEdge(t, nginx, upstream, false, defaults...)
+}
+
+func startWorkbenchNginxAtEdge(t *testing.T, nginx, upstream string, behindTLSEdge bool, defaults ...string) string {
+	t.Helper()
 	directory := t.TempDir()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -200,6 +271,18 @@ func startWorkbenchNginx(t *testing.T, nginx, upstream string, defaults ...strin
 	locations, err := filepath.Abs("../../deploy/nginx/workbench-locations.conf")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if behindTLSEdge {
+		// The fixture binds Nginx to loopback behind its isolated TLS edge.
+		// In the production example Nginx terminates TLS itself.
+		content, err := os.ReadFile(locations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locations = filepath.Join(directory, "workbench-locations.conf")
+		if err := os.WriteFile(locations, bytes.ReplaceAll(content, []byte("X-Forwarded-Proto $scheme;"), []byte("X-Forwarded-Proto https;")), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	config := fmt.Sprintf(`pid %s/nginx.pid;
 error_log stderr info;
@@ -212,7 +295,13 @@ http {
   server {
     listen %s http2;
     include %s;
-    location / { proxy_pass http://komari_backend; proxy_http_version 1.1; }
+    location / {
+      proxy_pass http://komari_backend;
+      proxy_http_version 1.1;
+      proxy_set_header Host $http_host;
+      proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+      proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+    }
   }
 }
 `, directory, strings.Join(defaults, "\n"), directory, upstream, address, locations)

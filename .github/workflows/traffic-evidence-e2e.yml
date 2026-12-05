@@ -60,7 +60,7 @@ jobs:
           path: e2e-agent
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Set isolated fixture paths
@@ -105,7 +105,7 @@ jobs:
       - name: Collect service logs and destroy temporary services and secrets
         if: always()
         run: bash scripts/ci/e2e/cleanup.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: traffic-evidence-e2e-${{ matrix.image }}-${{ github.run_id }}-${{ github.run_attempt }}

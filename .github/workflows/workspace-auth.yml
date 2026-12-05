@@ -21,7 +21,7 @@ jobs:
         uses: ./.github/actions/build-frontend
         with:
           verify-web: 'false'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Absolute and idle deadlines, scope, logout and stream cancellation
@@ -55,7 +55,7 @@ jobs:
         env:
           KOMARI_NGINX_COMPONENT_TEST: '1'
         run: bash scripts/ci/run-audit-check.sh rescue-watch-negative-control bash scripts/ci/test-rescue-watch-negative-control.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: workspace-auth-${{ github.run_id }}-${{ github.run_attempt }}
@@ -73,7 +73,7 @@ jobs:
         uses: ./.github/actions/build-frontend
         with:
           verify-web: 'false'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Token verifier, policy, real SQLite pollution and existing security boundaries
@@ -100,7 +100,7 @@ jobs:
         env:
           KOMARI_NGINX_COMPONENT_TEST: '1'
         run: bash scripts/ci/run-audit-check.sh startup-nginx bash scripts/ci/run-go-tests.sh -race -run '^TestWebSSHColdStartupNginx$' ./web/connect
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: scoped-api-security-${{ github.run_id }}-${{ github.run_attempt }}

@@ -213,6 +213,10 @@ func bridge(handler http.Handler, streams map[string]bool) gin.HandlerFunc {
 		if principal == nil {
 			principal = api.IdentifyPrincipal(c)
 		}
+		if onAgentPlane(c.Request.Context()) && !agentBootstrapProcedure(req.URL.Path) && principal.Type != rpc.PrincipalAgent {
+			security.AbortRequest(c, http.StatusUnauthorized, "an Agent DPoP credential is required")
+			return
+		}
 		if err := verifyDPoP(c, principal); err != nil {
 			security.SetPrincipalHeader(c, rpc.NewAnonymousPrincipal())
 			security.AbortRequest(c, http.StatusUnauthorized, err.Error())

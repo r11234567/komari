@@ -108,6 +108,44 @@ func (s *Store) SQLiteFiles(ctx context.Context) (SQLiteFileSizes, error) {
 	return s.sqliteFileSizes(ctx)
 }
 
+// SQLiteWALSettings records the current WAL policy read from the writer connection.
+type SQLiteWALSettings struct {
+	JournalMode           string
+	AutoCheckpointPages   int
+	JournalSizeLimitBytes int64
+}
+
+// SQLiteWALSettings reads the effective PRAGMAs on a single writer connection.
+func (s *Store) SQLiteWALSettings(ctx context.Context) (SQLiteWALSettings, error) {
+	var settings SQLiteWALSettings
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.db == nil {
+		return settings, ErrClosed
+	}
+	if s.cfg.Driver != DriverSQLite {
+		return settings, fmt.Errorf("%w: WAL settings are only available for SQLite", ErrInvalidArgument)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return settings, err
+	}
+	defer conn.Close()
+	for _, setting := range []struct {
+		name string
+		dest any
+	}{
+		{"journal_mode", &settings.JournalMode},
+		{"wal_autocheckpoint", &settings.AutoCheckpointPages},
+		{"journal_size_limit", &settings.JournalSizeLimitBytes},
+	} {
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+setting.name).Scan(setting.dest); err != nil {
+			return settings, fmt.Errorf("metric: read SQLite %s: %w", setting.name, err)
+		}
+	}
+	return settings, nil
+}
+
 // CheckpointWAL copies committed SQLite WAL pages into the main database and
 // truncates the sidecar without rewriting the database. Other backends have no
 // local WAL sidecar, so this is a no-op for them.

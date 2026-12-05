@@ -237,7 +237,7 @@ func (s *webSSHService) AttachSession(ctx context.Context, stream *connect.BidiS
 	if attach == nil {
 		return connectError(connect.CodeInvalidArgument, errors.New("first attach message is required"))
 	}
-	if size := len(attach.GetChallenge()); size != 0 && size != 32 {
+	if size := len(attach.GetChallenge()); size != 32 && (size != 0 || onAgentPlane(ctx)) {
 		return connectError(connect.CodeInvalidArgument, errors.New("terminal attach challenge must be 32 bytes"))
 	}
 	agentID, err := requireAgent(rpc.MetaFromContext(ctx), attach.AgentId)
@@ -284,7 +284,7 @@ func (s *webSSHService) AttachSession(ctx context.Context, stream *connect.BidiS
 	var frameNumber uint64
 	var signingKey enrollment.SigningKey
 	if len(attach.GetChallenge()) != 0 {
-		signingKey, err = enrollment.ActiveSigningKey()
+		signingKey, err = enrollment.ActiveSigningKeyFor(agentPlaneAlgorithm(ctx))
 		if err != nil {
 			return connectError(connect.CodeInternal, err)
 		}

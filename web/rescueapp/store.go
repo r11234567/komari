@@ -613,7 +613,7 @@ func buildRescueEnvelope(agentID string, session *rescuev1.RescueSession, leaseE
 	if err != nil {
 		return nil, err
 	}
-	keyID, algo, sigValue, err := enrollment.Sign(payloadBytes)
+	keyID, algo, sigValue, err := enrollment.SignForAgent(agentID, payloadBytes)
 	if err != nil {
 		return nil, err
 	}

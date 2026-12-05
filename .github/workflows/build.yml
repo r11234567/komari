@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - uses: ./.github/actions/restore-frontend
@@ -51,7 +51,7 @@ jobs:
         with:
           submodules: recursive
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - uses: actions/setup-node@v7
@@ -62,7 +62,7 @@ jobs:
         run: |
           mkdir -p ci-artifacts
           node --test .github/scripts/release-*.test.cjs scripts/release/panel-stable.test.cjs 2>&1 | tee ci-artifacts/release-notes-tests.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: release-notes-tests-${{ github.run_id }}
@@ -94,7 +94,7 @@ jobs:
         run: bash scripts/ci/run-go-tests.sh ./...
       - name: Retain backend logs including failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backend-ci-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -128,7 +128,7 @@ jobs:
             ./web/rpc/jsonrpc ./pkg/rpc ./database/metricstore ./database/notification ./database/trafficledger ./utils/notifier ./cmd ./pkg/metric
       - name: Upload raw JSON events, compiler errors and readable logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backend-race-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -160,7 +160,7 @@ jobs:
         with:
           submodules: recursive
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Run database integration tests
@@ -178,14 +178,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - name: Require every independent Web workflow on the exact gitlink
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/run-audit-check.sh web-workflows python3 scripts/ci/check-web-workflows.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: web-workflow-evidence-${{ github.run_id }}-${{ github.run_attempt }}
@@ -209,7 +209,7 @@ jobs:
           CGO_ENABLED: '1'
       - name: Retain integration context and generated UI provenance
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: feature-audit-integrated-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -230,7 +230,7 @@ jobs:
           submodules: recursive
       - name: Restore the generated frontend
         uses: ./.github/actions/restore-frontend
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
       - uses: actions/setup-node@v7
@@ -252,7 +252,7 @@ jobs:
         run: scripts/ci/run-go-tests.sh ./web/filemanager ./web/connect
       - name: Preserve complete logs, including compiler failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: file-service-backend-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -269,7 +269,7 @@ jobs:
           ./web/rescueapp ./web/deployment ./web/api/remote ./web/api/terminal ./web/rpc/jsonrpc
       - name: Preserve complete logs, including compiler failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: privileged-backend-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -285,7 +285,7 @@ jobs:
         run: scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
       - name: Preserve complete logs, including compiler failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: plugin-subsystem-ci-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
@@ -315,7 +315,7 @@ jobs:
           node --test tests/terminalWorkbench.test.ts tests/terminalClipboard.test.ts tests/fileManagerWorkbench.test.ts 2>&1 | tee ../../ci-artifacts/frontend-workbench-tests.log
       - name: Preserve complete logs, including compiler failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: terminal-workbench-ci-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/

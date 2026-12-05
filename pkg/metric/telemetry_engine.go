@@ -82,6 +82,7 @@ type Telemetry struct {
 	trafficGate      chan struct{}
 	scheduleGate     chan struct{}
 	changed          chan struct{}
+	trafficChanged   chan struct{}
 	capacity         telemetryCapacity
 	owner            string
 	instance         string
@@ -207,7 +208,12 @@ func (s *Store) OpenTelemetry(ctx context.Context, cfg TelemetryConfig) (*Teleme
 	if err != nil {
 		return nil, err
 	}
-	t := &Telemetry{s: s, cfg: cfg, root: root, gate: make(chan struct{}, 1), archiveGate: make(chan struct{}, 1), trafficGate: make(chan struct{}, 1), scheduleGate: make(chan struct{}, 1), changed: make(chan struct{}, 1), owner: telemetryID()}
+	t := &Telemetry{
+		s: s, cfg: cfg, root: root, owner: telemetryID(),
+		gate: make(chan struct{}, 1), archiveGate: make(chan struct{}, 1),
+		trafficGate: make(chan struct{}, 1), scheduleGate: make(chan struct{}, 1),
+		changed: make(chan struct{}, 1), trafficChanged: make(chan struct{}, 1),
+	}
 	if err := t.createSchema(ctx); err != nil {
 		root.Close()
 		return nil, err
@@ -476,58 +482,97 @@ func (t *Telemetry) Accept(ctx context.Context, b TelemetryBatch, now time.Time)
 	return t.accept(ctx, b, now, false)
 }
 
+type preparedTelemetryBatch struct {
+	batch         TelemetryBatch
+	oldest, bytes int64
+	outbox        bool
+}
+
 func (t *Telemetry) accept(ctx context.Context, b TelemetryBatch, now time.Time, importing bool) (TelemetryReceipt, error) {
-	var result TelemetryReceipt
+	p, err := t.prepareBatch(b, now, importing)
+	if err != nil {
+		return TelemetryReceipt{}, err
+	}
+	release, err := t.acquire(ctx)
+	if err != nil {
+		return TelemetryReceipt{}, err
+	}
+	defer release()
+	tx, err := t.begin(ctx)
+	if err != nil {
+		return TelemetryReceipt{}, err
+	}
+	defer tx.Rollback()
+	r, err := t.acceptTx(ctx, tx, &p, now, importing)
+	if err != nil {
+		return r, err
+	}
+	written := r.IngestID != 0 && !r.Duplicate
+	if written {
+		if err = t.fault("ingest-before-commit"); err != nil {
+			return TelemetryReceipt{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return TelemetryReceipt{}, err
+	}
+	if written {
+		telemetryNotify(t.changed)
+		if p.outbox {
+			telemetryNotify(t.trafficChanged)
+		}
+		err = t.fault("ingest-after-commit")
+	}
+	return r, err
+}
+
+func (t *Telemetry) prepareBatch(b TelemetryBatch, now time.Time, importing bool) (preparedTelemetryBatch, error) {
 	if b.Source == "" || len(b.Source) > 255 || strings.ContainsRune(b.Source, 0) || b.Identity == "" || strings.ContainsRune(b.Identity, 0) || len(b.Identity) > 256 || (len(b.Points) == 0 && b.Traffic == nil && b.TrafficSample == nil) || len(b.Points) > 256 {
-		return result, fmt.Errorf("%w: telemetry batch", ErrInvalidArgument)
+		return preparedTelemetryBatch{}, fmt.Errorf("%w: telemetry batch", ErrInvalidArgument)
 	}
 	b.Points = append([]Point(nil), b.Points...)
 	oldest := now.UnixNano()
-	resolvedKeys := make(map[string]string)
-	type memberBounds struct{ first, last, points int64 }
-	members := make(map[string]memberBounds)
-	latest := make(map[string]int)
 	for i, p := range b.Points {
 		if err := p.Validate(); err != nil {
-			return result, err
+			return preparedTelemetryBatch{}, err
 		}
 		if p.EntityID != b.Source || strings.ContainsRune(p.MetricName, 0) || len(p.MetricName) > 255 || len(p.Tags) > 32 || len(p.Labels) > 32 {
-			return result, fmt.Errorf("%w: telemetry series budget/identity", ErrInvalidArgument)
+			return preparedTelemetryBatch{}, fmt.Errorf("%w: telemetry series budget/identity", ErrInvalidArgument)
 		}
 		if !importing && (p.Timestamp.Before(now.Add(-t.cfg.MaxLateness)) || p.Timestamp.After(now.Add(5*time.Minute))) {
-			return result, fmt.Errorf("%w: telemetry observed time outside acceptance window", ErrInvalidArgument)
+			return preparedTelemetryBatch{}, fmt.Errorf("%w: telemetry observed time outside acceptance window", ErrInvalidArgument)
 		}
 		b.Points[i] = p.normalized()
 		oldest = min(oldest, p.Timestamp.UnixNano())
 	}
 	if b.Traffic != nil && (b.Traffic.TotalUp < 0 || b.Traffic.TotalDown < 0 || b.Traffic.Up < 0 || b.Traffic.Down < 0) {
-		return result, fmt.Errorf("%w: negative traffic", ErrInvalidArgument)
+		return preparedTelemetryBatch{}, fmt.Errorf("%w: negative traffic", ErrInvalidArgument)
 	}
 	if b.Traffic != nil && b.Traffic.ObservedAt != 0 {
 		at := time.Unix(0, b.Traffic.ObservedAt)
 		if at.Before(now.Add(-t.cfg.MaxLateness)) || at.After(now.Add(5*time.Minute)) {
-			return result, ErrInvalidArgument
+			return preparedTelemetryBatch{}, ErrInvalidArgument
 		}
 		oldest = min(oldest, b.Traffic.ObservedAt)
 	}
 	payload, err := json.Marshal(b)
 	if err != nil {
-		return result, err
+		return preparedTelemetryBatch{}, err
 	}
 	batchBytes := int64(len(payload)) + int64(len(b.Points))*256
 	if batchBytes > t.cfg.SegmentBytes || int64(len(b.Points)) > t.cfg.SegmentPoints || len(payload) > 4<<20 {
-		return result, fmt.Errorf("%w: telemetry payload budget", ErrInvalidArgument)
+		return preparedTelemetryBatch{}, fmt.Errorf("%w: telemetry payload budget", ErrInvalidArgument)
 	}
-	release, err := t.acquire(ctx)
-	if err != nil {
-		return result, err
-	}
-	defer release()
-	tx, err := t.begin(ctx)
-	if err != nil {
-		return result, err
-	}
-	defer tx.Rollback()
+	return preparedTelemetryBatch{batch: b, oldest: oldest, bytes: batchBytes}, nil
+}
+
+func (t *Telemetry) acceptTx(ctx context.Context, tx *sql.Tx, p *preparedTelemetryBatch, now time.Time, importing bool) (TelemetryReceipt, error) {
+	var result TelemetryReceipt
+	b, oldest, batchBytes := p.batch, p.oldest, p.bytes
+	resolvedKeys := make(map[string]string)
+	type memberBounds struct{ first, last, points int64 }
+	members := make(map[string]memberBounds)
+	latest := make(map[string]int)
 	checkpoint, pointImport := ctx.Value(telemetryImportCheckpointKey{}).(telemetryImportCheckpoint)
 	if pointImport {
 		duplicate, e := t.importCheckpoint(ctx, tx, checkpoint, false)
@@ -535,16 +580,16 @@ func (t *Telemetry) accept(ctx context.Context, b TelemetryBatch, now time.Time,
 			return result, e
 		}
 		if duplicate {
-			return TelemetryReceipt{Duplicate: true, Points: len(b.Points)}, tx.Commit()
+			return TelemetryReceipt{Duplicate: true, Points: len(b.Points)}, nil
 		}
 	}
-	err = tx.QueryRowContext(ctx, t.bind("SELECT ingest_id,points FROM "+t.table("receipts")+" WHERE source=? AND identity=?"), b.Source, b.Identity).Scan(&result.IngestID, &result.Points)
+	err := tx.QueryRowContext(ctx, t.bind("SELECT ingest_id,points FROM "+t.table("receipts")+" WHERE source=? AND identity=?"), b.Source, b.Identity).Scan(&result.IngestID, &result.Points)
 	if importing && errors.Is(err, sql.ErrNoRows) {
 		err = t.legacyImportReceipt(ctx, tx, b.Source, b.Identity, &result)
 	}
 	if err == nil {
 		result.Duplicate = true
-		return result, tx.Commit()
+		return result, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
@@ -562,10 +607,10 @@ func (t *Telemetry) accept(ctx context.Context, b TelemetryBatch, now time.Time,
 			return result, trafficErr
 		}
 		if duplicate {
-			return TelemetryReceipt{Duplicate: true}, tx.Commit()
+			return TelemetryReceipt{Duplicate: true}, nil
 		}
 		if b.Traffic == nil && len(b.Points) == 0 {
-			return result, tx.Commit()
+			return result, nil
 		}
 		if b.TrafficSample != nil {
 			oldest = b.TrafficSample.Observed
@@ -718,14 +763,8 @@ func (t *Telemetry) accept(ctx context.Context, b TelemetryBatch, now time.Time,
 			return TelemetryReceipt{}, err
 		}
 	}
-	if err = t.fault("ingest-before-commit"); err != nil {
-		return TelemetryReceipt{}, err
-	}
-	if err = tx.Commit(); err != nil {
-		return TelemetryReceipt{}, err
-	}
-	t.notify()
-	return result, t.fault("ingest-after-commit")
+	p.outbox = b.Traffic != nil
+	return result, nil
 }
 
 // Reports from a machine share a file only with that machine and observation

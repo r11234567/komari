@@ -3,7 +3,6 @@ package diagnosticrecords
 import (
 	"archive/tar"
 	"compress/gzip"
-	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -64,7 +63,11 @@ func writeBundle(dst io.Writer, header diagnostics.Header, receipt diagnostics.R
 
 // VerifyBundle checks the untouched envelope and metadata using the trusted
 // receipt key. Verification never requires the panel's decryption key.
-func VerifyBundle(src io.Reader, key ed25519.PublicKey) (diagnostics.Header, diagnostics.Receipt, []byte, error) {
+func VerifyBundle(src io.Reader, key []byte) (diagnostics.Header, diagnostics.Receipt, []byte, error) {
+	return verifyBundle(src, func(byte) []byte { return key })
+}
+
+func verifyBundle(src io.Reader, keyForVersion func(byte) []byte) (diagnostics.Header, diagnostics.Receipt, []byte, error) {
 	var supplied manifest
 	var receipt diagnostics.Receipt
 	compressed, err := gzip.NewReader(io.LimitReader(src, MaxBundleSize))
@@ -78,7 +81,7 @@ func VerifyBundle(src io.Reader, key ed25519.PublicKey) (diagnostics.Header, dia
 		name  string
 		limit int64
 		value any
-	}{{"manifest.json", 4096, &supplied}, {"receipt.json", 4096, &receipt}, {"record.sealed", diagnostics.MaxEnvelopeSize, nil}} {
+	}{{"manifest.json", 4096, &supplied}, {"receipt.json", diagnostics.MaxReceiptSize, &receipt}, {"record.sealed", diagnostics.MaxEnvelopeSize, nil}} {
 		header, err := archive.Next()
 		if err != nil || header.Name != item.name || header.Typeflag != tar.TypeReg || header.Size <= 0 || header.Size > item.limit {
 			return diagnostics.Header{}, receipt, nil, fmt.Errorf("invalid evidence archive entry %s", item.name)
@@ -100,7 +103,7 @@ func VerifyBundle(src io.Reader, key ed25519.PublicKey) (diagnostics.Header, dia
 		return diagnostics.Header{}, receipt, nil, errors.New("evidence archive has an invalid ending")
 	}
 	header, err := diagnostics.Inspect(envelope)
-	if err != nil || receipt.Verify(key, envelope) != nil || supplied != bundleManifest(header, receipt) {
+	if err != nil || receipt.Verify(keyForVersion(header.Version), envelope) != nil || supplied != bundleManifest(header, receipt) {
 		return diagnostics.Header{}, receipt, nil, errors.New("evidence archive integrity verification failed")
 	}
 	return header, receipt, envelope, nil

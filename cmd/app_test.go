@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -17,8 +18,12 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/metricstore"
+	"github.com/komari-monitor/komari/internal/testagenttls"
 	"github.com/komari-monitor/komari/pkg/config"
 	installweb "github.com/komari-monitor/komari/web/install"
+	"github.com/r11234567/komari-proto/agenttransport"
+	enrollmentconnect "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
+	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -143,10 +148,18 @@ func TestMetricCompactCycleStateConcurrentAddAndReset(t *testing.T) {
 }
 
 func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
+	testListeners(t, false)
+}
+
+func TestPostQuantumListenerStartsIsolatedAndShutsDown(t *testing.T) {
+	testListeners(t, true)
+}
+
+func testListeners(t *testing.T, postQuantum bool) {
 	if os.Getenv("KOMARI_TEST_SPLIT_LISTENERS") != "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSplitListenersStartServeAndShutdownWithoutPortLeak$", "-test.v")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 		cmd.Dir = t.TempDir()
 		cmd.Env = append(os.Environ(), "KOMARI_TEST_SPLIT_LISTENERS=1")
 		out, err := cmd.CombinedOutput()
@@ -169,6 +182,19 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 	flags.PanelListen = "127.0.0.1:0"
 	flags.PublicOrigin = "https://status.example.com"
 	flags.PanelOrigin = "https://panel.example.com"
+	var agentAddr, caFile string
+	if postQuantum {
+		reservation, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		agentAddr = reservation.Addr().String()
+		require.NoError(t, reservation.Close())
+		certFile, keyFile, ca := testagenttls.Make(t)
+		caFile = ca
+		t.Setenv("KOMARI_AGENT_PQ_LISTEN", agentAddr)
+		t.Setenv("KOMARI_AGENT_PQ_CERT", certFile)
+		t.Setenv("KOMARI_AGENT_PQ_KEY", keyFile)
+		t.Setenv("KOMARI_AGENT_PQ_ALLOW_LEGACY", "")
+	}
 
 	app := NewApp()
 	if err := app.Bootstrap(); err != nil {
@@ -226,6 +252,40 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+
+	if postQuantum {
+		agentOrigin := "https://" + agentAddr
+		agentClient, err := agenttransport.NewClient(client, agentOrigin, caFile)
+		require.NoError(t, err)
+		probe := func(client *http.Client, origin string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/ping", nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Komari-Agent-Nonce-For", "post-quantum-fixture")
+			response, err := client.Do(req)
+			require.NoError(t, err)
+			response.Body.Close()
+			return response
+		}
+		health := probe(agentClient, agentOrigin)
+		require.Equal(t, http.StatusOK, health.StatusCode)
+		require.NotEmpty(t, health.Header.Get("DPoP-Nonce"))
+		require.Equal(t, tls.VersionTLS13, int(health.TLS.Version))
+		require.Equal(t, tls.X25519MLKEM768, health.TLS.CurveID)
+		require.Equal(t, "h2", health.TLS.NegotiatedProtocol)
+		require.Empty(t, probe(client, "http://"+panAddr).Header.Get("DPoP-Nonce"))
+		require.Empty(t, probe(client, "http://"+pubAddr).Header.Get("DPoP-Nonce"))
+		for _, url := range []string{
+			"http://" + pubAddr + enrollmentconnect.EnrollmentServiceBeginEnrollmentProcedure,
+			"http://" + panAddr + enrollmentconnect.EnrollmentServiceBeginEnrollmentProcedure,
+		} {
+			response, err := client.Post(url, "application/json", nil)
+			require.NoError(t, err)
+			response.Body.Close()
+			require.Equal(t, http.StatusNotFound, response.StatusCode)
+		}
+		agentClient.CloseIdleConnections()
 	}
 
 	// Public listener serves /ping (200) and rejects /admin and /api/admin/* (404).
@@ -298,6 +358,7 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 		_ = app.Shutdown()
 		t.Fatalf("read /api/clients websocket: %v", err)
 	}
+	client.CloseIdleConnections()
 
 	// Deliver SIGTERM to trigger Run's signal-driven graceful Shutdown path,
 	// and assert active WebSocket connections receive an explicit close/EOF
@@ -321,11 +382,14 @@ func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run returned error after SIGTERM Shutdown: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("Run did not exit after SIGTERM Shutdown")
 	}
 
-	for _, addr := range []string{pubAddr, panAddr} {
+	for _, addr := range []string{pubAddr, panAddr, agentAddr} {
+		if addr == "" {
+			continue
+		}
 		rebind, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatalf("socket %s remained bound after Shutdown: %v", addr, err)
