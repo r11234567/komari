@@ -8,7 +8,7 @@ from pathlib import Path
 # Assert responsibilities, not a magic row count. The Go scheduler contract
 # test runs this exact inspector against a store initialized by production code.
 REQUIRED_TASKS = {
-    "traffic", "summary", "seal", "archive", "delete", "tiers",
+    "seal", "archive", "delete", "tiers",
     "summaries", "expire", "receipts", "erased", "checkpoint", "catalog",
     "ledger", "gaps", "archive-audit", "sqlite-reclaim",
 }

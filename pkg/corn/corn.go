@@ -26,6 +26,23 @@ type everySchedule struct {
 	interval time.Duration
 }
 
+type phasedSchedule struct {
+	interval time.Duration
+	phase    time.Duration
+}
+
+func (s phasedSchedule) Next(t time.Time) time.Time {
+	inCycle := time.Duration(t.UnixNano() % int64(s.interval))
+	if inCycle < 0 {
+		inCycle += s.interval
+	}
+	offset := inCycle - s.phase
+	if offset < 0 {
+		return t.Add(-offset)
+	}
+	return t.Add(s.interval - offset)
+}
+
 func (s everySchedule) Next(t time.Time) time.Time {
 	return t.Add(s.interval)
 }
@@ -96,6 +113,18 @@ func AddFuncInLocation(name string, spec string, location *time.Location, fn fun
 
 func Every(duration time.Duration) string {
 	return "@every " + duration.String()
+}
+
+// AddPhasedFunc runs an elapsed-time job at a fixed phase relative to the Unix
+// epoch. A delayed callback skips missed slots and cannot overlap itself.
+func AddPhasedFunc(name string, interval, phase time.Duration, fn Func) error {
+	if name == "" || fn == nil || interval <= 0 || phase < 0 || phase >= interval {
+		return fmt.Errorf("invalid phased corn job %q", name)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defaultManager.replace(name, cancel)
+	go defaultManager.run(ctx, name, phasedSchedule{interval: interval, phase: phase}, false, fn)
+	return nil
 }
 
 func Remove(name string) {
@@ -191,14 +220,20 @@ func (m *Manager) run(ctx context.Context, name string, s schedule, runImmediate
 	}
 	timer := time.NewTimer(time.Until(nextTick))
 	defer timer.Stop()
+	_, phased := s.(phasedSchedule)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			go safeRun(ctx, name, fn)
-			nextTick = s.Next(nextTick)
+			if phased {
+				safeRun(ctx, name, fn)
+				nextTick = s.Next(time.Now())
+			} else {
+				go safeRun(ctx, name, fn)
+				nextTick = s.Next(nextTick)
+			}
 			if nextTick.IsZero() {
 				return
 			}

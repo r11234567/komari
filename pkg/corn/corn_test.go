@@ -34,6 +34,20 @@ func TestEverySchedulePreservesElapsedDuration(t *testing.T) {
 	}
 }
 
+func TestPhasedScheduleUsesSameSlotOnReloadAndAfterDelay(t *testing.T) {
+	s := phasedSchedule{interval: time.Minute, phase: 2857 * time.Millisecond}
+	at := time.Unix(120, 0)
+	want := at.Add(s.phase)
+	for _, prior := range []time.Time{at, at.Add(2 * time.Second), at.Add(-4 * time.Second)} {
+		if got := s.Next(prior); !got.Equal(want) {
+			t.Fatalf("next from %v = %v, want %v", prior, got, want)
+		}
+	}
+	if got := s.Next(want.Add(2*time.Minute + time.Second)); !got.Equal(want.Add(3 * time.Minute)) {
+		t.Fatalf("next after delay = %v", got)
+	}
+}
+
 func TestCronScheduleCanUseExplicitLocation(t *testing.T) {
 	originalLocal := time.Local
 	time.Local = time.FixedZone("UTC-7", -7*60*60)

@@ -602,6 +602,10 @@ func (t *Telemetry) DeliverTraffic(ctx context.Context, limit int, apply func(co
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
+	pending, err := t.TrafficPending(ctx)
+	if err != nil || !pending {
+		return 0, err
+	}
 	if err := t.claimWork(ctx, "traffic"); err != nil {
 		return 0, err
 	}

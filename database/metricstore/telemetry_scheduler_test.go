@@ -3,6 +3,7 @@ package metricstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,6 +11,96 @@ import (
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTelemetryCheckpointTruncatesOversizedWAL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics.db")
+	s, err := metric.Open(ctx, metric.SQLite(path, metric.WithRetiredLegacyStorage(),
+		metric.WithSQLiteProfile(metric.SQLiteProfileDurable), metric.WithSQLiteWALAutoCheckpoint(100000),
+		metric.WithSQLiteJournalSizeLimit(16<<20)))
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.EnableTelemetry(ctx, metric.TelemetryConfig{ArchiveDirectory: filepath.Join(dir, "archive")}))
+
+	db, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "PRAGMA wal_autocheckpoint=0; CREATE TABLE checkpoint_test (payload BLOB)")
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	require.NoError(t, ensureTelemetrySchedule(ctx, s.Telemetry(), now.Add(time.Hour)))
+	require.NoError(t, s.Telemetry().ExpediteSchedule(ctx, []string{"checkpoint"}, now))
+	result, err := runTelemetryPass(ctx, s, now)
+	require.NoError(t, err)
+	require.Zero(t, result.Checkpoints)
+	require.Positive(t, fileSize(t, path+"-wal"))
+
+	_, err = db.ExecContext(ctx, "INSERT INTO checkpoint_test VALUES (zeroblob(?))", metricWALCheckpointLimit)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, fileSize(t, path+"-wal"), int64(metricWALCheckpointLimit))
+	require.NoError(t, s.Telemetry().ExpediteSchedule(ctx, []string{"checkpoint"}, now))
+	result, err = runTelemetryPass(ctx, s, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Checkpoints)
+	// Completing the durable schedule writes a small transaction to the new WAL.
+	require.Less(t, fileSize(t, path+"-wal"), int64(1<<20))
+	var size int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT length(payload) FROM checkpoint_test").Scan(&size))
+	require.EqualValues(t, metricWALCheckpointLimit, size)
+}
+
+func TestTelemetryTrafficWorkerRetriesDurableOutbox(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, _ := openPingQueueTestStore(t)
+	now := time.Now().UTC()
+	prior := activeTelemetryConsumer.Load()
+	defer activeTelemetryConsumer.Store(prior)
+	attempts := make(chan time.Time, 4)
+	failure := errors.New("temporary metadata failure")
+	ConfigureTelemetryConsumer(func(context.Context, metric.TelemetryTrafficEvent) error {
+		attempts <- time.Now()
+		return failure
+	})
+	_, err := s.Telemetry().Accept(ctx, metric.TelemetryBatch{Source: "node", Identity: "first", Traffic: &metric.TelemetryTraffic{}, Points: []metric.Point{
+		{MetricName: "cpu", EntityID: "node", Timestamp: now, Value: 1},
+	}}, now)
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		telemetryInputLoop(ctx, "traffic", 0, (*metric.Telemetry).TrafficChanges, runTelemetryTraffic)
+	}()
+	defer func() { cancel(); <-done }()
+	var first time.Time
+	select {
+	case first = <-attempts:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	ConfigureTelemetryConsumer(func(context.Context, metric.TelemetryTrafficEvent) error {
+		attempts <- time.Now()
+		return nil
+	})
+	_, err = s.Telemetry().Accept(ctx, metric.TelemetryBatch{Source: "node", Identity: "second", Traffic: &metric.TelemetryTraffic{}, Points: []metric.Point{
+		{MetricName: "cpu", EntityID: "node", Timestamp: now, Value: 1},
+	}}, now)
+	require.NoError(t, err)
+	select {
+	case second := <-attempts:
+		require.GreaterOrEqual(t, second.Sub(first), 2*time.Second)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Eventually(t, func() bool {
+		pending, err := s.Telemetry().TrafficPending(ctx)
+		return err == nil && !pending
+	}, 3*time.Second, 10*time.Millisecond)
+}
 
 func TestTelemetryTrafficSurvivesSQLiteWriterContention(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -47,16 +138,14 @@ func TestTelemetryTrafficSurvivesSQLiteWriterContention(t *testing.T) {
 		return tx.Commit()
 	})
 	now := time.Now().UTC()
-	require.NoError(t, s.Telemetry().EnsureSchedule(ctx, []metric.ScheduleTask{{Name: "traffic", Due: now}}))
-	require.NoError(t, ensureTelemetrySchedule(ctx, s.Telemetry(), now.Add(time.Hour)))
 	_, err = s.Telemetry().Accept(ctx, metric.TelemetryBatch{
 		Source: "node", Identity: "one", Traffic: &metric.TelemetryTraffic{},
 		Points: []metric.Point{{MetricName: "cpu", EntityID: "node", Timestamp: now, Value: 1}},
 	}, now)
 	require.NoError(t, err)
-	result, err := runTelemetryPass(ctx, s, now)
+	more, err := runTelemetryTraffic(ctx, s.Telemetry())
 	require.NoError(t, err)
-	require.Equal(t, 1, result.Cleanups)
+	require.False(t, more)
 	pending, err := s.Telemetry().TrafficPendingFor(ctx, "node")
 	require.NoError(t, err)
 	require.False(t, pending)
@@ -89,25 +178,22 @@ func TestTelemetryDrainedSummarySleepsUntilInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec("UPDATE metric_telemetry_schedule SET due=? WHERE task='summary'", now.UnixNano()); err != nil {
-		t.Fatal(err)
-	}
 	if _, err = s.Telemetry().Accept(ctx, metric.TelemetryBatch{Source: "node", Identity: "one", Points: []metric.Point{{MetricName: "cpu", EntityID: "node", Timestamp: now, Value: 1}}}, now); err != nil {
 		t.Fatal(err)
 	}
-	result, err := runTelemetryPass(ctx, s, now)
-	if err != nil || result.Written != 1 {
-		t.Fatal(result, err)
+	more, err := runTelemetrySummary(ctx, s.Telemetry())
+	if err != nil || more {
+		t.Fatal(more, err)
 	}
-	var summary, tiers int64
-	if err = db.QueryRow("SELECT due FROM metric_telemetry_schedule WHERE task='summary'").Scan(&summary); err != nil {
+	var tasks, tiers int64
+	if err = db.QueryRow("SELECT COUNT(*) FROM metric_telemetry_schedule WHERE task IN ('summary','traffic')").Scan(&tasks); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.QueryRow("SELECT due FROM metric_telemetry_schedule WHERE task='tiers'").Scan(&tiers); err != nil {
 		t.Fatal(err)
 	}
-	if time.Unix(0, summary).Before(now.Add(59*time.Minute)) || time.Unix(0, tiers).Before(now.Add(time.Hour)) {
-		t.Fatal("drained summary caused 200ms retry or immediate tiers wakeup", time.Unix(0, summary), time.Unix(0, tiers))
+	if tasks != 0 || time.Unix(0, tiers).Before(now.Add(time.Hour)) {
+		t.Fatal("summary left a durable task or expedited tiers immediately", tasks, time.Unix(0, tiers))
 	}
 }
 
