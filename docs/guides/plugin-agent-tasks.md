@@ -54,7 +54,7 @@ Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有�
 
 ## 解锁检测
 
-V2 插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。原版 `unlock-test` 通过 V1 转义层映射到同一任务。在节点上用 `sudo komari-host install-media-unlock --manifest "$manifest"` 安装受信版本。按 Agent 沙箱文档配置出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
+V2 插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。原版 `unlock-test` 通过 V1 转义层映射到同一任务。在节点上用 `sudo komari-host install-media-unlock --manifest "$manifest"` 安装受信版本。可加 `--preset ai` 初始化 AI 目的地配置，或按 Agent 沙箱文档配置需要的出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
 
 ## 扩展注册任务
 
