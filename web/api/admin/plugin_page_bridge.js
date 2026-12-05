@@ -30,8 +30,16 @@
 
   const originalFetch = window.fetch.bind(window);
   function matchesRoute(method, pathname) {
-    if (pathname !== "/" && (pathname.endsWith("/") || pathname.includes("//"))) return false;
-    const segments = pathname.split("/");
+    if (/%2f/i.test(pathname)) return false;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      return false;
+    }
+    if (/[\\:*%?#\p{Cc}]/u.test(decoded) || (decoded !== "/" && (decoded.endsWith("/") || decoded.includes("//")))) return false;
+    const segments = decoded.split("/");
+    if (segments.some((part) => part === "." || part === "..")) return false;
     return routes.some(([verb, pattern]) => verb === method && pattern.every((part, index) => {
       if (part.startsWith("*")) return index < segments.length;
       const value = segments[index];

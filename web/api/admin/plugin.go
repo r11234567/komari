@@ -293,7 +293,7 @@ func CallPluginPageBridge(c *gin.Context) {
 			c.AbortWithStatus(http.StatusForbidden)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"token": token})
+		c.JSON(http.StatusOK, gin.H{"token": token, "expiresInSeconds": int(plugin.LegacyPageSessionLifetime / time.Second)})
 		return
 	}
 	if payload.HTTP != nil {
@@ -304,7 +304,7 @@ func CallPluginPageBridge(c *gin.Context) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	result, rpcErr := plugin.CallLegacyAdminPage(c.Request.Context(), payload.Short, payload.File, session, generation, payload.Token, payload.Request)
+	result, rpcErr := plugin.CallLegacyAdminPage(c, payload.Short, payload.File, session, generation, payload.Token, payload.Request)
 	if rpcErr != nil {
 		c.JSON(http.StatusOK, rpc.ErrorResponse(payload.Request.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data))
 		return

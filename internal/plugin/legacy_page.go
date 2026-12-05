@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"bytes"
-	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
@@ -26,8 +27,10 @@ import (
 var legacyPageKey = []byte(rand.Text())
 
 const (
-	maxLegacyPageRequestBody = 80 << 10
-	legacyPageBinaryBodyKey  = "plugin.legacy-page-binary-body"
+	maxLegacyPageRequestBody  = 80 << 10
+	legacyPageBinaryBodyKey   = "plugin.legacy-page-binary-body"
+	LegacyPageSessionLifetime = 30 * time.Minute
+	legacyPageRenewalGrace    = 10 * time.Minute
 )
 
 type LegacyPageHTTPRequest struct {
@@ -73,14 +76,14 @@ func LegacyAdminPageSession(short, file, session string) (uint64, string, []stri
 }
 
 func mintLegacyPageToken(inst *Instance, file, session string) string {
-	stamp := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10) + "." + rand.Text()
+	stamp := strconv.FormatInt(time.Now().Add(LegacyPageSessionLifetime).Unix(), 10) + "." + rand.Text()
 	return stamp + "." + legacyPageMAC(inst, file, session, stamp)
 }
 
 // RenewLegacyPageSession refreshes a token for the same live page and login.
-// The authenticated parent must request renewal before its current token expires.
+// A recently expired token can only renew, using the same authenticated login.
 func RenewLegacyPageSession(short, file, session string, generation uint64, token string) (string, bool) {
-	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token, legacyPageRenewalGrace)
 	if err != nil {
 		return "", false
 	}
@@ -94,7 +97,7 @@ func legacyPageMAC(inst *Instance, file, session, stamp string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func verifiedLegacyPageSession(short, file, session string, generation uint64, token string) (*Instance, *rpc.JsonRpcError) {
+func verifiedLegacyPageSession(short, file, session string, generation uint64, token string, grace time.Duration) (*Instance, *rpc.JsonRpcError) {
 	inst := legacyPageInstance(short, file)
 	if inst == nil || inst.generation != generation {
 		return nil, rpc.MakeError(rpc.Unavailable, "plugin page changed or is disabled", nil)
@@ -102,7 +105,7 @@ func verifiedLegacyPageSession(short, file, session string, generation uint64, t
 	parts := strings.SplitN(token, ".", 4)
 	if session != "" && len(parts) == 3 && len(parts[1]) == 26 {
 		expires, err := strconv.ParseInt(parts[0], 10, 64)
-		if err == nil && time.Now().Unix() < expires &&
+		if err == nil && time.Now().Add(-grace).Unix() < expires &&
 			hmac.Equal([]byte(parts[2]), []byte(legacyPageMAC(inst, file, session, parts[0]+"."+parts[1]))) {
 			return inst, nil
 		}
@@ -112,9 +115,10 @@ func verifiedLegacyPageSession(short, file, session string, generation uint64, t
 
 // CallLegacyAdminPage dispatches only methods registered by this runtime.
 // Incoming credentials and the administrator principal stay in the transport.
-func CallLegacyAdminPage(ctx context.Context, short, file, session string, generation uint64, token string, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
+func CallLegacyAdminPage(c *gin.Context, short, file, session string, generation uint64, token string, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token, 0)
 	if err != nil {
+		c.Header("X-Komari-Plugin-Session", "invalid")
 		return nil, err
 	}
 	inst.mu.RLock()
@@ -123,12 +127,13 @@ func CallLegacyAdminPage(ctx context.Context, short, file, session string, gener
 	if !registered {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "operation unavailable on this plugin page", nil)
 	}
-	return global.rpcHandler(short, req.Method, generation)(ctx, req)
+	return global.rpcHandler(short, req.Method, generation)(c.Request.Context(), req)
 }
 
 func bridgeRoutePath(target string) bool {
 	return strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") &&
 		!strings.ContainsAny(target, "\\:*%?#") && path.Clean(target) == target &&
+		utf8.ValidString(target) && strings.IndexFunc(target, unicode.IsControl) == -1 &&
 		!protectedWorkspacePath(target)
 }
 
@@ -209,8 +214,9 @@ func (w *legacyPageResponse) Write(data []byte) (int, error) {
 // ServeLegacyAdminPageHTTP projects a plugin-owned route into an
 // inert response envelope with a role-only identity for legacy route checks.
 func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, generation uint64, token string, input LegacyPageHTTPRequest) {
-	inst, err := verifiedLegacyPageSession(short, file, session, generation, token)
+	inst, err := verifiedLegacyPageSession(short, file, session, generation, token, 0)
 	if err != nil {
+		c.Header("X-Komari-Plugin-Session", "invalid")
 		c.Status(http.StatusForbidden)
 		return
 	}
@@ -219,7 +225,8 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		return
 	}
 	parsed, parseErr := url.ParseRequestURI(input.Target)
-	if parseErr != nil || parsed.RawPath != "" || parsed.Host != "" || parsed.Scheme != "" || !bridgeRoutePath(parsed.Path) {
+	if parseErr != nil || parsed.Host != "" || parsed.Scheme != "" ||
+		strings.Contains(strings.ToLower(parsed.EscapedPath()), "%2f") || !bridgeRoutePath(parsed.Path) {
 		c.Status(http.StatusBadRequest)
 		return
 	}

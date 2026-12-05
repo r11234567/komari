@@ -60,6 +60,26 @@ try {
   if (process.env.KOMARI_TEST_V1_BRIDGE_MODE === "binary") {
     const page = await browser.newPage();
     page.setDefaultTimeout(12_000);
+    let rejectedToken;
+    let renewals = 0;
+    let dispatchedPosts = 0;
+    await page.route("**/api/admin/plugin-page/bridge", async (route) => {
+      const payload = route.request().postDataJSON();
+      if (payload.renew) {
+        renewals++;
+        assert.equal(payload.token, rejectedToken);
+      }
+      if (payload.http?.method === "POST" && payload.http.target === "/original-route") {
+        if (!rejectedToken) {
+          rejectedToken = payload.token;
+          await route.fulfill({ status: 403, headers: { "X-Komari-Plugin-Session": "invalid" } });
+          return;
+        }
+        assert.notEqual(payload.token, rejectedToken);
+        dispatchedPosts++;
+      }
+      await route.continue();
+    });
     await page.goto(`${origin}/route-fixture`);
     const frame = page.frameLocator("iframe");
     const result = await frame.locator("body").evaluate(async () => {
@@ -70,6 +90,7 @@ try {
       });
       const response = await fetch(request);
       const route = await fetch(new URL("/bridge-item/node-17", location.href));
+      const encodedRoute = await fetch(new URL("/bridge-item/%E6%96%B0%20node", location.href));
       const rpc = await fetch(new Request(new URL("/api/rpc2", location.href), {
         method: "POST", body: JSON.stringify({
           jsonrpc: "2.0", id: 1, method: "plugin:route-fixture:echo", params: { hello: "world" },
@@ -80,11 +101,14 @@ try {
         contentType: response.headers.get("Content-Type"),
         bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
         route: await route.text(),
+        encodedRoute: await encodedRoute.text(),
         rpc: await rpc.json(),
       };
     });
     assert.deepEqual(result, { status: 200, contentType: "application/octet-stream", bytes: [0, 255, 254, 128, 65],
-      route: "node-17", rpc: { jsonrpc: "2.0", id: 1, result: { hello: "world" } } });
+      route: "node-17", encodedRoute: "新 node", rpc: { jsonrpc: "2.0", id: 1, result: { hello: "world" } } });
+    assert.equal(renewals, 1);
+    assert.equal(dispatchedPosts, 1);
     console.log("PASS: cross-origin sandbox bridge preserved request and response bytes");
     await page.close();
   } else {

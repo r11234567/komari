@@ -10,27 +10,27 @@ V2 插件在清单的 `agentTasks` 里声明任务。一个包可以声明多项
   "short": "node-checks",
   "version": "1.0.0",
   "apiVersion": 2,
-  "agentTasks": ["cpuSteal.sample", "ipqa.readSnapshot"]
+  "agentTasks": ["cpuSteal.sample", "ipqa.readArchive"]
 }
 ```
 
 ```js
 const { agentJobs } = require("@komari/plugin-sdk");
 
-function requestSnapshot(nodeId) {
-  return agentJobs.create({ type: "ipqa.readSnapshot", nodeId, params: {} }).id;
+function listIPQAArchives(nodeId) {
+  return agentJobs.create({ type: "ipqa.readArchive", nodeId, params: { list: true } }).id;
 }
 
-function readSnapshot(id) {
+function readIPQAArchives(id) {
   const job = agentJobs.get(id);
   if (job.status === "succeeded") {
-    return JSON.parse(job.snapshot.snapshotJson);
+    return job.archive.list;
   }
   return job;
 }
 ```
 
-`get` 和 `cancel` 接受本次插件实例创建的任务 ID。CPU 计数器使用十进制字符串，避免 JavaScript 整数精度损失。任务从提交起在面板中最多保留五分钟。调用被取消、批准撤回或插件卸载时，宿主停止相关任务。插件可根据返回的任务状态安排下一步操作。
+`get` 和 `cancel` 接受本次插件实例创建的任务 ID。CPU 计数器使用十进制字符串，避免 JavaScript 整数精度损失。调用被取消、批准撤回或插件卸载时，宿主停止相关任务。插件可根据返回的任务状态安排下一步操作。
 
 ## 在节点启用
 
@@ -41,28 +41,20 @@ function readSnapshot(id) {
 ```sh
 sudo komari-host setup-plugin-sandbox --manifest "$manifest"
 sudo komari-host authorize-plugin-job --manifest "$manifest" \
-  --plugin node-checks --sha256 "$package_sha256" --task ipqa.readSnapshot
+  --plugin node-checks --sha256 "$package_sha256" --task ipqa.readArchive
 ```
 
 Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有任务都使用独立的签名下发流，沙箱中的进程使用受限 UID 和 GID。CPU 和 IPQA 关闭网络。解锁探测使用专用的出站代理，只访问节点管理员显式配置的公网目的地。
 
 ### IPQA
 
-上面的快照示例使用 `ipqa.readSnapshot`。将节点管理员生成的 JSON 写入 `/etc/komari/services/<agent-service>.ipqa-snapshot.json`，限制为 16 KiB，由 root 拥有且权限为 `0600`。在同一目录写临时文件并原子替换，确保 Agent 每次读取完整快照。
-
-```json
-{
-  "version": 1,
-  "alerts": [{"time": "2026-12-03T00:05:00Z", "level": "WARNING", "message": "IPQA alert", "protocol": "v4"}],
-  "archives": [{"protocol": "v4", "filename": "2026-12-03_080000.json", "modifiedAt": "2026-12-03T00:00:00Z", "report": {}}]
-}
-```
-
 原版 `ipqa-alert-report` 0.2.6 和 V2 的 `ipqa.readArchive` 使用 `/etc/komari/services/<agent-service>.ipqa-export/`。在节点通过 `komari-host sync-ipqa-export --manifest <安装清单> --source <IPQA 数据目录>` 生成导出，可按 Agent 沙箱文档配置 systemd 定时同步。授权时选 `ipqa.readArchive`。导出目录由 root 拥有，权限为 `0700`，日志和归档文件权限为 `0600`。日志示例为 `2026-12-03 08:05:00|ipv4|IPQA alert`，时间列使用节点 Agent 配置的时区。具体格式和大小限制见[归档导出](../development/plugin-agent-jobs.md#ipqa-archive-export)。
+
+基于 `ipqa.readSnapshot` 的 V2 插件，参见[内置任务的快照接口](../development/plugin-agent-jobs.md#其他内置任务)。
 
 ## 解锁检测
 
-V2 插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。原版 `unlock-test` 通过 V1 转义层映射到同一任务。请按 Agent 沙箱文档在每个节点预置并校验 MediaUnlockTest、配置出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
+V2 插件可用 `agentJobs.create({ type: "mediaUnlock.probe", nodeId, params })` 发起探测。原版 `unlock-test` 通过 V1 转义层映射到同一任务。在节点上用 `sudo komari-host install-media-unlock --manifest "$manifest"` 安装受信版本。按 Agent 沙箱文档配置出站域名，再通过直连 SSH 授权 `mediaUnlock.probe`。
 
 ## 扩展注册任务
 

@@ -214,6 +214,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte("fixture response")))
 	for target, expected := range map[string]string{
 		"/bridge-item/node-17": "node-17", "/bridge-files/a/b": "/a/b",
+		"/bridge-item/%E6%96%B0%20node": "新 node", "/bridge-item/%6Eode": "node",
 		"/bridge-overlap/nodes/list": "id:list", "/bridge-overlap/groups/list": "kind:groups",
 	} {
 		result = call(http.MethodGet, target, nil)
@@ -239,6 +240,12 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, call(http.MethodGet, "/unowned-route", nil).Code)
 	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/bridge-files/", nil).Code)
 	require.Equal(t, http.StatusBadRequest, call(http.MethodGet, "/api/admin/system", nil).Code)
+	for _, target := range []string{
+		"/bridge-files/a%2Fb", "/bridge-item/%252e", "/bridge-item/%FF", "/bridge-item/%00",
+		"/bridge-item/%5C", "/bridge-item/%2e", "/%61pi/admin/system",
+	} {
+		require.Equal(t, http.StatusBadRequest, call(http.MethodGet, target, nil).Code, target)
+	}
 	if script := os.Getenv("KOMARI_TEST_V1_BROWSER"); script != "" {
 		server := httptest.NewServer(engine)
 		defer server.Close()
