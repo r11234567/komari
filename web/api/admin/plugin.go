@@ -105,6 +105,7 @@ func CheckPluginSandbox(c *gin.Context) {
 	pluginSandboxCheck.Unlock()
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail,
+		"docker":       strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_DEPLOYMENT")), "docker"),
 		"legacyEgress": strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true")})
 }
 

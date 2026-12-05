@@ -91,9 +91,11 @@ limit of 32. The Worker exits when its measured Go memory exceeds
 
 Containers need a sandbox configuration that permits the nested namespaces
 and mounts. Docker's default seccomp profile blocks the namespace creation
-required by Bubblewrap. A host AppArmor profile may also restrict user
-namespaces. Keep the container's outer confinement and use a host-approved
-profile for the sandbox launcher, or run plugins on a native Linux panel.
+required by Bubblewrap. On Linux Docker Engine with AppArmor, use the
+[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md).
+The example runs the panel as a non-root user with all Docker capabilities
+dropped. For managed containers, use a host-approved profile or run plugins
+on a native Linux panel.
 Open Plugin Management for the sandbox status, or run
 `/app/komari plugin-sandbox-check` as the panel user in the container.
 To allow a plugin to reach a private service, open **Private network** on

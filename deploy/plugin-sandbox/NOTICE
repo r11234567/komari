@@ -1,0 +1,11 @@
+The Docker seccomp profile is adapted from Moby Profiles, Apache-2.0.
+https://github.com/moby/profiles/blob/9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae/seccomp/default.json
+Komari adds Bubblewrap's namespace clone, user-namespace unshare and root
+filesystem setup operations. The original deny-by-default policy is retained.
+
+The AppArmor profile is adapted from the Moby Docker default template, Apache-2.0.
+https://github.com/moby/moby/blob/v26.1.5/profiles/apparmor/template.go
+Komari adds a child profile for /usr/bin/bwrap and grants the child the
+namespace and mount operations used to start the Worker.
+
+See LICENSE.moby for the license terms.
