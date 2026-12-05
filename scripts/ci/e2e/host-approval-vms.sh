@@ -121,6 +121,7 @@ Description=Komari host approval fixture
 [Service]
 WorkingDirectory=/root/fixture
 Environment=KOMARI_TRUSTED_PROXIES=10.0.2.2
+Environment=KOMARI_AGENT_PQ_ALLOW_LEGACY=1
 ExecStart=/root/komari server --listen 0.0.0.0:25774
 UNIT
 systemctl daemon-reload

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/utils/fsmove"
 	websecurity "github.com/komari-monitor/komari/web/security"
+	"gorm.io/gorm"
 )
 
 var legacyDefaultFaviconSHA256 = [32]byte{
@@ -395,15 +397,34 @@ func publicThemeFileContent(themeID, relativePath string) ([]byte, string, bool)
 
 // EffectiveThemeID reports the theme a deployed public site can actually serve.
 func EffectiveThemeID(configured string) string {
-	if (flags.SplitPanelEnabled() || flags.SharedOriginThemesEnabled()) && IsLocalThemeUsable(configured) {
+	if (flags.SplitPanelEnabled() || SharedOriginThemesEnabled()) && IsLocalThemeUsable(configured) {
 		return configured
 	}
 	return DefaultTheme
 }
 
+func SharedOriginThemesEnabled() bool {
+	if flags.SplitPanelEnabled() {
+		return false
+	}
+	enabled, err := config.GetAs[bool](config.SharedOriginThemesKey)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return flags.SharedOriginThemesEnabled()
+	}
+	return err == nil && enabled
+}
+
 // Static serves the management UI and public application on the shared listener.
 // Only an explicit operator opt-in allows an installed public theme here.
 func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), sharedThemes bool) {
+	static(r, noRoute, func() bool { return sharedThemes })
+}
+
+func StaticCombined(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
+	static(r, noRoute, SharedOriginThemesEnabled)
+}
+
+func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), sharedThemes func() bool) {
 	getConfig := func() map[string]any {
 		cfg, _ := config.GetMany(map[string]any{
 			config.DescriptionKey: defaultSiteDescription,
@@ -412,7 +433,7 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 		return cfg
 	}
 	getPublicFile := func(c *gin.Context, relativePath string) ([]byte, string, bool) {
-		if sharedThemes && c.GetHeader("Service-Worker") != "script" {
+		if c.GetHeader("Service-Worker") != "script" && sharedThemes() {
 			themeID, _ := config.GetAs[string](config.ThemeKey, DefaultTheme)
 			if themeID != DefaultTheme && IsLocalThemeUsable(themeID) {
 				return localThemeFileContent(themeID, relativePath)
@@ -532,11 +553,9 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 			content, mimeType, exists = getPublicFile(c, distPath)
 		}
 		if exists {
-			if sharedThemes {
-				setNoStoreHeaders(c)
-			} else {
-				setStaticCacheHeaders(c, reqPath)
-			}
+			// Public theme assets can change with the active theme and the
+			// shared-origin policy. Always revalidate these paths.
+			setNoStoreHeaders(c)
 			c.Data(http.StatusOK, mimeType, content)
 			return
 		}

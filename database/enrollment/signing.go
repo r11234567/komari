@@ -19,13 +19,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/agentsetup"
 	"github.com/komari-monitor/komari/utils/secureconfig"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
@@ -38,14 +37,14 @@ import (
 var signingKeyLock sync.Mutex
 
 func ControlSigningAlgorithm() securityv1.SignatureAlgorithm {
-	if os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1" || strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
+	if agentsetup.Enabled() {
 		return signatures.MLDSA65
 	}
 	return signatures.Ed25519
 }
 
 func AllowsLegacyAgentPlane() bool {
-	return ControlSigningAlgorithm() == signatures.Ed25519 || os.Getenv("KOMARI_AGENT_PQ_ALLOW_LEGACY") == "1"
+	return agentsetup.AllowsLegacy()
 }
 
 // SigningKey is a usable control-plane key pair.

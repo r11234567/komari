@@ -89,6 +89,13 @@ func TestPolicyUsesSameProxySetForIPAndOrigin(t *testing.T) {
 	if ForwardedHTTPS(bound) {
 		t.Fatal("untrusted peer forged HTTPS")
 	}
+	if got := UntrustedHTTPSProxy(bound.Context()); got != "203.0.113.9" {
+		t.Fatalf("expected actual direct peer in diagnostic, got %q", got)
+	}
+	req.RemoteAddr = "127.0.0.1:40000"
+	if got := UntrustedHTTPSProxy(policy.BindRequest(req).Context()); got != "" {
+		t.Fatalf("trusted local peer generated an untrusted-proxy diagnostic: %q", got)
+	}
 }
 
 func TestForwardedParsingRejectsAmbiguity(t *testing.T) {

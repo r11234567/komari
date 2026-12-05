@@ -26,8 +26,8 @@ Linux 一键更新面向使用官方安装脚本、由 systemd 管理的直接�
 ## 发布公钥与签名
 
 - 发布仓库的 Actions Secret `KOMARI_UPDATE_SIGNING_KEY` 存放 Base64 编码的 Ed25519 PKCS#8 DER 私钥，Actions Variable `KOMARI_UPDATE_SIGNING_PUBLIC_KEY` 存放对应的 32 字节原始公钥的 Base64 编码。正式版发布必须验证密钥配对并签署更新清单。
-- 从[仓库 README](../../../README_zh-cn.md)获取公钥和指纹，首次配置时再通过独立可信渠道核对指纹。执行 `sudo systemctl edit komari.service`，添加 `[Service]` 和 `Environment="KOMARI_UPDATE_SIGNING_PUBLIC_KEY=<Base64 公钥>"` 两行，然后用 `sudo systemctl restart komari.service` 使配置生效。
-- 缺少本机公钥时，面板不提供一键更新。缺失签名、签名不匹配或二进制校验失败时，更新终止。若旧版本不支持签名清单，请先按[常规升级步骤](README.md)手工升级。轮换签名密钥时，主机管理员应重新核对指纹再更新公钥配置。
+- 官方构建内置[发布公钥和指纹](../../../README_zh-cn.md)，安装后即可验签。`KOMARI_UPDATE_SIGNING_PUBLIC_KEY` 可用于自维护构建或经过核验的本机密钥覆盖。
+- 缺失签名、签名不匹配或二进制校验失败时，更新终止。若旧版本不支持签名清单，请先按[常规升级步骤](README.md)手工升级。
 
 ## 不启用一键更新的情况
 

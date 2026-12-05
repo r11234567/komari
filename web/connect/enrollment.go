@@ -28,6 +28,8 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/agentsetup"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils"
 	agentRuntime "github.com/komari-monitor/komari/web/agent"
@@ -80,7 +82,13 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 	var base string
 	var err error
 	if onAgentPlane(ctx) {
-		base = flags.EffectivePanelOrigin()
+		base = agentsetup.HTTPSOrigin()
+		if base == "" {
+			base, _ = ctx.Value(sameOriginKey{}).(string)
+		}
+		if base == "" {
+			base = flags.EffectivePanelOrigin()
+		}
 	} else {
 		base, err = utils.PublicPanelURL(ctx)
 	}
@@ -323,12 +331,35 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	challenge := req.Msg.GetChallenge()
 	algorithm := agentPlaneAlgorithm(ctx)
 	publishLegacy := false
+	bindOrigin := ""
 	if enrollment.ControlSigningAlgorithm() == signatures.MLDSA65 && !onAgentPlane(ctx) {
 		meta := rpc.MetaFromContext(ctx)
 		if len(challenge) == 0 && meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser &&
 			meta.Principal.HasRole(rpc.RoleAdmin) && meta.SessionToken != "" {
 			algorithm = signatures.MLDSA65
 			publishLegacy = enrollment.AllowsLegacyAgentPlane()
+			if _, err := verifyBindTicket(req.Header(), meta); err == nil {
+				if peer := requestmeta.UntrustedHTTPSProxy(ctx); peer != "" && agentsetup.DedicatedAddress() == "" {
+					return nil, connectError(connect.CodeFailedPrecondition, fmt.Errorf(
+						"HTTPS termination at %s is not trusted. Add that proxy in Settings → Network access and restart Komari", peer))
+				}
+				origin, originErr := requestmeta.OriginFromContext(ctx)
+				origins := req.Header().Values("Origin")
+				if len(origins) == 1 && (req.Header().Get("Sec-Fetch-Site") == "" || req.Header().Get("Sec-Fetch-Site") == "same-origin") {
+					claimed, err := agentsetup.NormalizeHTTPSOrigin(origins[0])
+					if err == nil && agentsetup.DedicatedAddress() == "" && (originErr != nil || !strings.HasPrefix(origin, "https://")) {
+						return nil, connectError(connect.CodeFailedPrecondition, errors.New("Komari could not verify the browser's HTTPS origin. Check the reverse proxy and its forwarded HTTPS settings"))
+					}
+					if err == nil && originErr == nil && claimed == origin {
+						if err := agentsetup.RecordBindOrigin(origin); err != nil {
+							return nil, connectError(connect.CodeInternal, err)
+						}
+						if agentsetup.DedicatedAddress() == "" {
+							bindOrigin = agentsetup.HTTPSOrigin()
+						}
+					}
+				}
+			}
 		} else if !enrollment.AllowsLegacyAgentPlane() {
 			return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator session is required for public signing keys"))
 		}
@@ -340,12 +371,14 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
 	}
+	defer clear(active.PrivateKey)
 	accepted := []securityv1.SignatureAlgorithm{algorithm}
 	if publishLegacy {
-		_, legacy, err := enrollment.TrustSigningState(signatures.Ed25519)
+		legacyActive, legacy, err := enrollment.TrustSigningState(signatures.Ed25519)
 		if err != nil {
 			return nil, connectError(connect.CodeInternal, err)
 		}
+		clear(legacyActive.PrivateKey)
 		keys = append(keys, legacy...)
 		accepted = append(accepted, signatures.Ed25519)
 	}
@@ -400,6 +433,9 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	}
 	result := connect.NewResponse(response)
 	result.Header().Set("Cache-Control", "no-store")
+	if bindOrigin != "" {
+		result.Header().Set("X-Komari-Agent-Origin", bindOrigin)
+	}
 	return result, nil
 }
 

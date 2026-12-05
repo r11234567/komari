@@ -4,6 +4,7 @@ import (
 	logger "github.com/komari-monitor/komari/utils/log"
 
 	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/spf13/cobra"
 )
 
@@ -23,6 +24,14 @@ func init() {
 	ServerCmd.PersistentFlags().StringVar(&flags.PanelListen, "panel-listen", "", "管理台与控制面独立监听地址 [env: KOMARI_PANEL_LISTEN]")
 	ServerCmd.PersistentFlags().StringVar(&flags.PanelOrigin, "panel-origin", "", "管理台外部 Origin [env: KOMARI_PANEL_ORIGIN]")
 	ServerCmd.PersistentFlags().StringVar(&flags.PublicOrigin, "public-origin", "", "公开状态页外部 Origin [env: KOMARI_PUBLIC_ORIGIN]")
+	ServerCmd.PersistentFlags().StringVar(&requestmeta.TrustedProxyOverride, "trusted-proxies", "", "Exact trusted proxy IPs or CIDRs, comma separated")
+	ServerCmd.PersistentFlags().BoolVar(&flags.AllowSharedOriginThemes, "allow-shared-origin-themes", false, "Allow installed themes to share the administrator origin")
+	ServerCmd.PersistentFlags().BoolVar(&flags.LegacyRemoteCompat, "legacy-remote-compat", false, "Expose legacy WebSocket terminal and remote-control routes")
+	ServerCmd.PersistentFlags().StringVar(&flags.DiagnosticArchive, "diagnostic-archive", "", "Sealed diagnostic archive directory")
+	ServerCmd.PersistentFlags().StringSliceVar(&flags.DiagnosticNodes, "diagnostic-node", nil, "Node UUID allowed to upload sealed diagnostics, repeatable")
+	ServerCmd.PersistentFlags().StringVar(&flags.DiagnosticReceiptKey, "diagnostic-receipt-key", "", "Path to the private ML-DSA-65 receipt signing key")
+	ServerCmd.PersistentFlags().StringVar(&flags.DiagnosticLegacySigningKey, "diagnostic-legacy-signing-key", "", "Path to the legacy receipt signing key")
+	ServerCmd.PersistentFlags().StringVar(&flags.DiagnosticLegacyReceiptPublicKey, "diagnostic-legacy-receipt-public-key", "", "Base64 verification key for historical Ed25519 receipts")
 	RootCmd.AddCommand(ServerCmd)
 }
 

@@ -29,6 +29,7 @@ type Module struct {
 	allowListen     bool
 	blockPrivateNet bool
 	outboundDial    func(context.Context, string, string) (net.Conn, error)
+	PrivateTargets  PrivateTargets
 	sockets         sync.Map
 }
 type socketState struct {
@@ -87,7 +88,7 @@ func (m *Module) DialContext(ctx context.Context, host string, port int) (net.Co
 	}
 	dialer := &net.Dialer{Timeout: m.runtime.Timeout()}
 	if m.blockPrivateNet {
-		dialer.Control = RejectPrivateAddress
+		dialer.Control = m.PrivateTargets.Control(host)
 	}
 	return dialer.DialContext(ctx, "tcp", address)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/connection"
@@ -74,12 +75,19 @@ func OnRpcRequest(c *gin.Context) {
 
 // CallFromGin 供传统 gin handler / 路由桥转调 RPC 方法。
 // 复用 IdentityMiddleware 已识别的 principal；未识别时兜底调用 IdentifyPrincipal。
+type settingsSameOriginKey struct{}
+
 func CallFromGin(c *gin.Context, method string, params any) *rpc.JsonRpcResponse {
 	meta := buildContextMeta(c)
 	req := &rpc.JsonRpcRequest{Version: rpc.RPC_VERSION, Method: method, Params: params}
 	token, _ := c.Cookie(signonauth.CookieName)
 	ctx := signonauth.WithToken(c.Request.Context(), token)
 	if c.Request.Method == http.MethodPost {
+		if method == "admin:editSettings" {
+			if request, err := requestmeta.EnsureBound(c.Request); err == nil && security.SameOriginBindRequest(request) {
+				ctx = context.WithValue(signonauth.WithToken(request.Context(), token), settingsSameOriginKey{}, true)
+			}
+		}
 		switch method {
 		case "admin:editSettings", "admin:setXtermjsSettings",
 			"admin:startCloudflared", "admin:stopCloudflared", "admin:removeCloudflaredToken":

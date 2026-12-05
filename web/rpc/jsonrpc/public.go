@@ -14,6 +14,8 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/internal/credentialaction"
+	"github.com/komari-monitor/komari/internal/passkeycredential"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/pkg/selfupdate"
 	"github.com/komari-monitor/komari/utils"
@@ -102,9 +104,12 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		"sso_id":      u.SSOID,
 		"2fa_enabled": u.TwoFactor != "",
 		// Unknown provider state must keep the browser gate closed.
-		"trusted_2fa_enabled": hasFactor || factorErr != nil,
-		"language":            u.Language,
-		"color":               u.Color,
+		"trusted_2fa_enabled":                  hasFactor || factorErr != nil,
+		"passkey_untrusted_proxy":              requestmeta.UntrustedHTTPSProxy(ctx) != "",
+		"passkey_setup_available":              passkeycredential.CanInitializeAtOrigin(ctx),
+		"passkey_synced_password_confirmation": !hasFactor && factorErr == nil && passkeycredential.CanConfigureSyncedForFirstPasskey(ctx),
+		"language":                             u.Language,
+		"color":                                u.Color,
 	}, nil
 }
 

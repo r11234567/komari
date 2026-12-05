@@ -146,7 +146,7 @@ async function main() {
     await page.locator('.km-login-form button[type=submit]').click();
     await page.waitForURL(url => url.pathname === '/admin/dashboard');
     await receive(context, '/api/bind/ticket');
-    enrollment = spawn('ssh', args(29482, `${binaryDir}/komari-agent login --endpoint ${agentURL}`), { stdio: 'ignore' });
+    enrollment = spawn('ssh', args(29482, `${binaryDir}/komari-agent login --legacy --endpoint ${agentURL}`), { stdio: 'ignore' });
     const done = new Promise(resolve => enrollment.once('exit', resolve));
     const admin = '/komari.enrollment.v1.EnrollmentAdminService/';
     let candidate;

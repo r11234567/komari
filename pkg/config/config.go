@@ -53,6 +53,9 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 	if isRetiredKey(key) {
 		return t, fmt.Errorf("setting %q is retired", key)
 	}
+	if db == nil {
+		return t, gorm.ErrRecordNotFound
+	}
 	var item ConfigItem
 
 	err := db.First(&item, "key = ?", key).Error

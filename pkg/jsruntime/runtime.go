@@ -91,6 +91,7 @@ type Options struct {
 	// client connections to loopback, private (RFC1918/ULA/CGNAT), link-local,
 	// NAT64, and non-global-unicast addresses. The default (false) blocks them.
 	AllowPrivateNet bool
+	PrivateTargets  netmodule.PrivateTargets
 	// AllowAllFileAccess allows require and fs paths to escape BaseDir. The
 	// default confines both module and filesystem access to BaseDir.
 	AllowAllFileAccess bool
@@ -160,10 +161,11 @@ func New(script string, options Options) (*Runtime, error) {
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
+	blockPrivateNet := !options.AllowPrivateNet || options.PrivateTargets != nil
 	if options.OutboundDial != nil {
 		client = withBrokeredHTTPDial(client, options.OutboundDial)
-	} else if !options.AllowPrivateNet {
-		client = cloneClientWithPrivateNetBlock(client)
+	} else if blockPrivateNet {
+		client = cloneClientWithPrivateNetBlock(client, options.PrivateTargets)
 	}
 
 	baseDir, err := resolveBaseDir(options.BaseDir)
@@ -252,7 +254,8 @@ func New(script string, options Options) (*Runtime, error) {
 			runtime.consoleMod.WriteError(vm, values, false)
 		})
 		runtime.childProcessModule = childprocess.New(host, filesystem, options.AllowExec, maxChildOutputBytes)
-		runtime.netModule = netmodule.New(host, options.AllowListen, !options.AllowPrivateNet, options.OutboundDial)
+		runtime.netModule = netmodule.New(host, options.AllowListen, blockPrivateNet, options.OutboundDial)
+		runtime.netModule.PrivateTargets = options.PrivateTargets
 		runtime.tlsModule = tlsmodule.New(host, runtime.netModule)
 		runtime.httpModule = httpmodule.New(host, options.AllowListen, maxHTTPBodyBytes)
 		runtime.cryptoModule = cryptomodule.New(host)
@@ -635,7 +638,7 @@ func truthyResult(name string, v moe.Value) error {
 	return fmt.Errorf("%s returned false", name)
 }
 
-func cloneClientWithPrivateNetBlock(base *http.Client) *http.Client {
+func cloneClientWithPrivateNetBlock(base *http.Client, targets netmodule.PrivateTargets) *http.Client {
 	cloned := *base
 	var transport *http.Transport
 	switch existing := base.Transport.(type) {
@@ -652,12 +655,15 @@ func cloneClientWithPrivateNetBlock(base *http.Client) *http.Client {
 		// when callers explicitly supplied one; otherwise replace with a guarded transport.
 		return &cloned
 	}
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   netmodule.RejectPrivateAddress,
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: targets.Control(host)}
+		return dialer.DialContext(ctx, network, address)
 	}
-	transport.DialContext = dialer.DialContext
+	transport.DialTLS = nil
 	transport.DialTLSContext = nil
 	// Clear ambient HTTP_PROXY so requests cannot tunnel to private targets via a local proxy.
 	transport.Proxy = nil

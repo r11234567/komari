@@ -171,7 +171,7 @@ async function run() {
   assert(state.cookies.some(cookie => cookie.name === '__Host-komari_bind' && cookie.secure && cookie.httpOnly && cookie.sameSite === 'Strict'));
   const log = fs.openSync(path.join(root, 'entry-agent-private.log'), 'w', 0o600);
   try {
-    login = spawn('/usr/lib/komari/komari-e2e/komari-agent', ['login', '--endpoint', base, '--credentials-file', credentialsPath], {
+    login = spawn('/usr/lib/komari/komari-e2e/komari-agent', ['login', '--legacy', '--endpoint', base, '--credentials-file', credentialsPath], {
       stdio: ['ignore', log, log],
     });
   } finally {

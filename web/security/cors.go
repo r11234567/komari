@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 )
 
 // CorsController 保存 CORS 中间件的可热更新状态。
@@ -166,6 +167,10 @@ func (ctrl *CorsController) Middleware() gin.HandlerFunc {
 		}
 
 		if (origin != "" || len(c.Request.Header.Values("Origin")) != 0) && allowOrigin == "" {
+			if requestmeta.UntrustedHTTPSProxy(c.Request.Context()) != "" {
+				AbortRequest(c, http.StatusForbidden, "HTTPS forwarding came from an untrusted proxy. Configure the direct proxy IP in Settings → Network access or in the server startup configuration")
+				return
+			}
 			AbortRequest(c, http.StatusForbidden, "request origin is not allowed")
 			return
 		}

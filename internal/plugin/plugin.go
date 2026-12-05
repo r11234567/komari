@@ -34,11 +34,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/datadir"
+	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/corn"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
+	netmodule "github.com/komari-monitor/komari/pkg/jsruntime/net"
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/connection"
+	"gorm.io/gorm"
 )
 
 // DataDir is the on-disk root for installed plugins, mirroring the theme
@@ -234,6 +237,22 @@ func List() []Info {
 	return global.list()
 }
 
+// WithDisabled holds the package lifecycle lock through the settings write.
+func WithDisabled(short string, save func() error) error {
+	if global.worker {
+		return errors.New("manage private network grants in the plugin's settings")
+	}
+	packageMu.Lock()
+	defer packageMu.Unlock()
+	if _, err := readManifest(short); err != nil {
+		return fmt.Errorf("select an installed plugin: %w", err)
+	}
+	if global.stateStore().get(short).Enabled || global.instanceFor(short) != nil {
+		return errors.New("disable the plugin before changing its network permissions")
+	}
+	return save()
+}
+
 // GetLogs returns the bounded log buffer of one plugin.
 func GetLogs(short string) string {
 	return global.getLogs(short)
@@ -404,11 +423,26 @@ func (m *Manager) load(short string) error {
 		return nil
 	}
 
+	privateTargetsByPlugin, err := config.GetAs[map[string]string](config.PluginPrivateTargetsKey)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		m.dropInstance(short, inst)
+		return err
+	}
+	var privateTargets netmodule.PrivateTargets
+	if raw, ok := privateTargetsByPlugin[short]; ok {
+		parsed, err := netmodule.ParsePrivateTargets(raw)
+		if err != nil {
+			m.dropInstance(short, inst)
+			return err
+		}
+		privateTargets = parsed
+	}
 	opts := jsruntime.Options{
 		BaseDir:             dir,
 		StorageDir:          storageDir,
 		NodeJS:              info.Permissions.Node,
 		AllowPrivateNet:     strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true"),
+		PrivateTargets:      privateTargets,
 		MaxHTTPBodyBytes:    info.Permissions.MaxHTTPBodyBytes,
 		MaxChildOutputBytes: info.Permissions.MaxChildOutputBytes,
 		Timeout:             time.Duration(info.Permissions.TimeoutSeconds) * time.Second,

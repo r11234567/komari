@@ -19,10 +19,17 @@ var (
 	DatabaseType string // 数据库类型：sqlite
 	DatabaseFile string // SQLite数据库文件路径
 
-	Listen       string
-	PanelListen  string
-	PanelOrigin  string
-	PublicOrigin string
+	Listen                           string
+	PanelListen                      string
+	PanelOrigin                      string
+	PublicOrigin                     string
+	AllowSharedOriginThemes          bool
+	LegacyRemoteCompat               bool
+	DiagnosticArchive                string
+	DiagnosticNodes                  []string
+	DiagnosticReceiptKey             string
+	DiagnosticLegacySigningKey       string
+	DiagnosticLegacyReceiptPublicKey string
 )
 
 func firstNonEmptyTrimmed(values ...string) string {
@@ -48,7 +55,11 @@ func SplitPanelEnabled() bool {
 // SharedOriginThemesEnabled is an operator opt-in to running installed themes
 // with the browser privileges of the management origin.
 func SharedOriginThemesEnabled() bool {
-	return !SplitPanelEnabled() && strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_ALLOW_SHARED_ORIGIN_THEMES")), "true")
+	return !SplitPanelEnabled() && (AllowSharedOriginThemes || strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_ALLOW_SHARED_ORIGIN_THEMES")), "true"))
+}
+
+func LegacyRemoteEnabled() bool {
+	return LegacyRemoteCompat || strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_LEGACY_REMOTE_COMPAT")), "true")
 }
 
 // ControlListenAddr returns the listener address where management and setup

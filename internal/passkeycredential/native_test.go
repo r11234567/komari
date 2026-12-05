@@ -379,7 +379,7 @@ func TestNativeAccountFirstLoginUniformitySecurityAndRateLimits(t *testing.T) {
 	if uid, err := CompleteLoginWithIP(ctx, "198.51.100.250", accountToken, proof); err != nil || uid != userA.UUID {
 		t.Fatalf("finish with begin budgets saturated: uid=%q err=%v", uid, err)
 	}
-	regOpt, regTok, err := BeginRegistration(ctx, credential.Binding{UserID: userA.UUID, SessionDigest: "s", SecurityVersion: "v"}, "Backup Key")
+	regOpt, regTok, err := BeginRegistration(ctx, credential.Binding{UserID: userA.UUID, SessionDigest: "s", SecurityVersion: "v"}, "Backup Key", false)
 	if err != nil || regTok == "" || regOpt == nil {
 		t.Fatalf("registration was starved by full login pool: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestNativeRegistrationDeleteRevocationAndImportConstraints(t *testing.T) {
 	binding := credential.Binding{UserID: user.UUID, SessionDigest: "sess-1", SecurityVersion: "ver-1"}
 
 	// Registration exposes username (not raw UUID) in WebAuthn display fields.
-	rawOpt, regTok, err := BeginRegistration(ctx, binding, "YubiKey 5")
+	rawOpt, regTok, err := BeginRegistration(ctx, binding, "YubiKey 5", false)
 	if err != nil {
 		t.Fatal(err)
 	}
