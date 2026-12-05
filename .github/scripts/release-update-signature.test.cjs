@@ -13,13 +13,20 @@ test('stable update rejects missing or mismatched keys and verifies the signed b
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const key = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
   const trusted = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64');
-  const env = { ...process.env, VERSION: '2.4.8', VERSION_HASH: 'abcdef0', REQUIRE_UPDATE_SIGNATURE: '1',
+  const env = { ...process.env, GITHUB_REPOSITORY: 'example/komari', VERSION: '2.4.8', VERSION_HASH: 'abcdef0', REQUIRE_UPDATE_SIGNATURE: '1',
     KOMARI_UPDATE_SIGNING_KEY: key, KOMARI_UPDATE_SIGNING_PUBLIC_KEY: trusted };
   const run = (args, overrides = {}) => spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8', env: { ...env, ...overrides },
   });
   assert.match(run(['--check-key'], { KOMARI_UPDATE_SIGNING_KEY: '' }).stderr, /requires KOMARI_UPDATE_SIGNING_KEY/);
   assert.match(run(['--check-key'], { KOMARI_UPDATE_SIGNING_PUBLIC_KEY: 'wrong' }).stderr, /to match/);
+  const official = { GITHUB_REPOSITORY: 'r11234567/komari' };
+  const rejectedOverride = run(['--check-key'], official);
+  assert.equal(rejectedOverride.status, 1);
+  assert.match(rejectedOverride.stderr, /must match the public key embedded in Komari/);
+  const rejectedSigner = run(['--check-key'], { ...official, KOMARI_UPDATE_SIGNING_PUBLIC_KEY: '' });
+  assert.equal(rejectedSigner.status, 1);
+  assert.match(rejectedSigner.stderr, /requires the independently trusted KOMARI_UPDATE_SIGNING_PUBLIC_KEY to match/);
   const file = join(dir, 'komari-linux-amd64');
   writeFileSync(file, 'verified binary');
   const generate = run([dir]);
