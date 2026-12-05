@@ -21,6 +21,10 @@
 
 将 JavaScript 代码打包为单一入口。宿主验证入口 SHA-256 后加载。运行期从内置模块取任务接口。
 
+清单中的 `cpuSteal.sample` 等价于 `cpuSteal.sample@1`。声明其他任务版本时使用
+`任务名@版本号`，同时在 `agentJobs.create()` 传入对应的 `version`。面板和
+Agent 按任务名及版本检查能力和审批。
+
 ```js
 const { agentJobs } = require("@komari/plugin-sdk");
 

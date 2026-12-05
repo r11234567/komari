@@ -44,7 +44,7 @@ func decodeLegacyIPQA(command string) (legacyTaskInput, bool) {
 		request.Operation = &pluginjobv1.IpqaArchiveRequest_Read{Read: &pluginjobv1.IpqaArchiveSelection{Files: files}}
 	default:
 		window := legacyIPQAAlertHeader.FindStringSubmatch(command)
-		if len(window) != 3 || !strings.HasSuffix(command, "    ' \"$ALERT_LOG\"\n") {
+		if len(window) != 3 || !strings.HasSuffix(strings.TrimRight(command, " \t\n"), `' "$ALERT_LOG"`) {
 			return legacyTaskInput{}, false
 		}
 		start, _ := strconv.ParseInt(window[1], 10, 64)
@@ -57,6 +57,9 @@ func decodeLegacyIPQA(command string) (legacyTaskInput, bool) {
 
 func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
 	lines := strings.Split(body, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
 	if lines[len(lines)-1] != `echo "__IPQA_BATCH_END__"` || (len(lines)-1)%5 != 0 ||
 		len(lines) < 6 || (len(lines)-1)/5 > pluginjob.MaxIPQAArchiveSelection {
 		return nil, false
@@ -68,9 +71,9 @@ func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
 			return nil, false
 		}
 		path := `"$IPQA_DIR/data/v` + match[1] + "/" + match[2] + `"`
-		if lines[i+1] != `  echo "__IPQA_FILE_BEGIN__|v`+match[1]+"|"+match[2]+`"` ||
-			lines[i+2] != "  base64 "+path+" 2>/dev/null || openssl base64 -in "+path+" 2>/dev/null" ||
-			lines[i+3] != `  echo "__IPQA_FILE_END__"` || lines[i+4] != "fi" {
+		if lines[i+1] != `echo "__IPQA_FILE_BEGIN__|v`+match[1]+"|"+match[2]+`"` ||
+			lines[i+2] != "base64 "+path+" 2>/dev/null || openssl base64 -in "+path+" 2>/dev/null" ||
+			lines[i+3] != `echo "__IPQA_FILE_END__"` || lines[i+4] != "fi" {
 			return nil, false
 		}
 		family := uint32(4)

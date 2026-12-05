@@ -69,13 +69,22 @@ try {
         headers: { Authorization: "Bearer iframe-only", "X-Extra": "do not forward" },
       });
       const response = await fetch(request);
+      const route = await fetch(new URL("/bridge-item/node-17", location.href));
+      const rpc = await fetch(new Request(new URL("/api/rpc2", location.href), {
+        method: "POST", body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "plugin:route-fixture:echo", params: { hello: "world" },
+        }),
+      }));
       return {
         status: response.status,
         contentType: response.headers.get("Content-Type"),
         bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
+        route: await route.text(),
+        rpc: await rpc.json(),
       };
     });
-    assert.deepEqual(result, { status: 200, contentType: "application/octet-stream", bytes: [0, 255, 254, 128, 65] });
+    assert.deepEqual(result, { status: 200, contentType: "application/octet-stream", bytes: [0, 255, 254, 128, 65],
+      route: "node-17", rpc: { jsonrpc: "2.0", id: 1, result: { hello: "world" } } });
     console.log("PASS: cross-origin sandbox bridge preserved request and response bytes");
     await page.close();
   } else {

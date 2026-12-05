@@ -36,13 +36,27 @@ func bindLegacyPresence(inst *Instance, kind hookKind, handler pluginEventCallba
 			case <-inst.ctx.Done():
 				return
 			case event := <-events:
+				// Drain the current burst with a single visibility query.
+				batch := []string{event.UUID}
+				for range min(len(events), 63) {
+					batch = append(batch, (<-events).UUID)
+				}
 				if inst.ctx.Err() != nil || !inst.legacyMonitoringAllowed() {
 					continue
 				}
-				var visible int64
+				var ids []string
 				db := dbcore.GetDBInstance().WithContext(inst.ctx)
-				if err := db.Model(&models.Client{}).Where("uuid = ? AND hidden = ?", event.UUID, false).Count(&visible).Error; err == nil && visible == 1 {
-					handler.Post(inst.ctx, []any{map[string]any{"clientUuid": event.UUID, "connId": 1}})
+				if err := db.Model(&models.Client{}).Where("uuid IN ? AND hidden = ?", batch, false).Pluck("uuid", &ids).Error; err != nil {
+					continue
+				}
+				visible := make(map[string]bool, len(ids))
+				for _, id := range ids {
+					visible[id] = true
+				}
+				for _, id := range batch {
+					if visible[id] && inst.ctx.Err() == nil && inst.legacyMonitoringAllowed() {
+						handler.Post(inst.ctx, []any{map[string]any{"clientUuid": id, "connId": 1}})
+					}
 				}
 			}
 		}

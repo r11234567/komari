@@ -113,6 +113,7 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 		"script.js": `
 			const server = require("server");
 			function load() {
+				server.registerRPC("plugin:route-fixture:echo", params => params);
 				server.route("GET", "/bridge-item/:id", (req, res) => res.end(req.params.id));
 				server.route("GET", "/bridge-files/*path", (req, res) => res.end(req.params.path));
 				server.route("GET", "/original-route", (req, res) => {

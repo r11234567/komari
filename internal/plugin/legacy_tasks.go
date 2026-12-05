@@ -167,7 +167,7 @@ func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
 	if ext := filepath.Ext(module); ext == ".js" || ext == ".cjs" {
 		return []string{module}
 	}
-	return []string{module + ".js", module + ".cjs", filepath.Join(module, "index.js"), filepath.Join(module, "index.cjs")}
+	return []string{module + ".js", filepath.Join(module, "index.js")}
 }
 
 func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -219,6 +219,7 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 
 func decodeLegacyTask(command string) (legacyTaskAdapter, legacyTaskInput, bool) {
 	if len(command) <= 8<<10 {
+		command = strings.ReplaceAll(command, "\r\n", "\n")
 		for _, adapter := range legacyTaskAdapters {
 			if operation, ok := adapter.decode(command); ok {
 				return adapter, operation, true

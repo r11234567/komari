@@ -25,6 +25,18 @@ var legacyMediaArgsLine = regexp.MustCompile(`(?m)^set -- -region ([0-9]{1,2}(?:
 var legacyMediaConcurrency = regexp.MustCompile(`(?m)^CONC="(0|[1-9][0-9]{0,2})"$`)
 
 func decodeLegacyMediaTask(command string) (legacyTaskInput, bool) {
+	command = strings.TrimRight(command, " \t\n")
+	lines := strings.Split(command, "\n")
+	// These are compatibility signatures. Trimming indentation and ignoring
+	// whole-line comments here cannot change any executed command.
+	normalized := lines[:0]
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			normalized = append(normalized, line)
+		}
+	}
+	command = strings.Join(normalized, "\n")
 	runs := legacyMediaRunLine.FindAllStringSubmatch(command, 2)
 	if len(runs) != 1 {
 		return legacyTaskInput{}, false

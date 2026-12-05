@@ -24,6 +24,7 @@ func TestLegacyDetailedTaskKeepsTheTypedFailureCode(t *testing.T) {
 	require.Equal(t, 1, result["exit_code"])
 	require.Equal(t, "LOCAL_APPROVAL_REQUIRED", result["error_code"])
 	require.Equal(t, "Plugin probe denied (LOCAL_APPROVAL_REQUIRED)", result["error"])
+	require.Equal(t, result["error"], result["result"])
 	require.Equal(t, "", pluginJobErrorCode(pluginjobv1.JobError(999)))
 }
 
