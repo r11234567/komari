@@ -255,11 +255,12 @@ func forwardedOrigin(r *http.Request, scheme, host string) (string, error) {
 
 type metadataKey struct{}
 type metadata struct {
-	origin         string
-	err            error
-	clientIP       string
-	forwardedHTTPS bool
-	publicOrigin   string
+	origin             string
+	err                error
+	clientIP           string
+	forwardedHTTPS     bool
+	publicOrigin       string
+	untrustedHTTPSPeer string
 }
 
 // BindRequest does no authorization: health/install/upgrade listeners keep
@@ -297,7 +298,16 @@ func (p *Policy) resolve(r *http.Request) *metadata {
 	if forwarded {
 		origin, err = forwardedOrigin(r, scheme, r.Host)
 	}
-	return &metadata{origin: origin, err: err, clientIP: p.clientIP(r), forwardedHTTPS: forwarded && err == nil && strings.HasPrefix(origin, "https://"), publicOrigin: p.publicOrigin}
+	m := &metadata{origin: origin, err: err, clientIP: p.clientIP(r), forwardedHTTPS: forwarded && err == nil && strings.HasPrefix(origin, "https://"), publicOrigin: p.publicOrigin}
+	// The untrusted header is used only to explain a failed HTTPS setup.
+	// It never contributes to the resolved origin or client address.
+	if !forwarded && r.TLS == nil {
+		peer := peerAddress(r)
+		if reported, _ := forwardedOrigin(r, scheme, r.Host); peer.IsValid() && strings.HasPrefix(reported, "https://") {
+			m.untrustedHTTPSPeer = peer.String()
+		}
+	}
+	return m
 }
 
 var environmentPolicy struct {
@@ -307,10 +317,30 @@ var environmentPolicy struct {
 	err             error
 }
 
+// TrustedProxyOverride is set by the server command before building listeners.
+var TrustedProxyOverride string
+
+// StoredTrustedProxies is assigned before the application builds its listeners.
+var StoredTrustedProxies string
+
+func TrustedProxiesOverridden() bool {
+	return strings.TrimSpace(TrustedProxyOverride) != "" || strings.TrimSpace(os.Getenv(TrustedProxyEnv)) != ""
+}
+
+func ConfiguredTrustedProxies() string {
+	if value := strings.TrimSpace(TrustedProxyOverride); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(os.Getenv(TrustedProxyEnv)); value != "" {
+		return value
+	}
+	return StoredTrustedProxies
+}
+
 // Listeners bind at startup; this cached fallback supports standalone raw
 // handlers without parsing the proxy CIDRs again for every metadata accessor.
 func FromEnvironment() (*Policy, error) {
-	proxies, public := os.Getenv(TrustedProxyEnv), os.Getenv(PublicOriginEnv)
+	proxies, public := ConfiguredTrustedProxies(), os.Getenv(PublicOriginEnv)
 	environmentPolicy.Lock()
 	defer environmentPolicy.Unlock()
 	if environmentPolicy.policy == nil || proxies != environmentPolicy.proxies || public != environmentPolicy.public {
@@ -333,7 +363,20 @@ func forRequest(r *http.Request) *metadata {
 
 func ClientIP(r *http.Request) string        { return forRequest(r).clientIP }
 func Origin(r *http.Request) (string, error) { m := forRequest(r); return m.origin, m.err }
-func ForwardedHTTPS(r *http.Request) bool    { return r != nil && forRequest(r).forwardedHTTPS }
+func OriginFromContext(ctx context.Context) (string, error) {
+	if m, ok := ctx.Value(metadataKey{}).(*metadata); ok {
+		return m.origin, m.err
+	}
+	return "", errors.New("request origin is unavailable")
+}
+func UntrustedHTTPSProxy(ctx context.Context) string {
+	if m, ok := ctx.Value(metadataKey{}).(*metadata); ok {
+		return m.untrustedHTTPSPeer
+	}
+	return ""
+}
+
+func ForwardedHTTPS(r *http.Request) bool { return r != nil && forRequest(r).forwardedHTTPS }
 
 // PublicURL generates links; it does not accept or reject incoming hosts.
 // Configuration wins; existing script-domain settings and direct access work.

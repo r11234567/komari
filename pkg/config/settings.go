@@ -37,6 +37,9 @@ type Settings struct {
 	DisablePasswordLogin  bool   `json:"disable_password_login" default:"false"`
 	CloudflareTunnelToken string `json:"cloudflare_tunnel_token" default:""`
 	AgentCloudflareProxy  bool   `json:"agent_cloudflare_proxy" default:"false"`
+	AgentHTTPSOrigin      string `json:"agent_https_origin"`
+	AgentLegacyTransport  bool   `json:"agent_legacy_transport"`
+	PasskeyAllowSynced    bool   `json:"passkey_allow_synced"`
 	HTTPSEnabled          bool   `json:"https_enabled" default:"false"`
 	HTTPSListen           string `json:"https_listen" default:":35938"`
 	HTTPSRedirectHTTP     bool   `json:"https_redirect_http" default:"false"`
@@ -81,23 +84,31 @@ const (
 	SSRFProtectionEnabledKey  = "ssrf_protection_enabled"
 	// LowResourceModeKey is retained only to normalize databases created by
 	// releases that exposed the removed low-resource mode.
-	LowResourceModeKey       = "low_resource_mode"
-	EulaAcceptedKey          = "eula_accepted"
-	BaseScriptsURLKey        = "base_scripts_url"
-	GeoIpEnabledKey          = "geo_ip_enabled"
-	GeoIpProviderKey         = "geo_ip_provider"
-	OAuthEnabledKey          = "o_auth_enabled"
-	OAuthProviderKey         = "o_auth_provider"
-	DisablePasswordLoginKey  = "disable_password_login"
-	CloudflareTunnelTokenKey = "cloudflare_tunnel_token"
-	AgentCloudflareProxyKey  = "agent_cloudflare_proxy"
-	HTTPSEnabledKey          = "https_enabled"
-	HTTPSListenKey           = "https_listen"
-	HTTPSRedirectHTTPKey     = "https_redirect_http"
-	HTTPSCertificatePathKey  = "https_certificate_path"
-	HTTPSPrivateKeyPathKey   = "https_private_key_path"
-	CustomHeadKey            = "custom_head"
-	CustomBodyKey            = "custom_body"
+	LowResourceModeKey        = "low_resource_mode"
+	EulaAcceptedKey           = "eula_accepted"
+	BaseScriptsURLKey         = "base_scripts_url"
+	GeoIpEnabledKey           = "geo_ip_enabled"
+	GeoIpProviderKey          = "geo_ip_provider"
+	OAuthEnabledKey           = "o_auth_enabled"
+	OAuthProviderKey          = "o_auth_provider"
+	DisablePasswordLoginKey   = "disable_password_login"
+	CloudflareTunnelTokenKey  = "cloudflare_tunnel_token"
+	AgentCloudflareProxyKey   = "agent_cloudflare_proxy"
+	PluginPrivateTargetsKey   = "plugin_private_targets"
+	SharedOriginThemesKey     = "shared_origin_themes_enabled"
+	JSSenderPrivateTargetsKey = "js_sender_private_targets"
+	AgentHTTPSOriginKey       = "agent_https_origin"
+	TrustedProxyPeersKey      = "trusted_proxy_peers"
+	AgentLegacyTransportKey   = "agent_legacy_transport"
+	PasskeyAllowSyncedKey     = "passkey_allow_synced"
+	PasskeySetupKey           = "passkey_setup"
+	HTTPSEnabledKey           = "https_enabled"
+	HTTPSListenKey            = "https_listen"
+	HTTPSRedirectHTTPKey      = "https_redirect_http"
+	HTTPSCertificatePathKey   = "https_certificate_path"
+	HTTPSPrivateKeyPathKey    = "https_private_key_path"
+	CustomHeadKey             = "custom_head"
+	CustomBodyKey             = "custom_body"
 
 	NotificationRoutesKey         = "notification_routes"
 	NotificationRoutesMigratedKey = "notification_routes_migrated"

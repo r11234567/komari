@@ -293,8 +293,8 @@ func SetTheme(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
 		return
 	}
-	if themeName != public.DefaultTheme && !flags.SplitPanelEnabled() && !flags.SharedOriginThemesEnabled() {
-		api.RespondError(c, http.StatusConflict, "Installed themes require KOMARI_ALLOW_SHARED_ORIGIN_THEMES=true or a separate public origin")
+	if themeName != public.DefaultTheme && !flags.SplitPanelEnabled() && !public.SharedOriginThemesEnabled() {
+		api.RespondError(c, http.StatusConflict, "To use installed themes on this address, enable shared-origin themes in Settings → Theme.")
 		return
 	}
 	themeMutationMu.Lock()

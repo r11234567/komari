@@ -9,6 +9,12 @@ const directory = verifyOnly ? verifyDirectory : argument;
 const { VERSION: version, VERSION_HASH: versionHash } = process.env;
 const encodedKey = process.env.KOMARI_UPDATE_SIGNING_KEY?.trim();
 const requireSignature = process.env.REQUIRE_UPDATE_SIGNATURE === "1";
+const builtInKey = (await readFile(new URL("../../pkg/selfupdate/publisher-key.txt", import.meta.url), "utf8")).trim();
+const override = process.env.KOMARI_UPDATE_SIGNING_PUBLIC_KEY?.trim();
+if (process.env.GITHUB_REPOSITORY?.toLowerCase() === "r11234567/komari" && override && override !== builtInKey) {
+  throw new Error("The official release key must match the public key embedded in Komari.");
+}
+const trustedKey = override || builtInKey;
 let key;
 if (!verifyOnly && encodedKey) {
   const der = Buffer.from(encodedKey, "base64");
@@ -22,9 +28,8 @@ if (!verifyOnly && encodedKey) {
 }
 if (requireSignature && !verifyOnly) {
   if (!key) throw new Error("Stable publication requires KOMARI_UPDATE_SIGNING_KEY.");
-  const expected = process.env.KOMARI_UPDATE_SIGNING_PUBLIC_KEY?.trim();
   const actual = createPublicKey(key).export({ format: "jwk" }).x;
-  if (!expected || Buffer.from(actual, "base64url").toString("base64") !== expected) {
+  if (Buffer.from(actual, "base64url").toString("base64") !== trustedKey) {
     throw new Error("Stable publication requires the independently trusted KOMARI_UPDATE_SIGNING_PUBLIC_KEY to match.");
   }
 }
@@ -57,7 +62,7 @@ const content = Buffer.from(JSON.stringify({
   schema: 1, version, version_hash: versionHash, assets,
 }, null, 2) + "\n");
 if (verifyOnly) {
-  const publicKey = Buffer.from(process.env.KOMARI_UPDATE_SIGNING_PUBLIC_KEY?.trim() ?? "", "base64");
+  const publicKey = Buffer.from(trustedKey, "base64");
   if (publicKey.length !== 32) throw new Error("Missing raw Ed25519 update public key.");
   const trusted = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKey.toString("base64url") }, format: "jwk" });
   const actual = await readFile(join(directory, "komari-update.json"));

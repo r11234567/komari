@@ -28,6 +28,7 @@ type Module struct {
 	runtime         *bridge.Runtime
 	allowListen     bool
 	blockPrivateNet bool
+	PrivateTargets  PrivateTargets
 	sockets         sync.Map
 }
 type socketState struct {
@@ -82,7 +83,7 @@ func RejectPrivateAddress(_, address string, _ syscall.RawConn) error {
 func (m *Module) DialContext(ctx context.Context, host string, port int) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: m.runtime.Timeout()}
 	if m.blockPrivateNet {
-		dialer.Control = RejectPrivateAddress
+		dialer.Control = m.PrivateTargets.Control(host)
 	}
 	return dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 }

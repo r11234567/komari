@@ -267,7 +267,7 @@ test('real HTTPS panel and installed Agent: authorization, workspace and files',
       const log = fs.openSync(path.join(artifacts, 'enrollment.log'), 'w', 0o600);
       const loginCommand = process.env.KOMARI_E2E_LOCAL === '1' ? 'sudo' : '/usr/lib/komari/komari-e2e/komari-agent';
       const loginPrefix = process.env.KOMARI_E2E_LOCAL === '1' ? ['-u', serviceUser, '/usr/lib/komari/komari-e2e/komari-agent'] : [];
-      const login = spawn(loginCommand, [...loginPrefix, 'login', '--endpoint', base], { stdio: ['ignore', log, log] });
+      const login = spawn(loginCommand, [...loginPrefix, 'login', '--legacy', '--endpoint', base], { stdio: ['ignore', log, log] });
       fs.closeSync(log);
       fs.writeFileSync(path.join(root, 'login.pid'), String(login.pid));
       let pending;

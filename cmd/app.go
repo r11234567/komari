@@ -30,6 +30,7 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/database/trafficledger"
+	"github.com/komari-monitor/komari/internal/agentsetup"
 	"github.com/komari-monitor/komari/internal/diagnostics"
 	"github.com/komari-monitor/komari/internal/notifications"
 	"github.com/komari-monitor/komari/internal/plugin"
@@ -38,6 +39,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/historyexport"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/migrations"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/utils/cloudflared"
 	"github.com/komari-monitor/komari/utils/geoip"
@@ -57,7 +59,6 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	storageupdateweb "github.com/komari-monitor/komari/web/storageupdate"
 	upgradeweb "github.com/komari-monitor/komari/web/update"
-	"github.com/r11234567/komari-proto/signatures"
 )
 
 // cleanupFunc 是一个关闭阶段执行的清理函数。
@@ -164,6 +165,11 @@ func (a *App) Bootstrap() error {
 	}
 	a.dbReady = true
 	a.addCleanup("database", dbcore.CloseContext)
+	if proxies, err := config.GetAs[string](config.TrustedProxyPeersKey, ""); err != nil {
+		return fmt.Errorf("load trusted proxy settings: %w", err)
+	} else {
+		requestmeta.StoredTrustedProxies = proxies
+	}
 	if err := os.MkdirAll(datadir.Resolve("./data/theme"), os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
 	}
@@ -177,8 +183,8 @@ func (a *App) Bootstrap() error {
 	if err := enrollment.InitializeLifecycle(context.Background()); err != nil {
 		return fmt.Errorf("initialize credential lifecycle: %w", err)
 	}
-	if _, err := enrollment.ActiveSigningKey(); err != nil {
-		logger.Warnf("server", "failed to initialize active signing key: %v", err)
+	if err := agentsetup.Load(); err != nil {
+		return fmt.Errorf("load Agent transport settings: %w", err)
 	}
 	if err := frontendpublic.EnsureBundledThemes(); err != nil {
 		return fmt.Errorf("failed to initialize public themes: %w", err)
@@ -872,16 +878,9 @@ func (a *App) BuildRouter() error {
 func (a *App) Run() error {
 	var publicHandler http.Handler = a.engine
 	var panelHandler http.Handler = a.panelEngine
-	agentAddr := strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN"))
-	sameOrigin := os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1"
-	if sameOrigin && agentAddr != "" {
-		return errors.New("KOMARI_AGENT_PQ_SAME_ORIGIN and KOMARI_AGENT_PQ_LISTEN are mutually exclusive")
-	}
-	if (sameOrigin || agentAddr != "") && !enrollment.AllowsLegacyAgentPlane() {
-		var remaining int64
-		err := dbcore.GetDBInstance().Model(&models.AgentCredential{}).
-			Where("revoked_at IS NULL AND key_algorithm IN ?", []int32{0, int32(signatures.Ed25519)}).
-			Count(&remaining).Error
+	agentAddr := agentsetup.DedicatedAddress()
+	if !enrollment.AllowsLegacyAgentPlane() {
+		remaining, err := agentsetup.LegacyNodeCount()
 		if err != nil {
 			logger.Warnf("agent-transport", "Could not count unmigrated Agent credentials: %v", err)
 		} else if remaining > 0 {
@@ -909,9 +908,6 @@ func (a *App) Run() error {
 		// Serve the same handlers so session leases, replay state and
 		// one-shot transfers are shared with the management panel.
 		a.agentServer = newAgentTLSServer(agentAddr, connectapi.AgentPlane(agentHandler), cfg)
-		if a.panelEngine != nil {
-			panelHandler = connectapi.WithoutAgentPlane(panelHandler)
-		}
 	}
 	if a.panelEngine != nil {
 		hooks := plugin.WrapHandler(publicHandler)
@@ -924,22 +920,14 @@ func (a *App) Run() error {
 			hooks.ServeHTTP(w, r)
 		})
 	}
-	if a.agentServer != nil {
-		publicHandler = connectapi.WithoutAgentPlane(publicHandler)
+	var agentPlaneErr error
+	if a.panelEngine != nil {
+		panelHandler, agentPlaneErr = connectapi.ConfiguredAgentPlane(a.serverCtx, panelHandler)
+	} else {
+		publicHandler, agentPlaneErr = connectapi.ConfiguredAgentPlane(a.serverCtx, publicHandler)
 	}
-	if sameOrigin {
-		if flags.EffectivePanelOrigin() == "" {
-			return errors.New("set KOMARI_PANEL_ORIGIN for Agent enrollment approval")
-		}
-		var err error
-		if a.panelEngine != nil {
-			panelHandler, err = connectapi.SameOriginAgentPlane(a.serverCtx, a.panelEngine, flags.EffectivePanelOrigin())
-		} else {
-			publicHandler, err = connectapi.SameOriginAgentPlane(a.serverCtx, a.engine, flags.EffectivePanelOrigin())
-		}
-		if err != nil {
-			return fmt.Errorf("post-quantum Agent transport: %w", err)
-		}
+	if agentPlaneErr != nil {
+		return fmt.Errorf("post-quantum Agent transport: %w", agentPlaneErr)
 	}
 	httpsSettings, err := httpsserver.LoadSettings()
 	if err != nil {

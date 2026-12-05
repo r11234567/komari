@@ -12,6 +12,7 @@ import (
 	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/internal/passkeycredential"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
+	"github.com/komari-monitor/komari/web/security"
 	v1 "github.com/r11234567/komari-proto/gen/go/komari/credential/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -95,7 +96,8 @@ func (passkeyService) ListPasskeys(ctx context.Context, r *connect.Request[v1.Li
 	return credentialResponse(res), nil
 }
 func (passkeyService) BeginPasskeyRegistration(ctx context.Context, r *connect.Request[v1.BeginPasskeyRegistrationRequest]) (*connect.Response[v1.BeginPasskeyRegistrationResponse], error) {
-	opt, id, err := credentialgateway.Default.BeginPasskeyRegistration(ctx, r.Msg.DisplayName, r.Msg.GetAuthorizationToken(), r.Msg.GetPassword())
+	request := (&http.Request{Header: r.Header(), Method: http.MethodPost}).WithContext(ctx)
+	opt, id, err := credentialgateway.Default.BeginPasskeyRegistration(ctx, r.Msg.DisplayName, r.Msg.GetAuthorizationToken(), r.Msg.GetPassword(), security.SameOriginBindRequest(request))
 	if err != nil {
 		return nil, credentialConnectError(err)
 	}

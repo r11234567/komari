@@ -18,10 +18,15 @@ import (
 )
 
 func TestUpdateVerificationKeyUsesLocalConfiguration(t *testing.T) {
-	for _, value := range []string{"", "invalid!", base64.StdEncoding.EncodeToString(make([]byte, 31))} {
+	t.Setenv("KOMARI_UPDATE_SIGNING_PUBLIC_KEY", "")
+	builtIn, err := updateVerificationKey()
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(builtIn)) != "91b2e2e20682fe336d8b3c070d32629796b46bb032312378a2f85ee8e42c499a" {
+		t.Fatalf("load the official verification key: %v", err)
+	}
+	for _, value := range []string{"invalid!", base64.StdEncoding.EncodeToString(make([]byte, 31))} {
 		t.Setenv("KOMARI_UPDATE_SIGNING_PUBLIC_KEY", value)
 		if _, err := updateVerificationKey(); err == nil {
-			t.Fatal("accepted a missing or invalid release key")
+			t.Fatal("accepted an invalid release key")
 		}
 	}
 	publicKey, _, err := ed25519.GenerateKey(rand.Reader)

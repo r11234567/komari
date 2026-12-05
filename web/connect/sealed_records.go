@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/internal/credentialaction"
@@ -40,8 +41,12 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 	if err != nil {
 		return nil, err
 	}
-	allowed := strings.FieldsFunc(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_NODES"), func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
-	if node == "" || (node != os.Getenv("KOMARI_PANEL_DIAGNOSTIC_NODE") && !slices.Contains(allowed, node)) {
+	allowed := flags.DiagnosticNodes
+	if allowed == nil {
+		allowed = strings.FieldsFunc(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_NODES"), func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
+		allowed = append(allowed, os.Getenv("KOMARI_PANEL_DIAGNOSTIC_NODE"))
+	}
+	if node == "" || !slices.Contains(allowed, node) {
 		return nil, connectError(connect.CodePermissionDenied, nil)
 	}
 	identity, err := uuid.Parse(node)
@@ -82,17 +87,24 @@ func submitSealedRecord(ctx context.Context, request *connect.Request[wrapperspb
 	return connect.NewResponse(wrapperspb.Bytes(data)), nil
 }
 
+func diagnosticSetting(flag, env string) string {
+	if flag != "" {
+		return flag
+	}
+	return strings.TrimSpace(os.Getenv(env))
+}
+
 func openDiagnosticWriter(version byte) (*diagnosticrecords.Archive, error) {
-	path := os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
+	path := diagnosticSetting(flags.DiagnosticArchive, "KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
 	if version == diagnostics.PostQuantumVersion {
-		key, err := readDiagnosticKey(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY")), mldsa.PrivateKeySize)
+		key, err := readDiagnosticKey(diagnosticSetting(flags.DiagnosticReceiptKey, "KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY"), mldsa.PrivateKeySize)
 		if err != nil {
 			return nil, err
 		}
 		defer clear(key)
 		return diagnosticrecords.OpenV2(path, key, nil)
 	}
-	key, err := diagnosticSigningKey(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY")))
+	key, err := diagnosticSigningKey(diagnosticSetting(flags.DiagnosticLegacySigningKey, "KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY"))
 	if err != nil {
 		return nil, err
 	}
@@ -101,12 +113,12 @@ func openDiagnosticWriter(version byte) (*diagnosticrecords.Archive, error) {
 }
 
 func openDiagnosticArchive() (*diagnosticrecords.Archive, error) {
-	path := os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
-	legacy, err := base64.StdEncoding.DecodeString(strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY")))
+	path := diagnosticSetting(flags.DiagnosticArchive, "KOMARI_PANEL_DIAGNOSTIC_ARCHIVE")
+	legacy, err := base64.StdEncoding.DecodeString(diagnosticSetting(flags.DiagnosticLegacyReceiptPublicKey, "KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY"))
 	if err != nil {
 		return nil, err
 	}
-	legacyPath := strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY"))
+	legacyPath := diagnosticSetting(flags.DiagnosticLegacySigningKey, "KOMARI_PANEL_DIAGNOSTIC_SIGNING_KEY")
 	if legacyPath != "" && len(legacy) == 0 {
 		legacyKey, err := diagnosticSigningKey(legacyPath)
 		if err != nil {
@@ -119,7 +131,7 @@ func openDiagnosticArchive() (*diagnosticrecords.Archive, error) {
 		}
 	}
 	var pqPublic []byte
-	if pqPath := strings.TrimSpace(os.Getenv("KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY")); pqPath != "" {
+	if pqPath := diagnosticSetting(flags.DiagnosticReceiptKey, "KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY"); pqPath != "" {
 		key, err := readDiagnosticKey(pqPath, mldsa.PrivateKeySize)
 		if err != nil {
 			return nil, err
@@ -146,7 +158,7 @@ func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesV
 	if err := requireDiagnosticAdmin(ctx); err != nil {
 		return nil, err
 	}
-	if os.Getenv("KOMARI_PANEL_DIAGNOSTIC_ARCHIVE") == "" {
+	if diagnosticSetting(flags.DiagnosticArchive, "KOMARI_PANEL_DIAGNOSTIC_ARCHIVE") == "" {
 		return diagnosticReply([]byte("[]")), nil
 	}
 	archive, err := openDiagnosticArchive()

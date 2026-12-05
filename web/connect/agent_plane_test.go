@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -61,6 +62,27 @@ func TestSameOriginPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	testPostQuantumEnrollmentTransportBoundary(t, true)
 }
 
+func TestSameOriginFingerprintBehindReverseProxy(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	server, _ := newPQBoundaryServer(t, handler, true)
+	key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+	require.NoError(t, err)
+	clear(key.PrivateKey)
+	fingerprint := sha256.Sum256(key.PublicKey)
+	pin, err := agenttransport.FetchPanelKey(t.Context(), server.Client(), server.URL, hex.EncodeToString(fingerprint[:]), nil)
+	require.NoError(t, err)
+	client, err := agenttransport.NewSameOriginClientWithKey(server.Client(), server.URL, pin, nil)
+	require.NoError(t, err)
+	reply, err := client.Get(server.URL + "/ping")
+	require.NoError(t, err)
+	defer reply.Body.Close()
+	_, err = io.Copy(io.Discard, reply.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, reply.StatusCode)
+	fingerprint[0] ^= 1
+	_, err = agenttransport.FetchPanelKey(t.Context(), server.Client(), server.URL, hex.EncodeToString(fingerprint[:]), nil)
+	require.Error(t, err)
+}
 func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
 	t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })

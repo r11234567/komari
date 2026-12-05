@@ -74,7 +74,7 @@ func TestIndependentPasskeyVerification(t *testing.T) {
 	if err := verify(ctx, proof); err != nil {
 		t.Fatal("independent valid signature failed", err)
 	}
-	account, err := loadAccount(ctx, user.UUID, snapshot.Records, false)
+	account, err := loadAccount(ctx, user.UUID, snapshot.Records, false, true)
 	if err != nil || len(account.records) != 1 || account.records[0].Authenticator.SignCount != 2 {
 		t.Fatal("trusted high-water mark missing", err)
 	}

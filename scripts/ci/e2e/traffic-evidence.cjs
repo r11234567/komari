@@ -151,7 +151,7 @@ async function main() {
     const ticket = await jsonPost(session.request, '/api/bind/ticket');
     assert(ticket.data.expires_in > 0);
     fs.mkdirSync(agentState, { mode: 0o700 });
-    login = startAgent('enroll', ['login', '--endpoint', base, '--credentials-file', credentials], 'traffic-enrollment.log');
+    login = startAgent('enroll', ['login', '--legacy', '--endpoint', base, '--credentials-file', credentials], 'traffic-enrollment.log');
     const enrollment = '/komari.enrollment.v1.EnrollmentAdminService/';
     const candidates = await until('actual Agent enrollment', 60, async () => {
       assert.equal(login.child.exitCode, null, 'Agent exited before enrollment approval');

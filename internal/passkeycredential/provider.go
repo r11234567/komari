@@ -11,7 +11,6 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
@@ -86,7 +85,7 @@ func (p Provider) Begin(ctx context.Context, attempt credential.Attempt) (creden
 	if err != nil {
 		return credential.Prompt{}, nil, err
 	}
-	user, err := loadAccount(ctx, attempt.Binding.UserID, s.Records, allowSynced)
+	user, err := loadAccount(ctx, attempt.Binding.UserID, s.Records, allowSynced, p.read != nil)
 	if err != nil || len(user.records) == 0 {
 		return credential.Prompt{}, nil, credential.ErrProviderUnavailable
 	}
@@ -119,7 +118,7 @@ func (p Provider) Begin(ctx context.Context, attempt credential.Attempt) (creden
 		if err != nil || currentOrigin != origin {
 			return credential.ErrProviderUnavailable
 		}
-		latest, err := loadAccount(ctx, user.id, current.Records, allowSynced)
+		latest, err := loadAccount(ctx, user.id, current.Records, allowSynced, p.read != nil)
 		if err != nil {
 			return err
 		}
@@ -133,10 +132,10 @@ func (p Provider) Begin(ctx context.Context, attempt credential.Attempt) (creden
 		}
 		// One signature can produce at most one result even when SQL fails.
 		used = true
-		if err := claimCounter(ctx, latest, *verified); err != nil {
-			return err
+		if p.read != nil {
+			return advanceCounter(dbcore.GetDBInstance().WithContext(ctx), latest, *verified)
 		}
-		return nil
+		return claimCounter(ctx, latest, *verified, rp)
 	}, nil
 }
 
@@ -147,7 +146,7 @@ func keyDigest(id, key []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func loadAccount(ctx context.Context, user string, records []Record, allowSynced bool) (account, error) {
+func loadAccount(ctx context.Context, user string, records []Record, allowSynced, synthetic bool) (account, error) {
 	result := account{id: user}
 	db := dbcore.GetDBInstance().WithContext(ctx)
 	for _, record := range records {
@@ -164,7 +163,7 @@ func loadAccount(ctx context.Context, user string, records []Record, allowSynced
 			continue
 		}
 		row := models.PasskeyCounter{UserUUID: user, KeyDigest: keyDigest(id, key)}
-		if !flags.NativePasskeyConfigured() {
+		if synthetic {
 			if err := db.Omit("User").Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
 				return account{}, credential.ErrProviderUnavailable
 			}
@@ -182,17 +181,10 @@ func loadAccount(ctx context.Context, user string, records []Record, allowSynced
 	return result, nil
 }
 
-func claimCounter(ctx context.Context, user account, verified webauthn.Credential) error {
+func claimCounter(ctx context.Context, user account, verified webauthn.Credential, rp string) error {
 	db := dbcore.GetDBInstance().WithContext(ctx)
-	if !flags.NativePasskeyConfigured() {
-		return advanceCounter(db, user, verified)
-	}
-	config, err := nativePolicy()
-	if err != nil {
-		return err
-	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		result := tx.Model(&models.UserPasskey{}).Where("credential_hash = ? AND user_uuid = ? AND rp_id = ? AND public_key = ?", idDigest(verified.ID), user.id, config["rp_id"], base64.RawURLEncoding.EncodeToString(verified.PublicKey)).Updates(map[string]any{"last_used_at": time.Now().UTC(), "backed_up": verified.Flags.BackupState})
+		result := tx.Model(&models.UserPasskey{}).Where("credential_hash = ? AND user_uuid = ? AND rp_id = ? AND public_key = ?", idDigest(verified.ID), user.id, rp, base64.RawURLEncoding.EncodeToString(verified.PublicKey)).Updates(map[string]any{"last_used_at": time.Now().UTC(), "backed_up": verified.Flags.BackupState})
 		if result.Error != nil {
 			return result.Error
 		}

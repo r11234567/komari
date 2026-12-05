@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -67,15 +69,16 @@ func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) 
 	})
 	dir := t.TempDir()
 	var server *httptest.Server
-	var caFile, pinFile string
+	var caFile, fingerprint string
 	if sameOrigin {
 		server, _ = newPQBoundaryServer(t, router, true)
 		caFile = filepath.Join(dir, "edge.pem")
 		require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
 		key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
 		require.NoError(t, err)
-		pinFile = filepath.Join(dir, "panel.pub")
-		require.NoError(t, os.WriteFile(pinFile, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600))
+		digest := sha256.Sum256(key.PublicKey)
+		fingerprint = hex.EncodeToString(digest[:])
+		clear(key.PrivateKey)
 	} else {
 		server = httptest.NewUnstartedServer(AgentPlane(router))
 		server.TLS, caFile = pqAgentTestCertificate(t)
@@ -103,7 +106,7 @@ func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) 
 		"--runtime-state-file", filepath.Join(dir, "runtime.json"), "--replay-state-file", filepath.Join(dir, "replay.json")}
 	newCommand := func(args ...string) *exec.Cmd {
 		command := exec.CommandContext(ctx, binary, append(append([]string(nil), options...), args...)...)
-		command.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir, "XDG_CONFIG_HOME="+dir, agenttransport.RootFileEnv+"=")
+		command.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir, "XDG_CONFIG_HOME="+dir, agenttransport.RootFileEnv+"=", agenttransport.PinFileEnv+"=")
 		if sameOrigin {
 			command.Env = append(command.Env, "SSL_CERT_FILE="+caFile)
 		}
@@ -112,8 +115,7 @@ func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) 
 	reauth := newCommand("reauth", "--pq-endpoint", server.URL)
 	reauth.Env = append(reauth.Env, agenttransport.RootFileEnv+"="+caFile)
 	if sameOrigin {
-		reauth = newCommand("reauth", "--post-quantum")
-		reauth.Env = append(reauth.Env, agenttransport.PinFileEnv+"="+pinFile)
+		reauth = newCommand("reauth", "--panel-fingerprint", fingerprint)
 	}
 	output, err := reauth.StdoutPipe()
 	require.NoError(t, err)
@@ -135,6 +137,12 @@ func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) 
 	require.NoError(t, approvalErr)
 	require.NoError(t, scanner.Err())
 	require.NoError(t, err, "%s", stderr.String())
+	if sameOrigin {
+		data, err := os.ReadFile(credentialPath)
+		require.NoError(t, err)
+		require.Contains(t, string(data), `"agent_panel_key"`)
+		require.NotContains(t, string(data), `"agent_pin_file"`)
+	}
 	credential, err := enrollment.GetCredential(node)
 	require.NoError(t, err)
 	require.EqualValues(t, signatures.MLDSA65, credential.KeyAlgorithm)
