@@ -36,6 +36,7 @@ func newPolicyInterceptor() *policyInterceptor {
 		report           = "/komari.report.v1.AgentReportService/"
 		metrics          = "/komari.metrics.v1.MetricsService/"
 		plugin           = "/komari.plugin.v1.PluginService/"
+		pluginJob        = "/komari.pluginjob.v1.PluginJobService/"
 		network          = "/komari.network.v1.NetworkProbeService/"
 		exec             = "/komari.exec.v1.ExecutionService/"
 		webssh           = "/komari.webssh.v1.WebSSHService/"
@@ -96,7 +97,11 @@ func newPolicyInterceptor() *policyInterceptor {
 	add(metrics, rpc.RoleGuest, 30*time.Second, "QueryMetrics", "ListMetricDefinitions", "ListPingTasks", "GetPingStats")
 	add(metrics, rpc.RoleAdmin, 30*time.Minute, "WatchMetrics")
 	add(metrics, rpc.RoleAdmin, 30*time.Second, "UpdateMetricDefinition", "GetDownsamplingPolicy", "SetDownsamplingPolicy", "GetMetricMigrationStatus", "StartMetricMigration", "CancelMetricMigration")
-	add(plugin, rpc.RoleAdmin, 30*time.Second, "ListPlugins", "SetPluginEnabled", "GetPluginLogs", "DeletePlugin", "GetPluginConfiguration", "SetPluginConfiguration", "ListPluginPackages", "DecidePluginPackage")
+	add(plugin, rpc.RoleAdmin, 30*time.Second, "ListPlugins", "SetPluginEnabled", "GetPluginLogs", "DeletePlugin", "GetPluginConfiguration", "SetPluginConfiguration", "ListPluginPackages", "DecidePluginPackage", "SetLegacyPluginDataAccess")
+	add(pluginJob, rpc.RoleClient, 2*time.Minute, "LeasePluginJobs")
+	add(pluginJob, rpc.RoleClient, 5*time.Second, "ReportPluginJob")
+	add(pluginJob, rpc.RoleAdmin, 15*time.Second, "GetPluginJobTargets", "SetPluginJobTargets")
+	add(pluginJob, rpc.RoleAdmin, 2*time.Minute, "WatchPluginJobTargets")
 	add(network, rpc.RoleClient, 30*time.Second, "LeasePingProbe", "SubmitPingProbeResult", "LeaseReturnRouteProbe", "SubmitReturnRouteProbeResult")
 	add(exec, rpc.RoleAdmin, 30*time.Second, "CreateExecution", "CancelExecution", "GetExecution")
 	add(exec, rpc.RoleAdmin, 30*time.Minute, "WatchExecution")

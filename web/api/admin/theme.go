@@ -445,6 +445,9 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	if !hasIndex {
 		return themeInfo, errors.New("主题缺少 dist/index.html")
 	}
+	if err := stageRoot.Close(); err != nil {
+		return themeInfo, fmt.Errorf("关闭主题暂存目录失败: %w", err)
+	}
 
 	themeDir, err := safepath.JoinUnder(themesDir, themeInfo.Short)
 	if err != nil {

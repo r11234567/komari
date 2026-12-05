@@ -250,7 +250,7 @@ func TestCronRunsOnScheduleAndStopsOnUnload(t *testing.T) {
 			const server = require("server");
 			function load() {
 				server.cron("@every 100ms", () => {
-					fs.appendFileSync("tick.txt", "x");
+					fs.appendFileSync(__storageDir__ + "/tick.txt", "x");
 				});
 			}
 		`,
@@ -262,7 +262,7 @@ func TestCronRunsOnScheduleAndStopsOnUnload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tickFile := filepath.Join(DataDir, "cron", "tick.txt")
+	tickFile := filepath.Join(StorageDir, "cron", "tick.txt")
 	waitFor := func(minTicks int) int {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
@@ -403,12 +403,17 @@ func TestGetConfigurationMergesManifestDefaults(t *testing.T) {
 
 func TestGetConfigurationResolvesSelectorValues(t *testing.T) {
 	withTempDataDir(t)
-	if err := dbcore.GetDBInstance().Create(&models.Client{UUID: "node-a"}).Error; err != nil {
+	db := dbcore.GetDBInstance()
+	node := models.Client{UUID: "node-a"}
+	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := dbcore.GetDBInstance().Create(&models.PingTask{Id: 8}).Error; err != nil {
+	t.Cleanup(func() { _ = db.Delete(&node).Error })
+	task := models.PingTask{Id: 8}
+	if err := db.Create(&task).Error; err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Delete(&task).Error })
 	zipPath := writePluginZip(t, map[string]string{
 		"komari-plugin.json": `{"name":"Cfg","short":"cfg","version":"1.0.0","configuration":{"type":"managed","data":[
 			{"key":"nodes","name":"Nodes","type":"nodes"},

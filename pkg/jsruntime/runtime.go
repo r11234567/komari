@@ -53,6 +53,9 @@ type Options struct {
 	// HTTPClient is used by fetch and XMLHttpRequest. If nil, a client with
 	// the configured timeout is created.
 	HTTPClient *http.Client
+	// OutboundDial delegates fetch, HTTP, net and TLS TCP connections to a
+	// trusted host broker. The broker is responsible for network policy.
+	OutboundDial func(context.Context, string, string) (net.Conn, error)
 	// Timeout limits a function call and defaults to 30 seconds.
 	Timeout time.Duration
 	// Console receives console.log and console.error output. If nil, the
@@ -159,7 +162,9 @@ func New(script string, options Options) (*Runtime, error) {
 		client = &http.Client{Timeout: timeout}
 	}
 	blockPrivateNet := !options.AllowPrivateNet || options.PrivateTargets != nil
-	if blockPrivateNet {
+	if options.OutboundDial != nil {
+		client = withBrokeredHTTPDial(client, options.OutboundDial)
+	} else if blockPrivateNet {
 		client = cloneClientWithPrivateNetBlock(client, options.PrivateTargets)
 	}
 
@@ -249,7 +254,7 @@ func New(script string, options Options) (*Runtime, error) {
 			runtime.consoleMod.WriteError(vm, values, false)
 		})
 		runtime.childProcessModule = childprocess.New(host, filesystem, options.AllowExec, maxChildOutputBytes)
-		runtime.netModule = netmodule.New(host, options.AllowListen, blockPrivateNet)
+		runtime.netModule = netmodule.New(host, options.AllowListen, blockPrivateNet, options.OutboundDial)
 		runtime.netModule.PrivateTargets = options.PrivateTargets
 		runtime.tlsModule = tlsmodule.New(host, runtime.netModule)
 		runtime.httpModule = httpmodule.New(host, options.AllowListen, maxHTTPBodyBytes)
@@ -662,6 +667,20 @@ func cloneClientWithPrivateNetBlock(base *http.Client, targets netmodule.Private
 	transport.DialTLSContext = nil
 	// Clear ambient HTTP_PROXY so requests cannot tunnel to private targets via a local proxy.
 	transport.Proxy = nil
+	cloned.Transport = transport
+	return &cloned
+}
+
+func withBrokeredHTTPDial(base *http.Client, dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
+	cloned := *base
+	transport := &http.Transport{
+		DialContext:           dial,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
 	cloned.Transport = transport
 	return &cloned
 }

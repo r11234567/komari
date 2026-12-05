@@ -790,8 +790,7 @@ func (a *App) BuildRouter() error {
 
 		closeExports := router.Register(r)
 		a.addCleanup("history-export-queue", func(context.Context) error { return closeExports() })
-		// Retain plug-in initialization and its non-HTTP services while keeping
-		// third-party handlers off the shared browser origin.
+		// Keep plugin handlers behind the sandboxed page bridge on the shared origin.
 		plugin.Init(gin.New())
 		if err := plugin.LoadAll(); err != nil {
 			logger.ErrorArgs("server", "Failed to load some plugins:", err)

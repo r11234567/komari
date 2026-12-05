@@ -596,6 +596,9 @@ func compactHistoryExportCSV(path string, hasPing bool) error {
 	if err := output.Close(); err != nil {
 		return err
 	}
+	if err := input.Close(); err != nil {
+		return err
+	}
 	if err := os.Rename(compactPath, path); err != nil {
 		return err
 	}

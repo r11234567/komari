@@ -70,12 +70,72 @@ to administer its own/another plugin's lifecycle; these management mutations
 require a human identity. Existing configuration access keeps its original
 capability checks and does not become an unrelated package approval prompt.
 
-Saved configuration and `__storageDir__` survive updates. Runtime writes in the
-plugin directory remain allowed and do not trigger continuous reapproval. As
-before, updates replace the code directory; persistent data belongs in
-`__storageDir__`. Admission is not continuous filesystem-integrity enforcement.
-Approved same-origin scripts remain trusted code. This is not a sandbox for an
-approved malicious plugin or protection from a fully compromised panel process.
+Saved configuration and `__storageDir__` survive updates. The Worker mounts
+plugin code read-only. Plugins that previously wrote beside their script need
+to write to `__storageDir__`. Approved scripts injected into public pages
+still run in the public site's browser origin.
+
+## Worker requirements
+
+Server-side plugins require Linux with user and network namespaces and a
+root-owned, non-setuid Bubblewrap at `/usr/bin/bwrap`. The panel account must
+be able to start that sandbox and bind the plugin's package and storage
+directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
+including non-Linux systems, plugin startup fails and Plugin Management
+shows the error. The rest of the panel can still start.
+
+Each Worker uses a Linux data segment limit of at most 512 MiB for its
+writable data mappings, a Go memory target of 192 MiB, and a Go thread
+limit of 32. The Worker exits when its measured Go memory exceeds
+320 MiB. The data segment limit does not bound total RSS or disk use.
+
+Containers need a sandbox configuration that permits the nested namespaces
+and mounts. Docker's default seccomp profile blocks the namespace creation
+required by Bubblewrap. On Linux Docker Engine with AppArmor, use the
+[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md).
+The example runs the panel as a non-root user with all Docker capabilities
+dropped. For managed containers, use a host-approved profile or run plugins
+on a native Linux panel.
+Open Plugin Management for the sandbox status, or run
+`/app/komari plugin-sandbox-check` as the panel user in the container.
+To allow a plugin to reach a private service, open **Private network** on
+that plugin and approve the exact TCP host and port. Use a fixed destination IP
+for services with stable addresses, including shared IPv4 addresses on Tailscale.
+For a container whose address changes, enter its DNS name and the CIDR of its
+private network. Every connection is checked against the approved destination.
+Grants apply to the installed package digest. After a package update, select
+the previous destinations you still trust and approve them together.
+Deployments that set `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` must migrate the
+required destinations to individual plugin grants.
+
+## V1 packages
+
+Upload the upstream ZIP or select it in the market. Review the package and its
+requested permissions before enabling it. Updates that change permissions or
+the content of a package with selected Agent targets need fresh approval.
+Previously approved packages with system RPC also need review when moving to
+the new V1 operation table.
+
+Notification channels use the existing channel IDs. Approved system RPC calls
+can read ordinary site metadata and visible monitoring and node data. Private
+site data and public node addresses each require their own package approval.
+The panel mediates ordinary notifications and translates recognized CPU,
+unlock and IPQA requests. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
+for the current operation list.
+
+Open declared admin pages from the plugin menu. The isolated iframe can use the
+RPC methods and HTTP routes registered by its own plugin, including named
+path parameters and terminal wildcards. Refresh that
+page after a reload, update or bridge-session expiry. Older pages that depend
+on external scripts or core admin calls may require an upstream update.
+
+Packages that require control of authentication, the panel path, host execution
+or unrestricted file access are blocked. The old Cloudflare DDNS package
+requires a Global API Key and is blocked. The Komari 1.5.0 theme patch is
+classified as inapplicable. The original Unlock Test and IPQA Alert Report
+packages use the same typed jobs as V2. Follow the
+[Agent task setup](../plugin-agent-tasks.md) to select nodes and complete
+independent authorization and sandbox setup on each selected node.
 
 ## Migration and limits
 

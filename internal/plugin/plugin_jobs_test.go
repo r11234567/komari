@@ -1,0 +1,369 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/utils/messageSender"
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	originalQueue := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = originalQueue })
+
+	archive := writePluginZip(t, map[string]string{
+		"komari-plugin.json": `{"name":"Sample","short":"v2-sample","version":"1","apiVersion":2,"agentTasks":["cpuSteal.sample","ipqa.readSnapshot"]}`,
+		"script.js": `const {agentJobs} = require('@komari/plugin-sdk');
+			let task;
+			function load() {}
+			function queueSample(node) {
+				task = agentJobs.create({type:'cpuSteal.sample', nodeId: node});
+				return !!task.id;
+			}
+			function verifyResult() {
+				const result = agentJobs.get(task.id);
+				if (result.status !== 'succeeded' || result.sample.totalTicks !== '50' ||
+					result.sample.stealTicks !== '2' || result.nodeId !== 'selected') throw new Error("CPU result mismatch");
+				return true;
+			}
+			function queueIPQA(node, params) {
+				task = agentJobs.create({type:'ipqa.readSnapshot', nodeId: node, params});
+				return !!task.id;
+			}
+			function verifyIPQA(status) {
+				const result = agentJobs.get(task.id);
+				if (result.type !== 'ipqa.readSnapshot' || result.status !== status) throw new Error("IPQA status mismatch");
+				if (status === 'succeeded' && !JSON.parse(result.snapshot.snapshotJson).healthy) throw new Error("IPQA result mismatch");
+				return true;
+			}`,
+	})
+	staged, err := InstallOrStageZip(archive, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+
+	authCalls := 0
+	approve := func() error { authCalls++; return nil }
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected"}, 0, approve), ErrPluginJobTargetUnavailable)
+	require.Zero(t, authCalls)
+	inst := global.instanceFor(staged.Short)
+	require.NotNil(t, inst)
+
+	cpuTask := pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
+	ipqaTask := pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT
+	nextChallenge := byte(0)
+	attach := func(node, digest string, grantCPU, grantIPQA bool) *PluginJobAgent {
+		nextChallenge++
+		request := &pluginjobv1.LeasePluginJobsRequest{
+			AgentId: node, StreamChallenge: append(make([]byte, 31), nextChallenge), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		}
+		if grantCPU {
+			request.Grants = []*pluginjobv1.PluginGrant{{PluginId: staged.Short, PackageSha256: digest,
+				Task: cpuTask, GrantId: strings.Repeat("1", 32)}}
+		}
+		if grantIPQA {
+			request.SupportedTasks = []pluginjobv1.PluginTask{cpuTask, ipqaTask}
+			request.Grants = append(request.Grants, &pluginjobv1.PluginGrant{
+				PluginId: staged.Short, PackageSha256: digest, Task: ipqaTask, GrantId: strings.Repeat("2", 32),
+			})
+		}
+		agent, err := PluginJobs.Attach(request)
+		require.NoError(t, err)
+		t.Cleanup(func() { PluginJobs.Detach(agent) })
+		return agent
+	}
+	allowed := attach("selected", staged.Digest, true, true)
+	unselected := attach("unselected", staged.Digest, true, true)
+	missing := attach("missing", staged.Digest, true, true)
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected", "offline"}, 0, approve), ErrPluginJobTargetUnavailable)
+	require.Zero(t, authCalls)
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected"}, 0, approve))
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected", "missing"}, 1, approve))
+	require.Equal(t, 2, authCalls)
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"unselected"}, 0, approve), ErrPluginJobTargetConflict)
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true, false)
+	PluginJobs.Detach(missing)
+	missing = attach("missing", strings.Repeat("a", 64), true, false)
+	ipqaKey := pluginjob.TaskKey{Name: "ipqa.readSnapshot", Version: 1}
+	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaKey)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, availability)
+	require.False(t, approved)
+	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
+	require.Empty(t, allowed.Jobs)
+	require.NoError(t, inst.runtime.Call("verifyIPQA", "denied"))
+	require.Error(t, inst.runtime.Call("queueSample", "unselected"))
+	require.NoError(t, inst.runtime.Call("queueSample", "missing"))
+	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
+	require.Empty(t, unselected.Jobs)
+	require.Empty(t, missing.Jobs)
+	job := <-allowed.Jobs
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, job))
+
+	task, _ := pluginjob.ByID(cpuTask)
+	queued, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	queuedJob := PluginJobs.batches[queued].jobs["selected"]
+	require.NotNil(t, queuedJob)
+	require.Nil(t, queuedJob.Lease.Deadline)
+	require.Empty(t, allowed.Jobs)
+	require.False(t, PluginJobs.RefreshIdle(allowed))
+	require.False(t, PluginJobs.Advance(allowed, job))
+	cancelled, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	cancelledResult, err := PluginJobs.v2Result(inst, cancelled, true)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cancelledResult.(map[string]any)["status"])
+
+	report := &pluginjobv1.ReportPluginJobRequest{AgentId: "selected", StreamChallenge: job.Lease.StreamChallenge,
+		JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId, Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+		Result: &pluginjobv1.ReportPluginJobRequest_CpuStealSample{CpuStealSample: &pluginjobv1.CpuStealSampleResult{
+			ObservedAt: timestamppb.Now(), TotalTicks: 50, StealTicks: 2,
+		}},
+	}
+	wrong := proto.CloneOf(report)
+	wrong.AgentId = "unselected"
+	require.Error(t, PluginJobs.Report(wrong))
+	wrong = proto.CloneOf(report)
+	wrong.LeaseId = "different lease"
+	require.Error(t, PluginJobs.Report(wrong))
+	require.NoError(t, PluginJobs.Report(report))
+	require.NoError(t, PluginJobs.Report(report))
+	require.Equal(t, report.GetCpuStealSample().TotalTicks, job.done.GetCpuStealSample().TotalTicks)
+	require.NoError(t, inst.runtime.Call("verifyResult"))
+	require.True(t, PluginJobs.Advance(allowed, job))
+	require.Len(t, allowed.Jobs, 1)
+	dispatched := <-allowed.Jobs
+	require.Same(t, queuedJob, dispatched)
+	require.Equal(t, job.Lease.StreamChallenge, dispatched.Lease.StreamChallenge)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
+	require.Error(t, PluginJobs.Report(report))
+
+	PluginJobs.Detach(allowed)
+	reconnecting, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob := PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
+	allowed = attach("selected", staged.Digest, true, true)
+	require.Len(t, allowed.Jobs, 1)
+	dispatched = <-allowed.Jobs
+	require.Same(t, gapJob, dispatched)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
+	require.WithinDuration(t, time.Now().Add(task.Timeout), dispatched.Lease.Deadline.AsTime(), time.Second)
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob = PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, false, true)
+	require.Empty(t, allowed.Jobs)
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, gapJob.done.GetOutcome())
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, PluginJobs.batches[reconnecting].rejected["selected"])
+	ipqa, _ := pluginjob.ByID(ipqaTask)
+	PluginJobs.Detach(allowed)
+	reconnecting, err = PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, ipqa, []byte("{}"), []string{"selected"}, nil)
+	require.NoError(t, err)
+	gapJob = PluginJobs.batches[reconnecting].jobs["selected"]
+	require.NotNil(t, gapJob)
+	require.Nil(t, gapJob.Lease.Deadline)
+	allowed = attach("selected", staged.Digest, true, true)
+	require.Same(t, gapJob, <-allowed.Jobs)
+	require.Equal(t, allowed.Request.StreamChallenge, gapJob.Lease.StreamChallenge)
+	require.True(t, PluginJobs.ConfirmDispatch(allowed, gapJob))
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true, true)
+	require.Error(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{"path": "/etc/passwd"}))
+	require.Empty(t, allowed.Jobs)
+	require.NoError(t, inst.runtime.Call("queueIPQA", "selected", map[string]any{}))
+	job = <-allowed.Jobs
+	require.Equal(t, ipqaTask, job.Lease.Grant.Task)
+	require.NotNil(t, job.Lease.GetIpqaReadSnapshot())
+	wrong = proto.CloneOf(report)
+	wrong.JobId, wrong.LeaseId = job.Lease.JobId, job.Lease.LeaseId
+	wrong.StreamChallenge = job.Lease.StreamChallenge
+	require.Error(t, PluginJobs.Report(wrong), "an IPQA lease cannot accept a CPU result")
+	wrong.Result = &pluginjobv1.ReportPluginJobRequest_IpqaReadSnapshot{IpqaReadSnapshot: &pluginjobv1.IpqaReadSnapshotResult{
+		ObservedAt: timestamppb.Now(), SnapshotJson: `{"healthy":true}`,
+	}}
+	require.NoError(t, PluginJobs.Report(wrong))
+	require.NoError(t, inst.runtime.Call("verifyIPQA", "succeeded"))
+
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true, false)
+	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
+	job = <-allowed.Jobs
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, nil, 2, approve))
+	require.Equal(t, 2, authCalls, "permission removal must stay available without fresh 2FA")
+	require.ErrorIs(t, job.Ctx.Err(), context.Canceled)
+	require.False(t, PluginJobs.ConfirmDispatch(allowed, job))
+
+	require.NoError(t, SetEnabled(staged.Short, false, false))
+	require.ErrorIs(t, inst.ctx.Err(), context.Canceled)
+}
+
+func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	stage := func(version string) PackageInstallResult {
+		t.Helper()
+		pkg, err := InstallOrStageZip(writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"Draft","short":"job-draft","version":"` + version + `","apiVersion":2,"agentTasks":["cpuSteal.sample"]}`,
+			defaultEntry: `function load() {}`,
+		}), "fixture", "", "", "test")
+		require.NoError(t, err)
+		return pkg
+	}
+	first := stage("1")
+	approve := func(PackageReview) error { return nil }
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	attach := func(digest string, challenge byte) {
+		t.Helper()
+		agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+			AgentId: "node-a", StreamChallenge: append(make([]byte, 31), challenge), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+			Grants: []*pluginjobv1.PluginGrant{{PluginId: first.Short, PackageSha256: digest, Task: task.ID, GrantId: strings.Repeat("7", 32)}},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { PluginJobs.Detach(agent) })
+	}
+	require.NoError(t, DecidePackage(first.Short, first.Digest, "", "activate", "test", approve))
+	attach(first.Digest, 1)
+	require.NoError(t, SetPluginJobTargets(first.Short, first.Digest, []string{"node-a"}, 0, func() error { return nil }))
+	next := stage("2")
+	require.NoError(t, DecidePackage(next.Short, next.Digest, first.Digest, "activate", "test", approve))
+	digest, active, revision, err := PluginJobTargets(next.Short)
+	require.NoError(t, err)
+	require.Equal(t, next.Digest, digest)
+	require.Empty(t, active)
+	require.Empty(t, PluginJobTargetDraft(next.Short, first.Digest))
+	require.Equal(t, []string{"node-a"}, PluginJobTargetDraft(next.Short, digest))
+	attach(next.Digest, 2)
+	decline := errors.New("missing 2FA")
+	require.ErrorIs(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return decline }), decline)
+	require.NoError(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return nil }))
+	require.Empty(t, PluginJobTargetDraft(next.Short, digest))
+}
+
+func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
+	archive := os.Getenv("KOMARI_TEST_LEGACY_CPU_ZIP")
+	if archive == "" {
+		t.Skip("set KOMARI_TEST_LEGACY_CPU_ZIP to the audited original release")
+	}
+	withTempDataDir(t)
+	Init(gin.New())
+	staged, err := InstallOrStageZip(archive, "market fixture", "cpu-steal-monitor", "0.2.3", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+	inst := global.instanceFor(staged.Short)
+	require.NotNil(t, inst)
+	require.Len(t, PluginJobTasks(staged.Short, staged.Digest), 1)
+	call := func(method string, params map[string]any) (any, error) {
+		result, failure := global.callPluginHost(inst.ctx, inst, method, params)
+		if failure != nil {
+			return nil, failure
+		}
+		return result, nil
+	}
+
+	_, err = call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand + " "})
+	require.Error(t, err)
+	created, err := call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
+	require.NoError(t, err)
+	result, err := call("admin:getTaskResultsByTaskId", created.(map[string]any))
+	require.NoError(t, err)
+	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "failed"}}, result)
+	_, err = call("admin:getTaskResultsByTaskId", map[string]any{"task_id": strings.Repeat("x", 36)})
+	require.Error(t, err)
+
+	task, _ := pluginjob.ByID(legacyCPUProbe)
+	grant := &pluginjobv1.PluginGrant{PluginId: staged.Short, PackageSha256: staged.Digest, GrantId: strings.Repeat("3", 32), TaskRef: task.Key().Ref()}
+	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "node-a", StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportedTasks: []*pluginjobv1.TaskRef{task.Key().Ref()}, Grants: []*pluginjobv1.PluginGrant{grant},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agent) })
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"node-a"}, 0, func() error { return nil }))
+	created, err = call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
+	require.NoError(t, err)
+	require.Len(t, agent.Jobs, 1)
+	job := <-agent.Jobs
+	require.NotNil(t, job.Lease.TaskParameters)
+	require.Nil(t, job.Lease.Parameters)
+	require.True(t, task.HasParameters(job.Lease))
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: job.Lease.AgentId, StreamChallenge: job.Lease.StreamChallenge, JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId,
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	sample := &pluginjobv1.CpuStealSampleResult{ObservedAt: timestamppb.Now(), TotalTicks: 1000, StealTicks: 10}
+	require.True(t, task.SetResult(report, sample))
+	require.Error(t, PluginJobs.Report(report))
+	require.True(t, task.SetWireResult(report, sample, true))
+	require.NoError(t, PluginJobs.Report(report))
+	result, err = call("admin:getTaskResultsByTaskId", created.(map[string]any))
+	require.NoError(t, err)
+	require.Equal(t, []any{map[string]any{"client": "node-a", "status": "completed", "result": "STEALV1 1000 10"}}, result)
+}
+
+func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	for _, name := range []string{"admin-path", "komari-otp-login", "tailscale-status", "fix-1-5-0-theme-404", "renamed-host-exec"} {
+		permissions := `{}`
+		if name == "renamed-host-exec" {
+			permissions = `{"allowExec":true}`
+		}
+		path := writePluginZip(t, map[string]string{
+			"komari-plugin.json": `{"name":"Fixture","short":"` + name + `","version":"1","permissions":` + permissions + `}`,
+			"script.js":          `function load(){};`,
+		})
+		_, err := InstallOrStageZip(path, "upload", "", "", "test")
+		require.Error(t, err)
+		require.Nil(t, global.instanceFor(name))
+	}
+}
+
+func TestOriginalNotificationPackagesKeepChannelIDs(t *testing.T) {
+	directory := os.Getenv("KOMARI_TEST_MARKET_DIR")
+	if directory == "" {
+		t.Skip("set KOMARI_TEST_MARKET_DIR to the audited market release fixtures")
+	}
+	withTempDataDir(t)
+	Init(gin.New())
+	channels := map[string]string{
+		"bark-plus":                           "bark",
+		"email-notification-plugin":           "email",
+		"gotify-notification-plugin":          "gotify",
+		"serverchan3-notification-plugin":     "Server酱³",
+		"serverchanturbo-notification-plugin": "Server酱Turbo",
+		"telegram-notification-plugin":        "telegram",
+	}
+	for name, channel := range channels {
+		t.Run(name, func(t *testing.T) {
+			staged, err := InstallOrStageZip(filepath.Join(directory, name+".zip"), "market fixture", "", "", "test")
+			require.NoError(t, err)
+			require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+			require.True(t, messageSender.NotificationChannelRegistered(channel))
+			require.NoError(t, SetEnabled(staged.Short, false, false))
+			require.False(t, messageSender.NotificationChannelRegistered(channel))
+		})
+	}
+}

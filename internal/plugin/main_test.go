@@ -30,6 +30,7 @@ func withTempDataDir(t *testing.T) {
 	DataDir = t.TempDir()
 	StorageDir = t.TempDir()
 	mgr := &Manager{
+		worker:    os.Getenv("KOMARI_TEST_PLUGIN_WORKER") == "1",
 		instances: make(map[string]*Instance),
 		routes:    make(map[string]map[string]bool),
 		logs:      make(map[string]*LogBuffer),

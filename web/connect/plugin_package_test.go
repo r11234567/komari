@@ -24,7 +24,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func pluginApprovalFixture(t *testing.T) pluginapp.PackageReview {
+func pluginApprovalFixture(t *testing.T, permissions ...string) pluginapp.PackageReview {
+	t.Helper()
+	grant := "{}"
+	if len(permissions) != 0 {
+		grant = permissions[0]
+	}
+	return pluginManifestFixture(t, `{"short":"proof","name":"2FA fixture","version":"1","permissions":`+grant+`,"configuration":{"type":"managed","data":[{"key":"fixture","type":"string","default":"manifest-default-sentinel"}]}}`)
+}
+
+func pluginManifestFixture(t *testing.T, manifest string) pluginapp.PackageReview {
 	t.Helper()
 	require.NoError(t, pluginapp.CloseAll())
 	oldDir, oldStorage := pluginapp.DataDir, pluginapp.StorageDir
@@ -36,7 +45,7 @@ func pluginApprovalFixture(t *testing.T) pluginapp.PackageReview {
 	f, err := os.Create(path)
 	require.NoError(t, err)
 	w := zip.NewWriter(f)
-	for name, body := range map[string]string{"komari-plugin.json": `{"short":"proof","name":"2FA fixture","version":"1","configuration":{"type":"managed","data":[{"key":"fixture","type":"string","default":"manifest-default-sentinel"}]}}`, "script.js": "function load(){}"} {
+	for name, body := range map[string]string{"komari-plugin.json": manifest, "script.js": "function load(){}"} {
 		entry, err := w.Create(name)
 		require.NoError(t, err)
 		_, err = entry.Write([]byte(body))
@@ -50,6 +59,41 @@ func pluginApprovalFixture(t *testing.T) pluginapp.PackageReview {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	return rows[0]
+}
+
+func TestLegacyPluginDataAccessRequiresScopedAdministratorProof(t *testing.T) {
+	ctx, _, _ := actionFixture(t)
+	row := pluginApprovalFixture(t, `{"allowSystemRPC":true}`)
+	require.NoError(t, pluginapp.DecidePackage("proof", row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
+	service := &pluginService{}
+	request := &pluginv1.SetLegacyPluginDataAccessRequest{
+		ShortName: "proof", Digest: row.Digest, Access: &pluginv1.LegacyPluginDataAccess{PrivateMonitoring: true},
+	}
+	_, err := service.SetLegacyPluginDataAccess(ctx, connect.NewRequest(request))
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	targets := pluginapp.LegacyDataAccess{PrivateMonitoring: true}.Targets(request.ShortName, request.Digest)
+	token := actionAuthorization(t, ctx, credential.SensitiveOperation, credentialaction.ScopedResource("plugin-data:set-access", targets...))
+	request.TwoFactor = &commonv1.TwoFactorProof{AuthorizationToken: token}
+	request.Access.PublicAddresses = true
+	_, err = service.SetLegacyPluginDataAccess(ctx, connect.NewRequest(request))
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+
+	witness, _, _ := actionFixture(t)
+	request.Access.PublicAddresses = false
+	request.TwoFactor.AuthorizationToken = actionAuthorization(t, witness, credential.SensitiveOperation, credentialaction.ScopedResource("plugin-data:set-access", targets...))
+	_, err = service.SetLegacyPluginDataAccess(witness, connect.NewRequest(request))
+	require.NoError(t, err)
+	reviews, err := service.ListPluginPackages(witness, connect.NewRequest(&pluginv1.ListPluginPackagesRequest{}))
+	require.NoError(t, err)
+	require.Len(t, reviews.Msg.Packages, 1)
+	require.True(t, reviews.Msg.Packages[0].LegacyDataAccess.PrivateMonitoring)
+	require.False(t, reviews.Msg.Packages[0].LegacyDataAccess.PublicAddresses)
+	_, err = service.SetLegacyPluginDataAccess(witness, connect.NewRequest(request))
+	require.Equal(t, connect.CodeAborted, connect.CodeOf(err))
+	request.Access = &pluginv1.LegacyPluginDataAccess{Revision: 1}
+	request.TwoFactor = nil
+	_, err = service.SetLegacyPluginDataAccess(witness, connect.NewRequest(request))
+	require.NoError(t, err)
 }
 
 func TestPluginPackageApprovalRequiresFreshScoped2FA(t *testing.T) {
@@ -192,7 +236,7 @@ func TestPluginPackageExistingGrantAllowsSwitchAndUpdateButNotExpansion(t *testi
 	_, err = service.DecidePluginPackage(ctx, connect.NewRequest(&pluginv1.DecidePluginPackageRequest{ShortName: "proof", Digest: next.Digest, ExpectedCurrentDigest: next.CurrentDigest, Action: "activate"}))
 	require.NoError(t, err)
 	require.Equal(t, "2", pluginapp.List()[0].Version)
-	expanded := stage("3", `{"allowExec":true}`)
+	expanded := stage("3", `{"allowRoutes":true}`)
 	require.True(t, expanded.RequiresApproval)
 	request := &pluginv1.DecidePluginPackageRequest{ShortName: "proof", Digest: expanded.Digest, ExpectedCurrentDigest: expanded.CurrentDigest, Action: "activate"}
 	_, err = service.DecidePluginPackage(ctx, connect.NewRequest(request))

@@ -1,5 +1,21 @@
 name: CI / Plugin subsystem regression
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/plugin-subsystem.yml'
+      - 'scripts/ci/fetch-v1-plugin-fixtures.py'
+      - 'scripts/ci/v1-plugin-pages.mjs'
+      - 'deploy/plugin-sandbox/**'
+      - 'deploy/cloudflared/**'
+      - 'Dockerfile'
+      - 'internal/plugin/**'
+      - 'pkg/jsruntime/**'
+      - 'main.go'
+      - 'web/api/admin/plugin*'
+      - 'web/api/public/plugin.go'
+      - 'web/connect/plugin*'
+      - 'third_party/komari-proto'
+      - 'third_party/komari-web'
   workflow_dispatch:
     inputs:
       package_security_only:
@@ -13,7 +29,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plugin-subsystem:
-    runs-on: ubuntu-latest
+    # The Web lockfile's Playwright 1.56.1 supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -26,9 +43,41 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
+      - name: Download the audited V1 plugin fixtures
+        if: ${{ inputs.package_security_only != true }}
+        run: python3 scripts/ci/fetch-v1-plugin-fixtures.py "$RUNNER_TEMP/komari-v1-market"
+      - name: Install the headless browser for V1 plugin pages
+        if: ${{ inputs.package_security_only != true }}
+        run: third_party/komari-web/node_modules/.bin/playwright install --with-deps --only-shell chromium
       - name: Plugin subsystem, JS runtime, notifications and RPC gateway regression
         if: ${{ inputs.package_security_only != true }}
-        run: scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
+        run: |
+          export KOMARI_TEST_MARKET_DIR="$RUNNER_TEMP/komari-v1-market"
+          export KOMARI_TEST_LEGACY_CPU_ZIP="$KOMARI_TEST_MARKET_DIR/cpu-steal-monitor.zip"
+          export KOMARI_TEST_V1_BROWSER="$GITHUB_WORKSPACE/scripts/ci/v1-plugin-pages.mjs"
+          scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
+      - name: Worker control, network grants and cancellation
+        if: ${{ inputs.package_security_only != true }}
+        run: |
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress|PluginEgress)' ./internal/plugin
+      - name: Install Zig for the Docker image
+        if: ${{ inputs.package_security_only != true }}
+        uses: ./.github/actions/setup-zig
+      - name: Check Worker startup in the release Dockerfile
+        if: ${{ inputs.package_security_only != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" go build -trimpath -o komari-linux-amd64
+          docker build --build-arg TARGETOS=linux --build-arg TARGETARCH=amd64 -t komari-plugin-ci:local .
+          profiles="$GITHUB_WORKSPACE/deploy/plugin-sandbox"
+          sudo apparmor_parser -r "$profiles/komari-plugin-docker.apparmor"
+          trap 'sudo apparmor_parser -R "$profiles/komari-plugin-docker.apparmor"' EXIT
+          export KOMARI_IMAGE=komari-plugin-ci:local
+          export KOMARI_DATA="$(mktemp -d "$RUNNER_TEMP/komari-plugin-data.XXXXXXXX")"
+          export KOMARI_UID="$(id -u)" KOMARI_GID="$(id -g)"
+          cd "$profiles"
+          docker compose run --rm --no-deps komari /app/komari plugin-sandbox-check
       - name: Focused package admission and real native 2FA regressions
         if: ${{ inputs.package_security_only == true }}
         run: |

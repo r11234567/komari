@@ -3,6 +3,7 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -44,16 +45,50 @@ func (s *pluginService) ListPluginPackages(ctx context.Context, _ *connect.Reque
 		// Review needs identity and permissions, not arbitrary configuration,
 		// pages or localized metadata from every unapproved package. Keep the
 		// bounded 64-package response small even for 1 MiB manifests.
-		summary := models.Plugin{Short: row.Plugin.Short, Version: row.Plugin.Version, Permissions: row.Plugin.Permissions}
+		summary := models.Plugin{Short: row.Plugin.Short, Version: row.Plugin.Version, APIVersion: row.Plugin.APIVersion, Permissions: row.Plugin.Permissions}
 		item := &pluginv1.PluginPackage{Plugin: pluginInfoToProto(pluginapp.Info{Plugin: summary}), Digest: row.Digest, Source: row.Source, PermissionsHash: row.PermissionsHash, CreatedAtUnix: row.CreatedAt.Unix(), ApprovedBy: row.ApprovedBy, Revoked: row.Revoked, Status: row.Status, CurrentDigest: row.CurrentDigest}
 		if row.ApprovedAt != nil {
 			item.ApprovedAtUnix = row.ApprovedAt.Unix()
+		}
+		if access, ok := pluginapp.LegacyPluginDataAccess(row.Plugin.Short, row.Digest); ok {
+			item.LegacyDataAccess = &pluginv1.LegacyPluginDataAccess{PrivateMonitoring: access.PrivateMonitoring, PublicAddresses: access.PublicAddresses, Revision: access.Revision}
 		}
 		response.Packages = append(response.Packages, item)
 	}
 	result := connect.NewResponse(response)
 	result.Header().Set("Cache-Control", "no-store")
 	return result, nil
+}
+
+func (s *pluginService) SetLegacyPluginDataAccess(ctx context.Context, req *connect.Request[pluginv1.SetLegacyPluginDataAccessRequest]) (*connect.Response[pluginv1.SetLegacyPluginDataAccessResponse], error) {
+	owner, err := pluginHuman(ctx)
+	if err != nil {
+		return nil, err
+	}
+	input := req.Msg
+	if input.Access == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("plugin data access is required"))
+	}
+	access := pluginapp.LegacyDataAccess{PrivateMonitoring: input.Access.PrivateMonitoring, PublicAddresses: input.Access.PublicAddresses, Revision: input.Access.Revision}
+	err = pluginapp.SetLegacyPluginDataAccess(input.ShortName, input.Digest, access, func() error {
+		proofCtx := credentialaction.WithToken(ctx, input.TwoFactor.GetAuthorizationToken())
+		if err := credentialaction.RequireAction(proofCtx, "plugin-data:set-access", access.Targets(input.ShortName, input.Digest)...); err != nil {
+			return connect.NewError(connect.CodePermissionDenied, err)
+		}
+		return nil
+	})
+	if err != nil {
+		var ce *connect.Error
+		if errors.As(err, &ce) {
+			return nil, ce
+		}
+		if errors.Is(err, pluginapp.ErrLegacyDataConflict) {
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "update plugin data access:"+strings.Join(access.Targets(input.ShortName, input.Digest), ":"), "info")
+	return connect.NewResponse(&pluginv1.SetLegacyPluginDataAccessResponse{}), nil
 }
 
 func (s *pluginService) DecidePluginPackage(ctx context.Context, req *connect.Request[pluginv1.DecidePluginPackageRequest]) (*connect.Response[pluginv1.DecidePluginPackageResponse], error) {

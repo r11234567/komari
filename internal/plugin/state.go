@@ -18,11 +18,19 @@ type State struct {
 
 // PluginState is the persisted state of one plugin.
 type PluginState struct {
-	Enabled                 bool      `json:"enabled"`
-	ApprovedPermissionsHash string    `json:"approved_permissions_hash"`
-	LastError               string    `json:"last_error"`
-	UpdatedAt               time.Time `json:"updated_at"`
-	ApprovedPackageDigest   string    `json:"approved_package_digest,omitempty"`
+	Enabled                 bool             `json:"enabled"`
+	ApprovedPermissionsHash string           `json:"approved_permissions_hash"`
+	LastError               string           `json:"last_error"`
+	UpdatedAt               time.Time        `json:"updated_at"`
+	ApprovedPackageDigest   string           `json:"approved_package_digest,omitempty"`
+	PluginJobPackageDigest  string           `json:"plugin_job_package_digest,omitempty"`
+	PluginJobTargets        []string         `json:"plugin_job_targets,omitempty"`
+	PluginJobTargetDraft    []string         `json:"plugin_job_target_draft,omitempty"`
+	PluginJobTargetRevision uint64           `json:"plugin_job_target_revision,omitempty"`
+	LegacyDataAccess        LegacyDataAccess `json:"legacy_data_access,omitzero"`
+	WorkerEgressGrants      []EgressGrant    `json:"worker_egress_grants,omitempty"`
+	WorkerEgressDraft       []EgressGrant    `json:"worker_egress_draft,omitempty"`
+	WorkerEgressRevision    uint64           `json:"worker_egress_revision,omitempty"`
 }
 
 func openState(path string) *State {

@@ -7,12 +7,46 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReceiptDigestReadBoundary(t *testing.T) {
+	withTempDataDir(t)
+	const short = "receipt-fixture"
+	dir := filepath.Join(DataDir, short)
+	require.NoError(t, os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, packageReceipt)
+	digest := strings.Repeat("a", 64)
+	require.NoError(t, writeReceipt(dir, digest))
+	require.Equal(t, digest, receiptDigest(short))
+
+	t.Run("oversized receipt", func(t *testing.T) {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data = append(data, strings.Repeat(" ", 1025-len(data))...)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		require.Empty(t, receiptDigest(short))
+	})
+	t.Run("receipt outside the plugin directory", func(t *testing.T) {
+		sibling := filepath.Join(DataDir, "another-plugin")
+		require.NoError(t, os.Mkdir(sibling, 0700))
+		require.NoError(t, writeReceipt(sibling, digest))
+		require.NoError(t, os.Remove(path))
+		target := filepath.Join("..", "another-plugin", packageReceipt)
+		err := os.Symlink(target, path)
+		if runtime.GOOS == "windows" && err != nil {
+			t.Skipf("cannot create a symbolic link: %v", err)
+		}
+		require.NoError(t, err)
+		require.Empty(t, receiptDigest(short))
+	})
+}
 
 func stageReviewFixture(t *testing.T, version, script string) PackageReview {
 	t.Helper()
@@ -45,6 +79,44 @@ func decideFixture(t *testing.T, p PackageReview, action string) {
 		require.Equal(t, p.Plugin.Version, actual.Plugin.Version)
 		return nil
 	}))
+}
+
+func TestV1PackageWithHistoricalApprovalNeedsFreshReview(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	staged, err := InstallOrStageZip(writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"History fixture","short":"history-fixture","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function load() {}`,
+	}), "fixture", "", "", "test")
+	require.NoError(t, err)
+	decide := func(verify func(PackageReview) error) error {
+		return DecidePackage(staged.Short, staged.Digest, receiptDigest(staged.Short), "activate", "test", verify)
+	}
+	require.NoError(t, decide(func(PackageReview) error { return nil }))
+	review, err := readPackage(staged.Digest)
+	require.NoError(t, err)
+	review.EntrySHA256, review.LegacyAgentTasks = "", nil
+	require.NoError(t, savePackage(review))
+	require.ErrorContains(t, Reload(staged.Short), "Approve the package again")
+	require.Equal(t, []string{staged.Short}, LegacyReviewRequiredPlugins())
+	rows, err := ListPackages()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "installed", rows[0].Status)
+	require.True(t, rows[0].RequiresApproval)
+	denied := errors.New("fresh review required")
+	require.ErrorIs(t, decide(func(review PackageReview) error {
+		require.True(t, review.RequiresApproval)
+		return denied
+	}), denied)
+	require.NoError(t, decide(func(review PackageReview) error {
+		require.True(t, review.RequiresApproval)
+		return nil
+	}))
+	require.NotNil(t, global.instanceFor(staged.Short))
+	require.Empty(t, LegacyReviewRequiredPlugins())
+	require.NoError(t, os.WriteFile(filepath.Join(DataDir, staged.Short, defaultEntry), []byte("function load() { return 1; }"), 0600))
+	require.ErrorContains(t, Reload(staged.Short), "entry differs from the reviewed package")
 }
 func assertReviewRoute(t *testing.T, engine *gin.Engine, status int, body string) {
 	t.Helper()
@@ -168,7 +240,7 @@ func TestPackageUpdateExpansionRevocationAndFirstInstallStillRequire2FA(t *testi
 	rows, err := ListPackages()
 	require.NoError(t, err)
 	decideFixture(t, rows[0], "activate")
-	expanded, err := InstallOrStageZip(archive(`{"allowExec":true}`, "2"), "upload", "", "", "human")
+	expanded, err := InstallOrStageZip(archive(`{"allowRoutes":true}`, "2"), "upload", "", "", "human")
 	require.NoError(t, err)
 	require.True(t, expanded.RequiresApproval)
 	require.Equal(t, first.Digest, receiptDigest("review"))

@@ -1,0 +1,13 @@
+services:
+  komari:
+    image: ${KOMARI_IMAGE:?Set KOMARI_IMAGE to an exact Komari image tag}
+    user: "${KOMARI_UID:?Set KOMARI_UID to the non-root data owner}:${KOMARI_GID:?Set KOMARI_GID to the data owner group}"
+    cap_drop: [ALL]
+    security_opt:
+      - seccomp=./docker-seccomp-komari.json
+      - apparmor=komari-plugin-docker
+    volumes:
+      - ${KOMARI_DATA:?Set KOMARI_DATA to the panel data directory}:/app/data
+    ports:
+      - "${KOMARI_PORT:-25774}:25774"
+    restart: unless-stopped

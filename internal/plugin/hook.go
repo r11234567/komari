@@ -3,6 +3,7 @@ package plugin
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,13 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/Calcium-Ion/moejs"
-	"github.com/Calcium-Ion/moejs/engine"
-	"github.com/komari-monitor/komari/pkg/jsruntime"
 	"github.com/komari-monitor/komari/pkg/jsruntime/httpbody"
-	"github.com/komari-monitor/komari/pkg/jsruntime/native"
 )
 
 // hookKind identifies the HTTP hook phase.
@@ -33,8 +29,8 @@ const (
 type hookEntry struct {
 	short     string
 	kind      hookKind
-	fn        moejs.Value
-	host      *jsruntime.Host
+	handler   pluginHookCallback
+	ctx       context.Context
 	matcher   *hookMatcher // nil matches every request
 	bodyLimit int64        // plugin-declared maxHTTPBodyBytes (0 = default)
 }
@@ -225,168 +221,97 @@ func (m *Manager) wrapHandler(next http.Handler) http.Handler {
 	})
 }
 
-// runRequestHook runs one request hook on its plugin event loop, applies the
-// JS-side modifications to the request, and returns the (possibly replaced)
-// request body.
+// runRequestHook applies only changes returned by a completed callback.
 func (m *Manager) runRequestHook(r *http.Request, body []byte, h *hookEntry) ([]byte, error) {
-	nextBody := body
-	origHeaders := r.Header.Clone()
-	var hookErr error
-	queued, timedOut := runHookTurn(h.host, "plugin request hook "+h.short, func(vm *moejs.Runtime) {
-		reqObj := hookRequestObject(vm, r, nextBody)
-		hookErr = h.host.RunJob(vm, "plugin request hook "+h.short, func() error {
-			_, err := vm.CallFunction(h.fn, moejs.Undefined(), engine.ObjectValue(reqObj))
-			return err
-		})
-		if hookErr != nil {
-			return
-		}
-		if value := native.Get(vm, reqObj, "method"); !value.IsUndefined() {
-			if method := strings.ToUpper(strings.TrimSpace(native.String(vm, value))); method != "" {
-				r.Method = method
-			}
-		}
-		if value := native.Get(vm, reqObj, "url"); !value.IsUndefined() {
-			if raw := strings.TrimSpace(native.String(vm, value)); raw != "" {
-				if parsed, err := url.Parse(raw); err == nil {
-					r.URL = parsed
-					r.RequestURI = raw
-				}
-			}
-		}
-		if value := native.Get(vm, reqObj, "headers"); !value.IsUndefined() {
-			var raw map[string]any
-			if err := native.ExportTo(vm, value, &raw); err == nil {
-				next := normalizeHeader(raw)
-				for name := range next {
-					if isRestrictedHookMutationHeader(name) {
-						delete(next, name)
-					}
-				}
-				for name, values := range origHeaders {
-					if isRestrictedHookMutationHeader(name) {
-						next[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
-					}
-				}
-				r.Header = next
-			}
-		}
-		if value := native.Get(vm, reqObj, "body"); !value.IsUndefined() {
-			nextBody = []byte(native.String(vm, value))
-		}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(h.ctx, cancel)
+	defer stop()
+	changes, err := h.handler(ctx, hookInvocation{
+		Request: hookRequestValues(r, body, sanitizedPluginHeaders(r.Header, false)),
 	})
-	if !queued {
-		return body, errors.New("plugin runtime is closed")
+	if err != nil {
+		return body, err
 	}
-	if timedOut {
-		return body, errors.New("plugin request hook timed out")
+	if method := strings.ToUpper(strings.TrimSpace(changes.Method)); method != "" {
+		r.Method = method
 	}
-	return nextBody, hookErr
+	if raw := strings.TrimSpace(changes.URL); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil {
+			r.URL = parsed
+			r.RequestURI = raw
+		}
+	}
+	if headers := changes.Headers; headers != nil {
+		for name := range headers {
+			if isRestrictedHookMutationHeader(name) {
+				delete(headers, name)
+			}
+		}
+		for name, values := range r.Header {
+			if isRestrictedHookMutationHeader(name) {
+				headers[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+			}
+		}
+		r.Header = headers
+	}
+	if changes.Body != nil {
+		body = []byte(*changes.Body)
+	}
+	return body, nil
 }
 
-// runResponseHook runs one response hook on its plugin event loop and applies
-// the JS-side modifications to the captured response.
 func (m *Manager) runResponseHook(r *http.Request, bw *bufferedResponseWriter, h *hookEntry) error {
-	var hookErr error
-	queued, timedOut := runHookTurn(h.host, "plugin response hook "+h.short, func(vm *moejs.Runtime) {
-		resObj := hookResponseObject(vm, bw)
-		hookErr = h.host.RunJob(vm, "plugin response hook "+h.short, func() error {
-			_, err := vm.CallFunction(h.fn, moejs.Undefined(), engine.ObjectValue(hookRequestObject(vm, r, nil)), engine.ObjectValue(resObj))
-			return err
-		})
-		if hookErr != nil {
-			return
-		}
-		status := bw.status()
-		if value := native.Get(vm, resObj, "statusCode"); !value.IsUndefined() {
-			status = int(native.Int(vm, value))
-		}
-		header := bw.Header().Clone()
-		if value := native.Get(vm, resObj, "headers"); !value.IsUndefined() {
-			var raw map[string]any
-			if err := native.ExportTo(vm, value, &raw); err == nil {
-				header = normalizeHeader(raw)
-			}
-		}
-		stripReservedSetCookies(header)
-		responseBody := bw.bodyBytes()
-		if value := native.Get(vm, resObj, "body"); !value.IsUndefined() {
-			responseBody = []byte(native.String(vm, value))
-		}
-		bw.apply(status, header, responseBody)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(h.ctx, cancel)
+	defer stop()
+	status, headers, body := bw.status(), bw.Header().Clone(), bw.bodyBytes()
+	changes, err := h.handler(ctx, hookInvocation{
+		Request:  hookRequestValues(r, nil, sanitizedPluginHeaders(r.Header, false)),
+		Response: map[string]any{"statusCode": status, "statusMessage": "", "headers": headerToMap(headers), "body": string(body)},
 	})
-	if !queued {
-		return errors.New("plugin runtime is closed")
+	if err != nil {
+		return err
 	}
-	if timedOut {
-		return errors.New("plugin response hook timed out")
+	if changes.Status != nil {
+		if *changes.Status < 100 || *changes.Status > 599 {
+			return fmt.Errorf("invalid plugin response status %d", *changes.Status)
+		}
+		status = *changes.Status
 	}
+	if changes.Headers != nil {
+		headers = changes.Headers
+	}
+	if changes.Body != nil {
+		body = []byte(*changes.Body)
+	}
+	stripReservedSetCookies(headers)
+	bw.apply(status, headers, body)
 	if bw.passedThrough() {
 		_, _ = m.logStore(h.short).Write([]byte(
 			fmt.Sprintf("[plugin] response exceeded the %d-byte hook buffer limit and was sent to the client unmodified\n", maxHookBufferBytes)))
 	}
-	return hookErr
-}
-
-// runHookTurn queues one hook callback on the plugin event loop and waits
-// for it with the runtime timeout. It reports whether the job was queued and
-// whether it timed out.
-func runHookTurn(host *jsruntime.Host, name string, job func(vm *moejs.Runtime)) (queued, timedOut bool) {
-	return runHookTurnTimeout(host, name, host.Timeout(), job)
-}
-
-// runHookTurnTimeout is runHookTurn with an explicit wait budget. The
-// callback keeps running on the plugin loop after a timeout; the waiter gives
-// up and the caller falls back to passing the message through.
-func runHookTurnTimeout(host *jsruntime.Host, name string, timeout time.Duration, job func(vm *moejs.Runtime)) (queued, timedOut bool) {
-	done := make(chan struct{})
-	if !host.RunOnLoop(func(vm *moejs.Runtime) {
-		defer close(done)
-		job(vm)
-	}) {
-		return false, false
-	}
-	select {
-	case <-done:
-		return true, false
-	case <-time.After(timeout):
-		return true, true
-	}
+	return nil
 }
 
 func (m *Manager) logHookError(h *hookEntry, err error) {
 	_, _ = m.logStore(h.short).Write([]byte("[plugin] hook error: " + err.Error() + "\n"))
 }
 
-// hookRequestObject builds the mutable JS request object.
-func hookRequestObject(vm *moejs.Runtime, r *http.Request, body []byte) *engine.Object {
-	return hookRequestObjectWithHeaders(vm, r, body, sanitizedPluginHeaders(r.Header, false))
-}
-
-func hookRequestObjectWithHeaders(vm *moejs.Runtime, r *http.Request, body []byte, headers http.Header) *engine.Object {
-	req := vm.Realm().NewObject()
-	_ = native.Set(vm, req, "method", r.Method)
-	_ = native.Set(vm, req, "url", r.URL.RequestURI())
-	_ = native.Set(vm, req, "headers", headerToMap(headers))
+func hookRequestValues(r *http.Request, body []byte, headers http.Header) map[string]any {
 	query := make(map[string]string, len(r.URL.Query()))
 	for name, values := range r.URL.Query() {
 		query[name] = strings.Join(values, ",")
 	}
-	_ = native.Set(vm, req, "query", query)
-	_ = native.Set(vm, req, "body", string(body))
-	_ = native.Set(vm, req, "context", hookRequestContext(vm, r))
-	return req
-}
-
-// hookResponseObject builds the mutable JS response object from the captured
-// response.
-func hookResponseObject(vm *moejs.Runtime, bw *bufferedResponseWriter) *engine.Object {
-	res := vm.Realm().NewObject()
-	_ = native.Set(vm, res, "statusCode", bw.status())
-	_ = native.Set(vm, res, "statusMessage", "")
-	_ = native.Set(vm, res, "headers", headerToMap(bw.Header()))
-	_ = native.Set(vm, res, "body", string(bw.bodyBytes()))
-	return res
+	return map[string]any{
+		"method":  r.Method,
+		"url":     r.URL.RequestURI(),
+		"headers": headerToMap(headers),
+		"query":   query,
+		"body":    string(body),
+		"context": map[string]any{"remote_ip": remoteIP(r), "user_agent": r.Header.Get("User-Agent")},
+	}
 }
 
 func requestWithBody(r *http.Request, body []byte) *http.Request {

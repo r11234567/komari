@@ -27,6 +27,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/connection"
 )
 
 // registerServerModule registers the "server" native module for one plugin
@@ -55,8 +56,7 @@ import (
 //	                                      head before </head>, body before
 //	                                      </body> (admin, login, terminal, and
 //	                                      control-plane pages are excluded)
-//	server.call(method, params...)        call a registered RPC method with
-//	                                      admin authority; resolves to the RPC
+//	server.call(method, params...)        call a scoped host RPC method; resolves to the RPC
 //	                                      result or rejects with an Error
 //	                                      carrying code/message/data
 //	server.registerRPC(method, handler)   register a plugin-owned RPC method
@@ -76,7 +76,8 @@ import (
 //
 // The host engine keeps a registered route slot after unload; requests then
 // receive 404 until the plugin is loaded again.
-func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.Registry, inst *Instance) {
+func registerServerModule(host *jsruntime.Host, registry *require.Registry, info models.Plugin, operations pluginServerOperations) {
+	var pendingEvents atomic.Int32
 	registry.RegisterNativeModule("server", func(vm *moejs.Runtime, module *engine.Object) {
 		exports := vm.Realm().NewObject()
 		_ = native.Function(vm, exports, "route", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -93,10 +94,10 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.route requires a function handler")
 			}
-			if !inst.info.Permissions.AllowRoutes {
+			if !info.Permissions.AllowRoutes {
 				return moejs.Undefined(), native.TypeError(vm, "server.route requires the \"route\" permission (allowRoutes)")
 			}
-			if err := m.registerRoute(inst.info.Short, method, path, handler); err != nil {
+			if err := operations.Route(method, path, localRouteCallback(host, info.Short, handler)); err != nil {
 				return moejs.Undefined(), err
 			}
 			return moejs.Undefined(), nil
@@ -113,7 +114,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 				return moejs.Undefined(), native.TypeError(vm, "server.static requires a subdirectory inside the plugin directory")
 			}
 			dir = cleanDir
-			if !inst.info.Permissions.AllowRoutes {
+			if !info.Permissions.AllowRoutes {
 				return moejs.Undefined(), native.TypeError(vm, "server.static requires the \"route\" permission (allowRoutes)")
 			}
 			var opts map[string]any
@@ -126,7 +127,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if v, ok := opts["spa"]; ok {
 				spa, _ = v.(bool)
 			}
-			if err := m.registerStatic(inst, mount, dir, spa); err != nil {
+			if err := operations.Static(mount, dir, spa); err != nil {
 				return moejs.Undefined(), err
 			}
 			return moejs.Undefined(), nil
@@ -139,31 +140,15 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			params := callParams(vm, args)
 			promise, resolve, reject := vm.NewPromise()
 			go func() {
-				meta, authErr := m.authorizePluginRPC(inst, method)
-				if authErr != nil {
-					host.RunOnLoop(func(vm *moejs.Runtime) {
-						_ = reject(engine.ObjectValue(jsRPCError(vm, authErr)))
-					})
-					return
-				}
-				baseCtx := inst.ctx
-				if baseCtx == nil {
-					baseCtx = context.Background()
-				}
-				bounded, cancel := context.WithTimeout(baseCtx, host.Timeout())
+				bounded, cancel := context.WithTimeout(operations.Context, host.Timeout())
 				defer cancel()
-				ctx := rpc.NewContextWithMeta(bounded, meta)
-				resp := rpc.CallWithContext(ctx, nil, method, params)
+				result, rpcErr := operations.Call(bounded, method, params)
 				host.RunOnLoop(func(vm *moejs.Runtime) {
-					if resp == nil {
-						_ = reject(native.GoError(vm, errors.New("RPC returned nil response")))
+					if rpcErr != nil {
+						_ = reject(engine.ObjectValue(jsRPCError(vm, rpcErr)))
 						return
 					}
-					if resp.Error != nil {
-						_ = reject(engine.ObjectValue(jsRPCError(vm, resp.Error)))
-						return
-					}
-					result, err := normalizeRPCValue(resp.Result)
+					result, err := normalizeRPCValue(result)
 					if err != nil {
 						_ = reject(native.GoError(vm, err))
 						return
@@ -177,7 +162,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			kind := strings.ToLower(strings.TrimSpace(native.String(vm, moejs.Arg(args, 0))))
 			switch kind {
 			case "request", "response", string(hookWSConnect), string(hookWSMessage), string(hookWSSend), string(hookWSClose):
-				if !inst.info.Permissions.AllowHooks {
+				if !info.Permissions.AllowHooks {
 					return moejs.Undefined(), native.TypeError(vm, "server.hook requires the \"hook\" permission (allowHooks)")
 				}
 			default:
@@ -188,8 +173,10 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			// only accept a path matcher: every upgrade is a GET request.
 			fnValue := moejs.Arg(args, 1)
 			var matcher *hookMatcher
+			var pattern string
 			if fnValue.IsString() {
-				parsed, err := parseHookMatcher(native.String(vm, fnValue))
+				pattern = native.String(vm, fnValue)
+				parsed, err := parseHookMatcher(pattern)
 				if err != nil {
 					return moejs.Undefined(), native.TypeError(vm, "%s", err.Error())
 				}
@@ -204,14 +191,24 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.hook requires a function handler")
 			}
-			m.registerHook(inst.info.Short, hookKind(kind), fn, matcher)
+			if info.APIVersion < 2 && matcher != nil && !matcher.prefix && matcher.path == "/api/clients/v2/rpc" {
+				callback := localPluginCallback{host: host, name: "legacy node presence", fn: fn, pending: &pendingEvents}
+				if operations.Presence(hookKind(kind), callback) {
+					return moejs.Undefined(), nil
+				}
+			}
+			if err := operations.Hook(hookKind(kind), pattern, localHookCallback(host, hookKind(kind), fn)); err != nil {
+				return moejs.Undefined(), err
+			}
 			return moejs.Undefined(), nil
 		})
 		_ = native.Function(vm, exports, "injectHTML", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-			if !inst.info.Permissions.AllowHTMLInject {
+			if !info.Permissions.AllowHTMLInject {
 				return moejs.Undefined(), native.TypeError(vm, "server.injectHTML requires the \"HTML inject\" permission (allowHTMLInject)")
 			}
-			m.registerInject(inst.info.Short, native.String(vm, moejs.Arg(args, 0)), native.String(vm, moejs.Arg(args, 1)))
+			if err := operations.Inject(native.String(vm, moejs.Arg(args, 0)), native.String(vm, moejs.Arg(args, 1))); err != nil {
+				return moejs.Undefined(), err
+			}
 			return moejs.Undefined(), nil
 		})
 		_ = native.Function(vm, exports, "cron", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -224,7 +221,8 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.cron requires a function handler")
 			}
-			if err := m.registerCron(inst.info.Short, spec, fn); err != nil {
+			callback := localPluginCallback{host: host, name: "plugin cron", fn: fn, pending: &pendingEvents}
+			if err := operations.Cron(spec, callback); err != nil {
 				return moejs.Undefined(), err
 			}
 			return moejs.Undefined(), nil
@@ -239,7 +237,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if !ok {
 				return moejs.Undefined(), native.TypeError(vm, "server.registerRPC requires a function handler")
 			}
-			if err := m.registerRPC(inst.info.Short, method, fn); err != nil {
+			if err := operations.RPC(method, localPluginCallback{host: host, name: "plugin RPC " + method, fn: fn}); err != nil {
 				return moejs.Undefined(), err
 			}
 			return moejs.Undefined(), nil
@@ -266,7 +264,8 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 			if err := json.Unmarshal(configurationJSON, &configuration); err != nil {
 				return moejs.Undefined(), native.TypeError(vm, "server.registerNotificationChannel requires a managed configuration object")
 			}
-			if err := m.registerNotificationChannel(inst.info.Short, id, configuration, handler, host); err != nil {
+			callback := localPluginCallback{host: host, name: "plugin notification " + info.Short, fn: handler}
+			if err := operations.Notification(id, configuration, callback); err != nil {
 				return moejs.Undefined(), err
 			}
 			return moejs.Undefined(), nil
@@ -274,7 +273,7 @@ func (m *Manager) registerServerModule(host *jsruntime.Host, registry *require.R
 		_ = native.Function(vm, exports, "getConfig", func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			promise, resolve, reject := vm.NewPromise()
 			go func() {
-				data, err := GetConfiguration(inst.info.Short)
+				data, err := operations.Config()
 				host.RunOnLoop(func(vm *moejs.Runtime) {
 					if err != nil {
 						_ = reject(native.GoError(vm, err))
@@ -338,15 +337,15 @@ func normalizeRPCValue(value any) (any, error) {
 // called from the plugin's own event loop during script evaluation and takes
 // the manager lock itself. The critical section is short and never waits on
 // the event loop, so no lock cycle is possible.
-func (m *Manager) registerRoute(short, method, path string, handler moejs.Value) (err error) {
+func (m *Manager) registerRoute(inst *Instance, method, path string, handler pluginRouteCallback) (err error) {
 	if protectedWorkspacePath(path) || normalizeBoundaryPath(path) == "/api" {
 		return fmt.Errorf("plugin route path %q is reserved for core application controls", path)
 	}
 	key := method + " " + path
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inst, ok := m.instances[short]
-	if !ok {
+	short := inst.info.Short
+	if m.instances[short] != inst {
 		return fmt.Errorf("plugin %q is not loaded", short)
 	}
 	if m.engine == nil {
@@ -357,7 +356,6 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 	}
 	slotExists := m.routes[short][key]
 	inst.mu.Lock()
-	// A missing map entry yields a zero moejs.Value, not JavaScript undefined.
 	if _, registered := inst.handlers[key]; !slotExists && registered {
 		inst.mu.Unlock()
 		return nil // already registered in this load
@@ -375,7 +373,7 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 			err = fmt.Errorf("register route %s %s: %v", method, path, r)
 		}
 	}()
-	m.engine.Handle(method, path, m.routeHandler(short))
+	m.engine.Handle(method, path, m.routeHandler(short, key, nil))
 	m.routes[short][key] = true
 	return nil
 }
@@ -383,21 +381,20 @@ func (m *Manager) registerRoute(short, method, path string, handler moejs.Value)
 // routeHandler bridges one gin request into the plugin event loop. The
 // handler receives (req, res); the response is written once res.end() runs
 // or the runtime timeout elapses.
-func (m *Manager) routeHandler(short string) gin.HandlerFunc {
+func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		inst := m.instanceFor(short)
-		if inst == nil {
+		if inst == nil || (allowed != nil && (!allowed(inst) || inst.ctx.Err() != nil)) {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		key := c.Request.Method + " " + c.FullPath()
 		inst.mu.RLock()
 		handler := inst.handlers[key]
-		host := inst.host
 		alive := inst.runtime != nil
+		timeout := inst.timeout
 		limit := inst.info.Permissions.MaxHTTPBodyBytes
 		inst.mu.RUnlock()
-		if !alive || handler.IsUndefined() || host == nil {
+		if !alive || handler == nil || inst.ctx.Err() != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -411,37 +408,10 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 			return
 		}
 
-		state := &routeResponse{
-			headers:    make(http.Header),
-			statusCode: http.StatusOK,
-			done:       make(chan struct{}),
-			chunks:     make(chan []byte, 4),
-			abortCh:    make(chan struct{}),
-		}
-		state.upgrades = make(chan *routeUpgrade, 1)
+		state := newRouteResponse()
 		defer state.seal()
-		// Gin recycles c when the request returns, including on a timeout while
-		// this turn is still queued. Only the HTTP pump uses the original.
-		snapshot := c.Copy()
-		snapshot.Request = c.Request.Clone(c.Request.Context())
-		if principal := rpcPrincipalFromGin(c); principal != nil {
-			copy := *principal
-			copy.Roles = append([]string(nil), principal.Roles...)
-			snapshot.Set(principalContextKey, &copy)
-		}
-		queued := host.RunOnLoop(func(vm *moejs.Runtime) {
-			req := routeRequest(vm, snapshot, body)
-			res := routeResponseObject(vm, state)
-			bindRouteUpgrade(vm, req, res, state, host, snapshot.Request)
-			runErr := host.RunJob(vm, "plugin route "+short, func() error {
-				_, callErr := vm.CallFunction(handler, moejs.Undefined(), engine.ObjectValue(req), engine.ObjectValue(res))
-				return callErr
-			})
-			if runErr != nil {
-				state.finish(http.StatusInternalServerError, nil)
-			}
-		})
-		if !queued {
+		request := projectRouteRequest(c, body)
+		if !handler(request, state) {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
@@ -467,9 +437,22 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 		// to the client and flushed immediately; normal mode buffers and writes
 		// once at res.end(). When the client disconnects, aborted is set so the
 		// plugin script can stop producing via res.isAborted().
-		idle := time.NewTimer(host.Timeout())
+		idle := time.NewTimer(timeout)
 		defer idle.Stop()
 		committed := false
+		writeChunk := func(chunk []byte) {
+			if !committed {
+				state.mu.Lock()
+				headers := state.headers.Clone()
+				statusCode := state.statusCode
+				state.mu.Unlock()
+				writeSanitizedRouteHeaders(c, headers)
+				c.Status(statusCode)
+				committed = true
+			}
+			_, _ = c.Writer.Write(chunk)
+			c.Writer.Flush()
+		}
 		for {
 			select {
 			case upgrade := <-state.upgrades:
@@ -478,7 +461,7 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 				state.upgradeClaimed = true
 				state.mu.Unlock()
 				idle.Stop()
-				if c.Request.Context().Err() != nil || !host.ResourcesOpen() {
+				if c.Request.Context().Err() != nil || inst.ctx.Err() != nil {
 					upgrade.ws.abort()
 					upgrade.complete(errors.New("WebSocket upgrade canceled"))
 					return
@@ -487,7 +470,7 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 				original := c.Writer
 				c.Writer = &routeUpgradeWriter{ResponseWriter: original, ws: upgrade.ws}
 				socket, upgradeErr := api.UpgradeSafeConn(c, func(upgrader *websocket.Upgrader) {
-					upgrader.HandshakeTimeout = host.Timeout()
+					upgrader.HandshakeTimeout = timeout
 				})
 				c.Writer = original
 				stopCancel()
@@ -503,34 +486,39 @@ func (m *Manager) routeHandler(short string) gin.HandlerFunc {
 				upgrade.complete(nil)
 				return
 			case chunk := <-state.chunks:
-				if !committed {
-					state.mu.Lock()
-					headers := state.headers.Clone()
-					statusCode := state.statusCode
-					state.mu.Unlock()
-					writeSanitizedRouteHeaders(c, headers)
-					c.Status(statusCode)
-					committed = true
-				}
-				_, _ = c.Writer.Write(chunk)
-				if flusher, ok := c.Writer.(http.Flusher); ok {
-					flusher.Flush()
-				}
+				writeChunk(chunk)
 				if !idle.Stop() {
 					select {
 					case <-idle.C:
 					default:
 					}
 				}
-				idle.Reset(host.Timeout())
+				idle.Reset(timeout)
 			case <-state.done:
+				// end() can become ready before queued writes have reached the client.
+				for len(state.chunks) > 0 {
+					writeChunk(<-state.chunks)
+				}
 				state.seal()
 				if !committed {
 					writeFinal(0, nil)
+				} else {
+					state.mu.Lock()
+					tail := state.body.Bytes()
+					state.mu.Unlock()
+					if len(tail) > 0 {
+						writeChunk(tail)
+					}
 				}
 				return
 			case <-c.Request.Context().Done():
 				state.seal()
+				return
+			case <-inst.ctx.Done():
+				state.seal()
+				if !committed {
+					writeFinal(http.StatusNotFound, nil)
+				}
 				return
 			case <-idle.C:
 				state.seal()
@@ -749,14 +737,20 @@ type routeResponse struct {
 
 // routeUpgrade keeps the Promise on its original loop. No network goroutine
 // touches the resolver or socket object directly.
+type routeUpgradeSocket interface {
+	captureConn(net.Conn)
+	attach(*connection.SafeConn) bool
+	abort()
+}
+
 type routeUpgrade struct {
-	ws       *routeWebSocket
+	ws       routeUpgradeSocket
 	complete func(error)
 }
 
 type routeUpgradeWriter struct {
 	gin.ResponseWriter
-	ws *routeWebSocket
+	ws routeUpgradeSocket
 }
 
 func (w *routeUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -767,7 +761,7 @@ func (w *routeUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-func bindRouteUpgrade(vm *moejs.Runtime, req, res *engine.Object, state *routeResponse, host *jsruntime.Host, request *http.Request) {
+func bindRouteUpgrade(vm *moejs.Runtime, req, res *engine.Object, state *routeResponse, host *jsruntime.Host, canUpgrade bool) {
 	_ = native.Function(vm, req, "upgradeWebSocket", func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 		promise, resolve, reject := vm.NewPromise()
 		fail := func(message string) (moejs.Value, error) {
@@ -780,7 +774,7 @@ func bindRouteUpgrade(vm *moejs.Runtime, req, res *engine.Object, state *routeRe
 			state.mu.Unlock()
 			return fail("HTTP response is no longer available for WebSocket upgrade")
 		}
-		if request.Method != http.MethodGet || !websocket.IsWebSocketUpgrade(request) {
+		if !canUpgrade {
 			state.mu.Unlock()
 			return fail("require a GET WebSocket upgrade request")
 		}
@@ -868,11 +862,65 @@ func (state *routeResponse) finish(status int, body []byte) {
 	close(state.done)
 }
 
-func routeRequest(vm *moejs.Runtime, c *gin.Context, body []byte) *engine.Object {
+type pluginRouteRequest struct {
+	Values     map[string]any
+	BinaryBody []byte
+	HasBinary  bool
+	CanUpgrade bool
+}
+
+type pluginRouteCallback func(pluginRouteRequest, *routeResponse) bool
+
+func newRouteResponse() *routeResponse {
+	return &routeResponse{
+		headers: make(http.Header), statusCode: http.StatusOK,
+		done: make(chan struct{}), chunks: make(chan []byte, 4),
+		abortCh: make(chan struct{}), upgrades: make(chan *routeUpgrade, 1),
+	}
+}
+
+func projectRouteRequest(c *gin.Context, body []byte) pluginRouteRequest {
 	allowForeignAuth := c.GetString("api_token_id") == "" && c.GetString("client_uuid") == ""
-	req := hookRequestObjectWithHeaders(vm, c.Request, body, sanitizedPluginHeaders(c.Request.Header, allowForeignAuth))
-	_ = native.Set(vm, req, "context", routeRequestContext(vm, c))
-	return req
+	values := hookRequestValues(c.Request, body, sanitizedPluginHeaders(c.Request.Header, allowForeignAuth))
+	values["context"] = routeRequestContext(c)
+	if len(c.Params) != 0 {
+		params := make(map[string]string, len(c.Params))
+		for _, param := range c.Params {
+			params[param.Key] = param.Value
+		}
+		values["params"] = params
+	}
+	request := pluginRouteRequest{
+		Values: values, HasBinary: c.GetBool(legacyPageBinaryBodyKey),
+		CanUpgrade: c.Request.Method == http.MethodGet && websocket.IsWebSocketUpgrade(c.Request),
+	}
+	if request.HasBinary {
+		request.BinaryBody = body
+	}
+	return request
+}
+
+func localRouteCallback(host *jsruntime.Host, short string, handler moejs.Value) pluginRouteCallback {
+	return func(request pluginRouteRequest, state *routeResponse) bool {
+		return host.RunOnLoop(func(vm *moejs.Runtime) {
+			if state.aborted.Load() {
+				return
+			}
+			runErr := host.RunJob(vm, "plugin route "+short, func() error {
+				req := native.Object(vm, native.From(vm, request.Values))
+				if request.HasBinary {
+					_ = native.Set(vm, req, "bodyBytes", newFrameBuffer(vm, request.BinaryBody))
+				}
+				res := routeResponseObject(vm, state)
+				bindRouteUpgrade(vm, req, res, state, host, request.CanUpgrade)
+				_, err := vm.CallFunction(handler, moejs.Undefined(), engine.ObjectValue(req), engine.ObjectValue(res))
+				return err
+			})
+			if runErr != nil {
+				state.finish(http.StatusInternalServerError, nil)
+			}
+		})
+	}
 }
 
 func routeResponseObject(vm *moejs.Runtime, state *routeResponse) *engine.Object {

@@ -6,7 +6,7 @@ WORKDIR /app
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN apk add --no-cache ca-certificates curl tzdata
+RUN apk add --no-cache bubblewrap ca-certificates curl tzdata
 
 COPY deploy/cloudflared/VERSION deploy/cloudflared/SHA256SUMS /tmp/cloudflared-release/
 RUN set -eux; \

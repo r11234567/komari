@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/Calcium-Ion/moejs"
 	"github.com/komari-monitor/komari/pkg/jsruntime/native"
@@ -16,20 +15,19 @@ import (
 // JavaScript function receiving the JSON-RPC params and returning the result
 // (or throwing an Error with optional code/data). Called from the plugin's
 // own event loop during script evaluation; it takes the manager lock itself.
-func (m *Manager) registerRPC(short, method string, handler moejs.Value) error {
+func (m *Manager) registerRPC(inst *Instance, method string, handler pluginCallback) error {
 	method = strings.TrimSpace(method)
 	if method == "" || reservedRPCNamespace(method) {
 		return fmt.Errorf("invalid RPC method name %q", method)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inst, ok := m.instances[short]
-	if !ok {
-		return fmt.Errorf("plugin %q is not loaded", short)
+	if m.instances[inst.info.Short] != inst {
+		return fmt.Errorf("plugin %q is not loaded", inst.info.Short)
 	}
 	inst.mu.Lock()
 	if inst.rpcMethods == nil {
-		inst.rpcMethods = make(map[string]moejs.Value)
+		inst.rpcMethods = make(map[string]pluginCallback)
 	}
 	if _, exists := inst.rpcMethods[method]; exists {
 		inst.mu.Unlock()
@@ -37,7 +35,7 @@ func (m *Manager) registerRPC(short, method string, handler moejs.Value) error {
 	}
 	inst.rpcMethods[method] = handler
 	inst.mu.Unlock()
-	if err := rpc.Register(method, m.rpcHandler(short, method)); err != nil {
+	if err := rpc.Register(method, m.rpcHandler(inst.info.Short, method, inst.generation)); err != nil {
 		inst.mu.Lock()
 		delete(inst.rpcMethods, method)
 		inst.mu.Unlock()
@@ -48,55 +46,40 @@ func (m *Manager) registerRPC(short, method string, handler moejs.Value) error {
 }
 
 // rpcHandler bridges one registered RPC call into the plugin event loop.
-func (m *Manager) rpcHandler(short, method string) rpc.Handler {
+func (m *Manager) rpcHandler(short, method string, generation uint64) rpc.Handler {
 	return func(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 		inst := m.instanceFor(short)
-		if inst == nil {
+		if inst == nil || (generation != 0 && inst.generation != generation) {
 			return nil, &rpc.JsonRpcError{Code: rpc.Unavailable, Message: fmt.Sprintf("plugin %q is not loaded", short)}
 		}
 		inst.mu.RLock()
 		handler := inst.rpcMethods[method]
-		host := inst.host
-		alive := inst.runtime != nil
+		ready := inst.runtime != nil
 		inst.mu.RUnlock()
-		if !alive || handler.IsUndefined() || host == nil {
+		if !ready || inst.ctx.Err() != nil || handler == nil {
 			return nil, &rpc.JsonRpcError{Code: rpc.MethodNotFound, Message: "method not found", Data: method}
 		}
 
-		resultCh := make(chan any, 1)
-		errCh := make(chan *rpc.JsonRpcError, 1)
-		queued := host.RunOnLoop(func(vm *moejs.Runtime) {
-			_ = host.RunJob(vm, "plugin rpc "+method, func() error {
-				params := native.From(vm, req.Params)
-				if params.IsUndefined() {
-					params = moejs.Null()
-				}
-				value, callErr := vm.CallFunction(handler, moejs.Undefined(), params)
-				if callErr != nil {
-					errCh <- jsErrorToRPCError(vm, callErr)
-					return nil // error is captured, do not double-report
-				}
-				exported, exportErr := exportJSValue(vm, value)
-				if exportErr != nil {
-					errCh <- &rpc.JsonRpcError{Code: rpc.InternalError, Message: exportErr.Error()}
-					return nil
-				}
-				resultCh <- exported
-				return nil
-			})
-		})
-		if !queued {
-			return nil, &rpc.JsonRpcError{Code: rpc.Unavailable, Message: "plugin runtime is closed"}
+		callCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(inst.ctx, cancel)
+		defer stop()
+		value, err := handler.Invoke(callCtx, []any{req.Params}, true)
+		if err == nil {
+			return value, nil
 		}
-		timer := time.NewTimer(host.Timeout())
-		defer timer.Stop()
-		select {
-		case result := <-resultCh:
-			return result, nil
-		case rpcErr := <-errCh:
-			return nil, rpcErr
-		case <-timer.C:
-			return nil, &rpc.JsonRpcError{Code: rpc.DeadlineExceeded, Message: "plugin RPC handler timed out"}
+		var failure *rpc.JsonRpcError
+		switch {
+		case errors.As(err, &failure):
+			return nil, failure
+		case inst.ctx.Err() != nil || errors.Is(err, errPluginCallbackUnavailable):
+			return nil, rpc.MakeError(rpc.Unavailable, "plugin runtime is closed", nil)
+		case ctx.Err() != nil:
+			return nil, rpc.MakeError(rpc.DeadlineExceeded, "plugin RPC request canceled", nil)
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, rpc.MakeError(rpc.DeadlineExceeded, "plugin RPC handler timed out", nil)
+		default:
+			return nil, rpc.MakeError(rpc.InternalError, "plugin RPC handler failed", nil)
 		}
 	}
 }

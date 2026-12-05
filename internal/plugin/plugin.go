@@ -1,8 +1,8 @@
 // Package plugin manages Komari plugins: ZIP packages with a
 // komari-plugin.json manifest, mirroring the theme package format. A plugin
-// runs in its own jsruntime instance confined to its data/plugin/<short>
-// directory, plus its long-term data directory data/plugin-data/<short>
-// exposed as __storageDir__ (which survives plugin updates), declares runtime
+// runs in an isolated Worker with its read-only data/plugin/<short> package
+// and writable data/plugin-data/<short> directory, exposed as __storageDir__
+// (which survives plugin updates). Each plugin declares runtime
 // permissions in its manifest, and receives the host-injected "server" module
 // (server.route / server.call / server.hook, whose ws kinds can intercept
 // WebSocket connections and frames). Plugins never receive administrator
@@ -31,7 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Calcium-Ion/moejs"
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/datadir"
@@ -86,6 +85,7 @@ const (
 // ErrPermissionApprovalRequired is returned when enabling a plugin whose
 // declared permissions have not been approved, or changed since approval.
 var ErrPermissionApprovalRequired = errors.New("plugin permissions require approval")
+var errLegacyReviewRequired = errors.New("V1 plugin permissions changed. Approve the package again in Plugin Approvals")
 
 var errNotLoaded = errors.New("plugin is not loaded")
 
@@ -95,15 +95,17 @@ var ErrNotInstalled = errors.New("plugin is not installed")
 // Info describes one installed plugin for the admin surface.
 type Info struct {
 	models.Plugin
-	Enabled   bool   `json:"enabled"`
-	Running   bool   `json:"running"`
-	LastError string `json:"last_error"`
+	SupportsAgentJobs bool   `json:"supports_agent_jobs,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	Running           bool   `json:"running"`
+	LastError         string `json:"last_error"`
 }
 
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
 // state, per-plugin logs, and the host engine used by server.route.
 type Manager struct {
 	mu        sync.RWMutex
+	worker    bool
 	engine    *gin.Engine
 	instances map[string]*Instance
 	routes    map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
@@ -122,19 +124,47 @@ type Manager struct {
 
 // Instance is one loaded plugin runtime plus its host bindings.
 type Instance struct {
+	legacyNotifications  legacyNotificationBudget
+	packageDigest        string
 	generation           uint64
 	mu                   sync.RWMutex
 	info                 models.Plugin
 	dir                  string
 	ctx                  context.Context
 	cancel               context.CancelFunc
-	runtime              *jsruntime.Runtime
-	host                 *jsruntime.Host
-	handlers             map[string]moejs.Value   // "METHOD path" -> current route handler
-	statics              map[string]*staticConfig // mount path -> static folder config
-	rpcMethods           map[string]moejs.Value   // registered RPC method -> JS handler
-	cronJobs             []string                 // scheduler job names, removed on unload
+	runtime              pluginRuntime
+	timeout              time.Duration
+	handlers             map[string]pluginRouteCallback // "METHOD path" -> current route handler
+	statics              map[string]*staticConfig       // mount path -> static folder config
+	rpcMethods           map[string]pluginCallback      // registered RPC method -> handler
+	cronJobs             []string                       // scheduler job names, removed on unload
 	notificationChannels map[string]struct{}
+}
+
+type pluginRuntime interface {
+	HasFunction(string) bool
+	CallVoid(string, ...any) error
+	Call(string, ...any) error
+	Close()
+}
+
+func (inst *Instance) running() bool {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if inst.runtime == nil || inst.ctx.Err() != nil {
+		return false
+	}
+	if process, ok := inst.runtime.(interface{ Alive() bool }); ok {
+		return process.Alive()
+	}
+	return true
+}
+
+const WorkerProcessArg = "--internal-plugin-worker"
+
+// RequireWorker selects the sandbox for the production executable.
+func RequireWorker() {
+	global.worker = true
 }
 
 var runtimeGeneration atomic.Uint64
@@ -209,6 +239,9 @@ func List() []Info {
 
 // WithDisabled holds the package lifecycle lock through the settings write.
 func WithDisabled(short string, save func() error) error {
+	if global.worker {
+		return errors.New("manage private network grants in the plugin's settings")
+	}
 	packageMu.Lock()
 	defer packageMu.Unlock()
 	if _, err := readManifest(short); err != nil {
@@ -312,8 +345,14 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return err
 	}
+	if info.Short != short {
+		return errors.New("plugin manifest does not match the installation directory")
+	}
 	if IsRetiredPlugin(short, info.Short) {
 		return fmt.Errorf("legacy Passkey plugin is retired; configure native Passkey instead")
+	}
+	if err := checkPluginRuntimePolicy(info); err != nil {
+		return err
 	}
 	if err := CheckKomariVersion(info.Komari); err != nil {
 		return err
@@ -322,25 +361,66 @@ func (m *Manager) load(short string) error {
 	if err != nil {
 		return fmt.Errorf("read plugin entry %s: %w", info.Entry, err)
 	}
+	entryDigest := scriptSHA256(script)
+	if err := checkPluginEntryPolicy(entryDigest); err != nil {
+		return err
+	}
+	v2AgentJobs := info.APIVersion == 2 && len(info.AgentTasks) != 0
+	if v2AgentJobs {
+		digest := m.stateStore().get(short).ApprovedPackageDigest
+		review, err := readPackage(digest)
+		if err != nil || !supportsPluginJobs(short, digest) || entryDigest != review.EntrySHA256 {
+			return ErrPluginJobPackage
+		}
+	}
+	var packageDigest string
+	if info.APIVersion < 2 && info.Permissions.AllowSystemRPC {
+		digest := m.stateStore().get(short).ApprovedPackageDigest
+		review, err := readPackage(digest)
+		if err != nil || review.Revoked || review.Plugin.Short != short {
+			return ErrPermissionApprovalRequired
+		}
+		if legacyReviewRequired(review) {
+			return errLegacyReviewRequired
+		}
+		if entryDigest != review.EntrySHA256 {
+			return errors.New("plugin entry differs from the reviewed package")
+		}
+		packageDigest = digest
+	}
 
 	logs := m.logStore(short)
 	logs.Reset()
 	_, _ = logs.Write([]byte("[plugin] loading " + short + "\n"))
 
 	instCtx, instCancel := context.WithCancel(context.Background())
-	inst := &Instance{generation: runtimeGeneration.Add(1), info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]moejs.Value), statics: make(map[string]*staticConfig)}
+	inst := &Instance{generation: runtimeGeneration.Add(1), packageDigest: packageDigest, info: info, dir: dir, ctx: instCtx, cancel: instCancel, handlers: make(map[string]pluginRouteCallback), statics: make(map[string]*staticConfig)}
 	m.mu.Lock()
 	if _, ok := m.instances[short]; ok {
 		m.mu.Unlock()
+		instCancel()
 		return fmt.Errorf("plugin %q is already loaded", short)
 	}
 	m.instances[short] = inst
 	m.mu.Unlock()
-
 	storageDir := filepath.Join(datadir.Resolve(StorageDir), short)
 	if err := os.MkdirAll(storageDir, 0755); err != nil {
 		m.dropInstance(short, inst)
 		return fmt.Errorf("create plugin storage dir: %w", err)
+	}
+
+	if m.worker {
+		rt, err := startManagedPluginWorker(m, inst, storageDir, entryDigest, logs, v2AgentJobs)
+		if err != nil {
+			m.dropInstance(short, inst)
+			return fmt.Errorf("initialize plugin %q in Worker: %w", short, err)
+		}
+		if !m.publishRuntime(short, inst, rt) {
+			rt.Close()
+			return fmt.Errorf("plugin %q was unloaded while loading", short)
+		}
+		_, _ = logs.Write([]byte("[plugin] loaded " + short + "\n"))
+		return nil
 	}
 
 	privateTargetsByPlugin, err := config.GetAs[map[string]string](config.PluginPrivateTargetsKey)
@@ -361,30 +441,42 @@ func (m *Manager) load(short string) error {
 		BaseDir:             dir,
 		StorageDir:          storageDir,
 		NodeJS:              info.Permissions.Node,
-		AllowExec:           info.Permissions.AllowExec,
-		AllowListen:         info.Permissions.AllowListen,
 		AllowPrivateNet:     strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true"),
 		PrivateTargets:      privateTargets,
-		AllowAllFileAccess:  info.Permissions.AllowAllFileAccess,
 		MaxHTTPBodyBytes:    info.Permissions.MaxHTTPBodyBytes,
 		MaxChildOutputBytes: info.Permissions.MaxChildOutputBytes,
 		Timeout:             time.Duration(info.Permissions.TimeoutSeconds) * time.Second,
 		Console:             logs,
 		ConfigureHost: func(host *jsruntime.Host, registry *require.Registry) {
 			inst.mu.Lock()
-			inst.host = host
+			inst.timeout = host.Timeout()
 			inst.mu.Unlock()
-			m.registerServerModule(host, registry, inst)
+			registerServerModule(host, registry, info, m.serverOperations(inst))
+			if v2AgentJobs {
+				registerPluginV2Module(registry, func(operation string, params any) (any, error) {
+					return m.callPluginAgentJobs(inst, operation, params)
+				})
+			}
 		},
+	}
+	if v2AgentJobs {
+		opts.RequireLoader = func(string) ([]byte, error) {
+			return nil, errors.New("bundle V2 Agent plugin code into the approved entry")
+		}
 	}
 	rt, err := jsruntime.New(string(script), opts)
 	if err != nil {
 		m.dropInstance(short, inst)
 		return fmt.Errorf("initialize plugin %q: %w", short, err)
 	}
-	inst.mu.Lock()
-	inst.runtime = rt
-	inst.mu.Unlock()
+	return m.finishLoad(short, inst, rt, logs)
+}
+
+func (m *Manager) finishLoad(short string, inst *Instance, rt pluginRuntime, logs *LogBuffer) error {
+	if !m.publishRuntime(short, inst, rt) {
+		rt.Close()
+		return fmt.Errorf("plugin %q was unloaded while loading", short)
+	}
 
 	if rt.HasFunction("load") {
 		if err := rt.CallVoid("load"); err != nil {
@@ -403,6 +495,18 @@ func (m *Manager) load(short string) error {
 	}
 	_, _ = logs.Write([]byte("[plugin] loaded " + short + "\n"))
 	return nil
+}
+
+func (m *Manager) publishRuntime(short string, inst *Instance, rt pluginRuntime) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.instances[short] != inst || inst.ctx.Err() != nil {
+		return false
+	}
+	inst.mu.Lock()
+	inst.runtime = rt
+	inst.mu.Unlock()
+	return true
 }
 
 // dropInstance removes a failed load from the manager: it detaches the
@@ -429,7 +533,6 @@ func (m *Manager) dropInstance(short string, inst *Instance) {
 	}
 	removeCronJobs(inst.cronJobs)
 	inst.runtime = nil
-	inst.host = nil
 	clear(inst.handlers)
 	inst.closeStaticRoots()
 	clear(inst.rpcMethods)
@@ -488,7 +591,6 @@ func (m *Manager) unload(short string) error {
 	}
 	removeCronJobs(inst.cronJobs)
 	inst.runtime = nil
-	inst.host = nil
 	clear(inst.handlers)
 	inst.closeStaticRoots()
 	clear(inst.rpcMethods)
@@ -698,15 +800,31 @@ func (m *Manager) list() []Info {
 			continue // mirror the theme list: skip unreadable entries
 		}
 		st := m.stateStore().get(short)
+		inst := m.instanceFor(short)
 		infos = append(infos, Info{
-			Plugin:    info,
-			Enabled:   st.Enabled,
-			Running:   m.instanceFor(short) != nil,
-			LastError: st.LastError,
+			Plugin:            info,
+			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
+			Enabled:           st.Enabled,
+			Running:           inst != nil && inst.running(),
+			LastError:         st.LastError,
 		})
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Short < infos[j].Short })
 	return infos
+}
+
+// LegacyReviewRequiredPlugins reports plugins actually stopped by the V1 migration.
+func LegacyReviewRequiredPlugins() []string {
+	names := make([]string, 0)
+	for _, item := range List() {
+		if !item.Enabled && item.LastError == errLegacyReviewRequired.Error() {
+			state := global.stateStore().get(item.Short)
+			if review, err := readPackage(state.ApprovedPackageDigest); err == nil && legacyReviewRequired(review) {
+				names = append(names, item.Short)
+			}
+		}
+	}
+	return names
 }
 
 // Delete removes an installed plugin: it unloads the runtime, deletes the
@@ -820,10 +938,11 @@ func validateDeclaredPageFile(short, name string, allowAdmin bool) error {
 	if !global.stateStore().get(short).Enabled {
 		return fmt.Errorf("plugin %q is not enabled", short)
 	}
-	info, err := readManifest(short)
-	if err != nil {
-		return err
+	inst := global.instanceFor(short)
+	if inst == nil || inst.ctx.Err() != nil {
+		return fmt.Errorf("plugin %q is not running", short)
 	}
+	info := inst.info
 	name = filepath.Clean(strings.TrimPrefix(name, "/"))
 	if !filepath.IsLocal(name) {
 		return fmt.Errorf("invalid plugin file path %q", name)
@@ -866,6 +985,17 @@ func validateDeclaredPageFile(short, name string, allowAdmin bool) error {
 		}
 		dir := filepath.Dir(pageFile)
 		if dir == "." {
+			// Admin pages at the archive root can load relative scripts and
+			// media from the package. Public root pages keep their narrower
+			// asset scope, and neither surface can open the entrypoint.
+			if allowAdmin && page.Visibility == models.PageVisibilityAdmin {
+				if _, asset := allowedRootPublicAssetExtensions[ext]; asset && ext != ".html" && ext != ".htm" && ext != ".txt" {
+					return nil
+				}
+				if ext == ".js" || ext == ".mjs" {
+					return nil
+				}
+			}
 			if filepath.Dir(name) == "." {
 				if _, ok := allowedRootPublicAssetExtensions[ext]; ok {
 					return nil
@@ -938,18 +1068,17 @@ func (m *Manager) hooksOf(kind hookKind) []*hookEntry {
 // during script evaluation; it takes the manager lock itself. matcher is
 // nil for unfiltered hooks; the plugin-declared body limit is captured at
 // registration so unloaded plugins never contribute a stale limit.
-func (m *Manager) registerHook(short string, kind hookKind, fn moejs.Value, matcher *hookMatcher) {
+func (m *Manager) registerHook(inst *Instance, kind hookKind, callback pluginHookCallback, matcher *hookMatcher) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inst := m.instances[short]
-	if inst == nil {
-		return
+	if m.instances[inst.info.Short] != inst {
+		return errNotLoaded
 	}
-	inst.mu.RLock()
-	host := inst.host
-	bodyLimit := inst.info.Permissions.MaxHTTPBodyBytes
-	inst.mu.RUnlock()
-	m.hooks = append(m.hooks, &hookEntry{short: short, kind: kind, fn: fn, host: host, matcher: matcher, bodyLimit: bodyLimit})
+	m.hooks = append(m.hooks, &hookEntry{
+		short: inst.info.Short, kind: kind, handler: callback, ctx: inst.ctx,
+		matcher: matcher, bodyLimit: inst.info.Permissions.MaxHTTPBodyBytes,
+	})
+	return nil
 }
 
 // removeHooksLocked drops all hooks of one plugin. The caller must hold the
@@ -975,13 +1104,15 @@ func (m *Manager) injectsSnapshot() []*injectEntry {
 // registerInject appends one plugin's HTML head/body fragments. Called from
 // the plugin's own event loop during script evaluation; it takes the manager
 // lock itself.
-func (m *Manager) registerInject(short, head, body string) {
+func (m *Manager) registerInject(inst *Instance, head, body string) error {
+	short := inst.info.Short
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.instances[short] == nil {
-		return
+	if m.instances[short] != inst {
+		return errNotLoaded
 	}
 	m.injects = append(m.injects, &injectEntry{short: short, head: head, body: body})
+	return nil
 }
 
 // removeInjectsLocked drops all injection fragments of one plugin. The
@@ -1043,6 +1174,9 @@ func approvalPermissionsHash(p models.PluginPermissions) string {
 		AllowListen:        p.AllowListen,
 		AllowAllFileAccess: p.AllowAllFileAccess,
 	})
+	if p.AllowSystemRPC {
+		data = append(data, "\nlegacy-system-rpc-operation-grants-v1"...)
+	}
 	sum := sha256.Sum256(data)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }

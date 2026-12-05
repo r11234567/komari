@@ -7,6 +7,9 @@ package models
 // backend passes the value through and the frontend resolves it against the
 // current locale.
 type Plugin struct {
+	APIVersion    uint32            `json:"apiVersion,omitempty"`
+	AgentTasks    []string          `json:"agentTasks,omitempty"`
+	AgentExports  []string          `json:"agentExports,omitempty"`
 	Name          any               `json:"name"`
 	Short         string            `json:"short"` // directory name under data/plugin
 	Description   any               `json:"description"`
@@ -31,7 +34,7 @@ type Plugin struct {
 // inside the plugin directory.
 type PluginPermissions struct {
 	Node                bool  `json:"node"`                // Node.js compatibility modules (runtime setting, not approval-relevant)
-	AllowSystemRPC      bool  `json:"allowSystemRPC"`      // server.call: call system RPC methods with admin authority
+	AllowSystemRPC      bool  `json:"allowSystemRPC"`      // server.call: approved compatibility operations and allowlisted RPC reads
 	AllowRoutes         bool  `json:"allowRoutes"`         // server.route: register HTTP routes on the host engine
 	AllowHooks          bool  `json:"allowHooks"`          // server.hook: modify HTTP requests/responses and intercept WebSocket connections/frames
 	AllowHTMLInject     bool  `json:"allowHTMLInject"`     // server.injectHTML: embed CSS/JS into every HTML response

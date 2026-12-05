@@ -54,7 +54,9 @@ func SetConnectedClients(uuid string, conn *connection.SafeConn) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	wasOnline := livePresenceLocked(uuid)
 	connectedClients[uuid] = conn
+	publishPresenceLocked(uuid, wasOnline)
 }
 
 func SetClientProtocolVersion(uuid string, version int) {
@@ -226,15 +228,18 @@ func DeleteClientConditionally(uuid string, connToRemove *connection.SafeConn) {
 
 	// 检查当前 map 里的 conn 是否就是要删除的这一个
 	if currentConn, exists := connectedClients[uuid]; exists && currentConn == connToRemove {
+		wasOnline := trackedPresenceLocked(uuid)
 		delete(connectedClients, uuid)
 		delete(connectedClientProtocol, uuid)
 		delete(v2Capabilities, uuid)
 		delete(connectCapabilities, uuid)
 		clearConnectInstallation(uuid)
+		publishPresenceLocked(uuid, wasOnline)
 	}
 }
 func DeleteConnectedClients(uuid string) {
 	mu.Lock()
+	wasOnline := trackedPresenceLocked(uuid)
 	conn := connectedClients[uuid]
 	delete(connectedClients, uuid)
 	delete(connectedClientProtocol, uuid)
@@ -244,6 +249,7 @@ func DeleteConnectedClients(uuid string) {
 	delete(presenceOnly, uuid)
 	delete(latestReport, uuid)
 	delete(recentReports, uuid)
+	publishPresenceLocked(uuid, wasOnline)
 	mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
@@ -260,10 +266,12 @@ func KeepAlivePresence(uuid string, connectionID int64, ttl time.Duration) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	wasOnline := livePresenceLocked(uuid)
 	presenceOnly[uuid] = struct {
 		id     int64
 		expire time.Time
 	}{id: connectionID, expire: time.Now().Add(ttl)}
+	publishPresenceLocked(uuid, wasOnline)
 }
 
 func hasLivePresence(uuid string) bool {
@@ -282,16 +290,17 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	wasOnline := trackedPresenceLocked(uuid)
 	if present {
+		wasOnline = livePresenceLocked(uuid)
 		presenceOnly[uuid] = struct {
 			id     int64
 			expire time.Time
 		}{id: connectionID, expire: time.Now().Add(defaultPresenceTTL)}
-		return
-	}
-	if cur, ok := presenceOnly[uuid]; ok && cur.id == connectionID {
+	} else if cur, ok := presenceOnly[uuid]; ok && cur.id == connectionID {
 		delete(presenceOnly, uuid)
 	}
+	publishPresenceLocked(uuid, wasOnline)
 }
 
 // GetAllOnlineUUIDs returns a de-duplicated list of online UUIDs from both WebSocket and non-WebSocket agents.

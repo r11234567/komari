@@ -1,15 +1,33 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 
 	"github.com/komari-monitor/komari/cmd"
+	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/utils"
 	logger "github.com/komari-monitor/komari/utils/log"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "plugin-sandbox-check" {
+		if err := plugin.CheckWorkerSandbox(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("Plugin Worker sandbox ready")
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == plugin.WorkerProcessArg {
+		if err := plugin.RunWorker(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	plugin.RequireWorker()
 	// Version probes are consumed by the updater and must contain no log prefix.
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		cmd.Execute()

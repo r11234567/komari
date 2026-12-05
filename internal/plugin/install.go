@@ -65,7 +65,24 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 	if err := validateManifest(&info); err != nil {
 		return info, err
 	}
+	if err := checkPluginRuntimePolicy(info); err != nil {
+		return info, err
+	}
+	if err := checkArchiveEntryPolicy(r.File, info.Entry); err != nil {
+		return info, err
+	}
 	if err := CheckKomariVersion(info.Komari); err != nil {
+		return info, err
+	}
+	// Even the trusted installer needs an entry review for legacy system RPC.
+	// Staging records the inspected entry without granting Agent jobs.
+	var digest string
+	if info.Permissions.AllowSystemRPC {
+		_, digest, err = stageZip(zipPath, "Trusted installation", info.Short, info.Version)
+	} else {
+		digest, err = digestFile(zipPath)
+	}
+	if err != nil {
 		return info, err
 	}
 
@@ -94,14 +111,13 @@ func InstallZip(zipPath string) (models.Plugin, error) {
 			return info, fmt.Errorf("plugin page %s does not exist", page.File)
 		}
 	}
-	digest, err := digestFile(zipPath)
-	if err != nil {
-		return info, err
-	}
 	if err = writeReceipt(dir, digest); err != nil {
 		return info, err
 	}
 	st := global.stateStore().get(info.Short)
+	if st.ApprovedPackageDigest != "" && st.ApprovedPackageDigest != digest {
+		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
+	}
 	st.ApprovedPackageDigest = digest
 	if err = global.stateStore().set(info.Short, st); err != nil {
 		return info, err

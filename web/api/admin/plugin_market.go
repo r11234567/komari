@@ -49,6 +49,7 @@ type PluginMarketPlugin struct {
 	Komari      string `json:"komari"`
 	Compatible  bool   `json:"compatible"`
 	Retired     bool   `json:"retired,omitempty"`
+	Restriction string `json:"restriction,omitempty"`
 	Installable bool   `json:"installable"`
 	SourceID    string `json:"source_id,omitempty"`
 	SourceName  string `json:"source_name,omitempty"`
@@ -57,7 +58,8 @@ type PluginMarketPlugin struct {
 func (p *PluginMarketPlugin) setPackageAvailability() {
 	p.Compatible = plugin.CheckKomariVersion(p.Komari) == nil
 	p.Retired = plugin.IsRetiredPlugin(p.Short)
-	p.Installable = p.Compatible && !p.Retired && p.Download != "" && p.SHA256 != ""
+	p.Restriction = plugin.MarketRestriction(p.Short)
+	p.Installable = p.Compatible && p.Restriction == "" && p.Download != "" && p.SHA256 != ""
 }
 
 type pluginMarketCatalog struct {
@@ -316,6 +318,10 @@ func InstallPluginFromMarket(c *gin.Context) {
 	}
 	if selected.Retired {
 		api.RespondError(c, http.StatusBadRequest, "This plugin is retired")
+		return
+	}
+	if selected.Restriction != "" {
+		api.RespondError(c, http.StatusBadRequest, "This plugin is blocked or does not apply to this fork")
 		return
 	}
 	if err := plugin.CheckKomariVersion(selected.Komari); err != nil {

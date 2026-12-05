@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +35,8 @@ const maxStoredPackages = 64
 type PackageReview struct {
 	Plugin           models.Plugin `json:"plugin"`
 	Digest           string        `json:"digest"`
+	EntrySHA256      string        `json:"entry_sha256,omitempty"`
+	LegacyAgentTasks []string      `json:"legacy_agent_tasks"`
 	Source           string        `json:"source"`
 	PermissionsHash  string        `json:"permissions_hash"`
 	CreatedAt        time.Time     `json:"created_at"`
@@ -47,6 +50,26 @@ type PackageReview struct {
 
 func (p PackageReview) Targets() []string {
 	return []string{p.Plugin.Short, p.Digest, p.Plugin.Version, p.PermissionsHash, p.CurrentDigest}
+}
+
+func legacyReviewRequired(p PackageReview) bool {
+	return p.Plugin.APIVersion < 2 && p.Plugin.Permissions.AllowSystemRPC &&
+		(p.EntrySHA256 == "" || p.LegacyAgentTasks == nil)
+}
+
+func (p *PackageReview) inspectEntry(dir string) error {
+	if len(p.Plugin.AgentTasks) == 0 && !p.Plugin.Permissions.AllowSystemRPC {
+		return nil
+	}
+	source, err := os.ReadFile(filepath.Join(dir, p.Plugin.Entry))
+	if err != nil {
+		return err
+	}
+	p.EntrySHA256 = scriptSHA256(source)
+	if p.Plugin.APIVersion < 2 {
+		p.LegacyAgentTasks = reviewedLegacyTasks(dir, p.Plugin.Entry, source)
+	}
+	return nil
 }
 
 func packageDir() string { return filepath.Join(datadir.Resolve(DataDir), ".packages") }
@@ -210,6 +233,12 @@ func unpackPackage(path string) (models.Plugin, string, error) {
 	if e = validateManifest(&info); e != nil {
 		return info, "", e
 	}
+	if e = checkPluginRuntimePolicy(info); e != nil {
+		return info, "", e
+	}
+	if e = checkArchiveEntryPolicy(r.File, info.Entry); e != nil {
+		return info, "", e
+	}
 	if len(info.Short) > 128 || len(info.Version) > 256 {
 		return info, "", errors.New("plugin identity/version exceeds review limits")
 	}
@@ -326,10 +355,13 @@ func stageZip(path, source, expectedShort, expectedVersion string) (models.Plugi
 	if count >= maxStoredPackages || used+n > maxPackageStoreBytes {
 		return empty, "", errors.New("plugin package storage limit reached; discard unused packages first")
 	}
+	review := PackageReview{Plugin: info, Digest: digest, Source: source, PermissionsHash: packagePermissions(info.Permissions), CreatedAt: time.Now().UTC()}
+	if e = review.inspectEntry(dir); e != nil {
+		return empty, "", e
+	}
 	if e = os.Rename(f.Name(), packagePath(digest, ".zip")); e != nil {
 		return empty, "", e
 	}
-	review := PackageReview{Plugin: info, Digest: digest, Source: source, PermissionsHash: packagePermissions(info.Permissions), CreatedAt: time.Now().UTC()}
 	if e = savePackage(review); e != nil {
 		_ = os.Remove(packagePath(digest, ".zip"))
 		return empty, "", e
@@ -406,12 +438,32 @@ func snapshotInstalled(short string) error {
 }
 
 func receiptDigest(short string) string {
+	if !validShort(short) || !filepath.IsLocal(short) {
+		return ""
+	}
+	root, err := os.OpenRoot(datadir.Resolve(DataDir))
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	pluginRoot, err := root.OpenRoot(short)
+	if err != nil {
+		return ""
+	}
+	defer pluginRoot.Close()
+	file, err := pluginRoot.Open(packageReceipt)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+
+	const maxReceiptBytes = 1024
+	b, err := io.ReadAll(io.LimitReader(file, maxReceiptBytes+1))
+	if err != nil || len(b) > maxReceiptBytes {
+		return ""
+	}
 	var receipt struct {
 		Digest string `json:"digest"`
-	}
-	b, e := os.ReadFile(filepath.Join(datadir.Resolve(DataDir), short, packageReceipt))
-	if e != nil || len(b) > 1024 {
-		return ""
 	}
 	if json.Unmarshal(b, &receipt) != nil || !validDigest(receipt.Digest) {
 		return ""
@@ -429,7 +481,7 @@ func packageApproved(short string, st PluginState) bool {
 // Reuse only the live grant of this installed identity, never a historical or
 // revoked package. Runtime settings are separate from special capabilities.
 func canReusePackageApproval(candidate PackageReview) bool {
-	if candidate.Revoked {
+	if candidate.Revoked || checkPluginRuntimePolicy(candidate.Plugin) != nil || checkPluginEntryPolicy(candidate.EntrySHA256) != nil {
 		return false
 	}
 	short := candidate.Plugin.Short
@@ -441,8 +493,17 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || approved.Revoked || approved.ApprovedAt == nil || approved.Plugin.Short != short {
 		return false
 	}
+	if legacyReviewRequired(approved) || legacyReviewRequired(candidate) ||
+		!slices.Equal(approved.LegacyAgentTasks, candidate.LegacyAgentTasks) {
+		return false
+	}
 	installed, err := readManifest(short)
 	if err != nil || st.ApprovedPermissionsHash != approvalPermissionsHash(installed.Permissions) {
+		return false
+	}
+	if installed.APIVersion != candidate.Plugin.APIVersion ||
+		(len(candidate.Plugin.AgentTasks) != 0 || len(candidate.LegacyAgentTasks) != 0 || len(st.PluginJobTargets) != 0) &&
+			candidate.Digest != st.ApprovedPackageDigest {
 		return false
 	}
 	return !permissionsExpand(installed.Permissions, candidate.Plugin.Permissions)
@@ -523,11 +584,11 @@ func ListPackages() ([]PackageReview, error) {
 	for _, installed := range global.list() {
 		digest := receiptDigest(installed.Short)
 		if digest == "" {
-			if e := snapshotInstalled(installed.Short); e != nil {
+			if e := snapshotInstalled(installed.Short); e != nil && !errors.Is(e, errPluginPolicy) {
 				return nil, e
 			}
 		} else if _, e := readPackage(digest); os.IsNotExist(e) {
-			if e = snapshotInstalled(installed.Short); e != nil {
+			if e = snapshotInstalled(installed.Short); e != nil && !errors.Is(e, errPluginPolicy) {
 				return nil, e
 			}
 		}
@@ -558,7 +619,7 @@ func ListPackages() ([]PackageReview, error) {
 		}
 		if p.CurrentDigest == p.Digest {
 			p.Status = "installed"
-			if packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
+			if !legacyReviewRequired(p) && packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
 				p.Status = "approved"
 			}
 		}
@@ -631,8 +692,8 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		if info.Short != short {
 			return errors.New("archive identity mismatch")
 		}
-		if IsRetiredPlugin(short, info.Short) {
-			return errors.New("legacy Passkey plugin is retired; configure native Passkey instead")
+		if err := p.inspectEntry(dir); err != nil {
+			return err
 		}
 	}
 	if action == "discard" && p.CurrentDigest == digest {
@@ -656,6 +717,12 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 			st := global.stateStore().get(short)
 			st.Enabled = false
 			st.ApprovedPackageDigest = ""
+			st.PluginJobPackageDigest = ""
+			st.PluginJobTargets = nil
+			st.PluginJobTargetDraft = nil
+			st.WorkerEgressGrants = nil
+			st.WorkerEgressDraft = nil
+			st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 			if e = global.stateStore().set(short, st); e != nil {
 				return e
 			}
@@ -668,7 +735,8 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		return errors.Join(e, savePackage(p))
 	}
 	old := global.stateStore().get(short)
-	if p.CurrentDigest == digest && packageApproved(short, old) {
+	if !p.RequiresApproval && p.CurrentDigest == digest && packageApproved(short, old) &&
+		old.ApprovedPermissionsHash == approvalPermissionsHash(p.Plugin.Permissions) {
 		p.ApprovedAt = &now
 		p.ApprovedBy = actor
 		p.Revoked = false
@@ -755,6 +823,18 @@ func activatePrepared(short, digest, prepared string, old PluginState, enabled b
 	st.Enabled = false
 	st.LastError = ""
 	st.ApprovedPackageDigest = digest
+	if old.PluginJobPackageDigest == old.ApprovedPackageDigest && len(old.PluginJobTargets) != 0 {
+		st.PluginJobTargetDraft = old.PluginJobTargets
+	}
+	st.PluginJobPackageDigest = ""
+	st.PluginJobTargets = nil
+	if len(old.WorkerEgressGrants) != 0 {
+		st.WorkerEgressDraft = slices.Clone(old.WorkerEgressGrants)
+	}
+	st.WorkerEgressGrants = nil
+	if old.ApprovedPackageDigest != "" {
+		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
+	}
 	info, e := readManifest(short)
 	if e != nil {
 		return restore(e)

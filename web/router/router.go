@@ -41,6 +41,7 @@ func legacyRemoteCompatEnabled() bool {
 func Register(r *gin.Engine) func() error {
 	registerHealthRoute(r)
 	registerPublicReadRoutes(r)
+	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 	registerPanelAuthAndSystemRoutes(r)
 	registerAgentRoutes(r)
 	closeExports := registerAdminRoutes(r)
@@ -314,6 +315,12 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	// komari.admin.v1.MaintenanceService；对应 admin:* 方法仍在 /api/rpc2 上保留。
 
 	g.GET("/plugin-icon/:short/*filepath", admin.ServePluginIcon)
+	g.GET("/plugin-sandbox/status", admin.CheckPluginSandbox)
+	g.GET("/plugin-review/pending", admin.ListPluginsAwaitingLegacyReview)
+	g.GET("/plugin-egress/:short", admin.GetPluginEgress)
+	g.GET("/plugin-target-draft/:short", admin.GetPluginJobTargetDraft)
+	g.POST("/plugin-egress/:short", admin.SetPluginEgress)
+	g.POST("/plugin-page/bridge", admin.CallPluginPageBridge)
 	pluginGroup := g.Group("/plugin")
 	{
 		pluginGroup.GET("/list", jsonRpc.Bind("admin:listPlugins"))
