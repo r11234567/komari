@@ -721,6 +721,7 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 			st.PluginJobTargets = nil
 			st.PluginJobTargetDraft = nil
 			st.WorkerEgressGrants = nil
+			st.WorkerEgressDraft = nil
 			st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 			if e = global.stateStore().set(short, st); e != nil {
 				return e
@@ -827,6 +828,9 @@ func activatePrepared(short, digest, prepared string, old PluginState, enabled b
 	}
 	st.PluginJobPackageDigest = ""
 	st.PluginJobTargets = nil
+	if len(old.WorkerEgressGrants) != 0 {
+		st.WorkerEgressDraft = slices.Clone(old.WorkerEgressGrants)
+	}
 	st.WorkerEgressGrants = nil
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()

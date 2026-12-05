@@ -20,7 +20,6 @@ const maxWorkerDialRequest = 512
 const workerEgressIdleTimeout = 2 * time.Minute
 
 var errWorkerEgressPolicy = errors.New("blocked by plugin network policy")
-var cloudPlatformIPv4 = netip.MustParseAddr("168.63.129.16")
 
 type workerDialRequest struct {
 	Network string
@@ -35,12 +34,12 @@ type workerEgress struct {
 	listener *net.UnixListener
 	cancel   context.CancelFunc
 	done     chan struct{}
-	allowed  func(EgressGrant) bool
+	allowed  func(string, netip.Addr) (EgressGrant, bool, bool)
 	mu       sync.Mutex
 	private  map[*net.TCPConn]EgressGrant
 }
 
-func startWorkerEgress(ctx context.Context, dir string, allowed func(EgressGrant) bool) (*workerEgress, error) {
+func startWorkerEgress(ctx context.Context, dir string, allowed func(string, netip.Addr) (EgressGrant, bool, bool)) (*workerEgress, error) {
 	path := filepath.Join(dir, "egress.sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -117,13 +116,35 @@ type workerDialReply struct {
 	Error  string
 }
 
-func (b *workerEgress) validatePrivate(endpoint, address string) (EgressGrant, bool) {
+func (b *workerEgress) checkDestination(network, endpoint, address string, raw syscall.RawConn) (EgressGrant, bool, error) {
+	workerEgressPolicyMu.RLock()
+	defer workerEgressPolicyMu.RUnlock()
+	return b.checkDestinationLocked(network, endpoint, address, raw)
+}
+
+func (b *workerEgress) checkDestinationLocked(network, endpoint, address string, raw syscall.RawConn) (EgressGrant, bool, error) {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return EgressGrant{}, false
+		return EgressGrant{}, false, errWorkerEgressPolicy
 	}
-	grant, err := ValidateEgressGrant(EgressGrant{Endpoint: endpoint, IP: host})
-	return grant, err == nil && b.allowed != nil && b.allowed(grant)
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" || localPanelEgress(endpoint, ip.Unmap()) {
+		return EgressGrant{}, false, errWorkerEgressPolicy
+	}
+	ip = ip.Unmap()
+	if b.allowed != nil {
+		grant, matches, hasPolicy := b.allowed(endpoint, ip)
+		if hasPolicy {
+			if matches && grantableEgressIP(ip) {
+				return grant, true, nil
+			}
+			return EgressGrant{}, false, errWorkerEgressPolicy
+		}
+	}
+	if rejectWorkerEgressAddress(network, address, raw) != nil {
+		return EgressGrant{}, false, errWorkerEgressPolicy
+	}
+	return EgressGrant{}, false, nil
 }
 
 func (b *workerEgress) revoke(grant EgressGrant) {
@@ -154,15 +175,8 @@ func (b *workerEgress) serveDial(ctx context.Context, conn *net.UnixConn) error 
 	}
 	dialer := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	dialer.Control = func(network, address string, raw syscall.RawConn) error {
-		if rejectWorkerEgressAddress(network, address, raw) == nil {
-			return nil
-		}
-		workerEgressPolicyMu.RLock()
-		defer workerEgressPolicyMu.RUnlock()
-		if _, ok := b.validatePrivate(endpoint, address); ok {
-			return nil
-		}
-		return errWorkerEgressPolicy
+		_, _, err := b.checkDestination(network, endpoint, address, raw)
+		return err
 	}
 	// Detect abandonment during DNS resolution or TCP connect. Requests send
 	// only the address until the broker acknowledges it.
@@ -201,19 +215,19 @@ func (b *workerEgress) serveDial(ctx context.Context, conn *net.UnixConn) error 
 		return context.Canceled
 	}
 	tcp := upstream.(*net.TCPConn)
-	if rejectWorkerEgressAddress(request.Network, tcp.RemoteAddr().String(), nil) != nil {
-		workerEgressPolicyMu.RLock()
-		grant, ok := b.validatePrivate(endpoint, tcp.RemoteAddr().String())
-		if ok {
-			b.mu.Lock()
-			b.private[tcp] = grant
-			b.mu.Unlock()
-		}
-		workerEgressPolicyMu.RUnlock()
-		if !ok {
-			_ = writeWorkerFrame(conn, workerDialReply{Error: "policy"}, maxWorkerDialRequest)
-			return errWorkerEgressPolicy
-		}
+	workerEgressPolicyMu.RLock()
+	grant, private, err := b.checkDestinationLocked(request.Network, endpoint, tcp.RemoteAddr().String(), nil)
+	if private {
+		b.mu.Lock()
+		b.private[tcp] = grant
+		b.mu.Unlock()
+	}
+	workerEgressPolicyMu.RUnlock()
+	if err != nil {
+		_ = writeWorkerFrame(conn, workerDialReply{Error: "policy"}, maxWorkerDialRequest)
+		return err
+	}
+	if private {
 		defer func() {
 			b.mu.Lock()
 			delete(b.private, tcp)

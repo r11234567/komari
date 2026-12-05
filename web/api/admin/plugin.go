@@ -93,7 +93,11 @@ func CheckPluginSandbox(c *gin.Context) {
 		return
 	}
 	pluginSandboxCheck.Lock()
-	if time.Since(pluginSandboxCheck.checkedAt) >= 30*time.Second {
+	maxAge := 30 * time.Second
+	if c.Query("refresh") == "1" {
+		maxAge = 3 * time.Second
+	}
+	if time.Since(pluginSandboxCheck.checkedAt) >= maxAge {
 		pluginSandboxCheck.detail = ""
 		if err := plugin.CheckWorkerSandbox(); err != nil {
 			detail := []rune(err.Error())
@@ -102,9 +106,10 @@ func CheckPluginSandbox(c *gin.Context) {
 		pluginSandboxCheck.checkedAt = time.Now()
 	}
 	detail := pluginSandboxCheck.detail
+	checkedAt := pluginSandboxCheck.checkedAt
 	pluginSandboxCheck.Unlock()
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail,
+	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail, "checkedAt": checkedAt,
 		"docker":       strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_DEPLOYMENT")), "docker"),
 		"legacyEgress": strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true")})
 }
@@ -113,13 +118,13 @@ func GetPluginEgress(c *gin.Context) {
 	if !requirePluginAdministrator(c) {
 		return
 	}
-	digest, grants, revision, err := plugin.PluginEgress(c.Param("short"))
+	digest, grants, draft, revision, err := plugin.PluginEgress(c.Param("short"))
 	if err != nil {
 		api.RespondError(c, http.StatusConflict, err.Error())
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"digest": digest, "grants": grants, "revision": strconv.FormatUint(revision, 10)})
+	c.JSON(http.StatusOK, gin.H{"digest": digest, "grants": grants, "draft": draft, "revision": strconv.FormatUint(revision, 10)})
 }
 
 func ListPluginsAwaitingLegacyReview(c *gin.Context) {
@@ -144,12 +149,14 @@ func SetPluginEgress(c *gin.Context) {
 	if c.IsAborted() {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
 	var request struct {
-		Digest   string             `json:"digest"`
-		Revision string             `json:"revision"`
-		Grant    plugin.EgressGrant `json:"grant"`
-		Remove   bool               `json:"remove"`
+		Digest   string               `json:"digest"`
+		Revision string               `json:"revision"`
+		Grant    *plugin.EgressGrant  `json:"grant"`
+		Grants   []plugin.EgressGrant `json:"grants"`
+		Remove   bool                 `json:"remove"`
+		Preview  bool                 `json:"preview"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.Status(http.StatusBadRequest)
@@ -161,9 +168,33 @@ func SetPluginEgress(c *gin.Context) {
 		return
 	}
 	short := c.Param("short")
-	grant, err := plugin.ValidateEgressGrant(request.Grant)
-	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+	grants := request.Grants
+	if request.Grant != nil {
+		if grants != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		grants = []plugin.EgressGrant{*request.Grant}
+	}
+	if request.Remove && (request.Preview || len(grants) != 1) {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	if !request.Remove {
+		grants, err = plugin.ValidateEgressGrants(grants)
+		if err != nil {
+			api.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if request.Preview {
+		digest, _, _, current, err := plugin.PluginEgress(short)
+		if err != nil || digest != request.Digest || current != revision {
+			api.RespondError(c, http.StatusConflict, plugin.ErrEgressConflict.Error())
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, grants)
 		return
 	}
 	session, _ := c.Cookie(security.SessionCookieName)
@@ -175,9 +206,13 @@ func SetPluginEgress(c *gin.Context) {
 	ctx := rpc.NewContextWithMeta(c.Request.Context(), &rpc.ContextMeta{
 		Principal: principal, UserUUID: principal.UserUUID, SessionToken: session,
 	})
-	err = plugin.SetPluginEgress(short, request.Digest, revision, grant, request.Remove, func() error {
+	targets := []string{short, request.Digest, request.Revision}
+	for _, grant := range grants {
+		targets = append(targets, grant.Endpoint, grant.Destination())
+	}
+	err = plugin.SetPluginEgress(short, request.Digest, revision, grants, request.Remove, func() error {
 		return credentialaction.RequireAction(credentialaction.WithToken(ctx, c.GetHeader(credentialaction.Header)),
-			"plugin-egress:add", short, request.Digest, request.Revision, request.Grant.Endpoint, request.Grant.IP)
+			"plugin-egress:add", targets...)
 	})
 	if err != nil {
 		status := http.StatusForbidden
@@ -187,8 +222,10 @@ func SetPluginEgress(c *gin.Context) {
 		api.RespondError(c, status, err.Error())
 		return
 	}
-	auditlog.Log(c.ClientIP(), principal.UserUUID, "update plugin egress:"+short+":"+grant.Endpoint+":"+grant.IP+
-		":remove="+strconv.FormatBool(request.Remove), "info")
+	for _, grant := range grants {
+		auditlog.Log(c.ClientIP(), principal.UserUUID, "update plugin egress:"+short+":"+grant.Endpoint+":"+grant.Destination()+
+			":remove="+strconv.FormatBool(request.Remove), "info")
+	}
 	c.Status(http.StatusNoContent)
 }
 

@@ -29,6 +29,7 @@ type PluginState struct {
 	PluginJobTargetRevision uint64           `json:"plugin_job_target_revision,omitempty"`
 	LegacyDataAccess        LegacyDataAccess `json:"legacy_data_access,omitzero"`
 	WorkerEgressGrants      []EgressGrant    `json:"worker_egress_grants,omitempty"`
+	WorkerEgressDraft       []EgressGrant    `json:"worker_egress_draft,omitempty"`
 	WorkerEgressRevision    uint64           `json:"worker_egress_revision,omitempty"`
 }
 

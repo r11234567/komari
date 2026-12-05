@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"runtime/metrics"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,10 +133,21 @@ func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest str
 		}
 	}()
 	approvedDigest := receiptDigest(inst.info.Short)
-	worker.egress, err = startWorkerEgress(ctx, socketDir, func(grant EgressGrant) bool {
+	worker.egress, err = startWorkerEgress(ctx, socketDir, func(endpoint string, ip netip.Addr) (EgressGrant, bool, bool) {
 		state := m.stateStore().get(inst.info.Short)
-		return inst.ctx.Err() == nil && approvedDigest != "" && state.ApprovedPackageDigest == approvedDigest &&
-			slices.Contains(state.WorkerEgressGrants, grant)
+		if inst.ctx.Err() != nil || approvedDigest == "" || state.ApprovedPackageDigest != approvedDigest {
+			return EgressGrant{}, false, true
+		}
+		hasPolicy := false
+		for _, grant := range state.WorkerEgressGrants {
+			if grant.Endpoint == endpoint {
+				hasPolicy = true
+				if grant.matchesIP(ip) {
+					return grant, true, true
+				}
+			}
+		}
+		return EgressGrant{}, false, hasPolicy
 	})
 	if err != nil {
 		return nil, err

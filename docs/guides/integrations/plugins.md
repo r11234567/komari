@@ -99,9 +99,12 @@ on a native Linux panel.
 Open Plugin Management for the sandbox status, or run
 `/app/komari plugin-sandbox-check` as the panel user in the container.
 To allow a plugin to reach a private service, open **Private network** on
-that plugin and approve the exact TCP host, port and destination IP. Grants
-take effect immediately and apply to the installed package digest. Review
-them again after installing a package with a different digest.
+that plugin and approve the exact TCP host and port. Use a fixed destination IP
+for services with stable addresses, including shared IPv4 addresses on Tailscale.
+For a container whose address changes, enter its DNS name and the CIDR of its
+private network. Every connection is checked against the approved destination.
+Grants apply to the installed package digest. After a package update, select
+the previous destinations you still trust and approve them together.
 Deployments that set `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` must migrate the
 required destinations to individual plugin grants.
 
