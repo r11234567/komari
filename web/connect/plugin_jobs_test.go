@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +12,11 @@ import (
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/credentialaction"
 	pluginapp "github.com/komari-monitor/komari/internal/plugin"
+	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 	"github.com/stretchr/testify/require"
@@ -39,13 +43,14 @@ func TestPluginJobServiceRejectsLegacyAndForeignAgentIdentity(t *testing.T) {
 
 func TestWatchPluginJobTargetsPublishesEligibilityAndPause(t *testing.T) {
 	admin, _, _ := actionFixture(t)
-	row := pluginManifestFixture(t, `{"short":"proof","name":"Probe fixture","version":"1","apiVersion":2,"agentTasks":["http.probe"]}`)
+	row := pluginManifestFixture(t, `{"short":"proof","name":"Probe fixture","version":"1","apiVersion":2,"agentTasks":["http.probe","export.read"],"agentExports":["reports"]}`)
 	require.NoError(t, pluginapp.DecidePackage("proof", row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
 	for _, node := range []models.Client{
 		{UUID: "target-linux", Token: "test-linux", Name: "Linux"},
 		{UUID: "target-offline", Token: "test-offline", Name: "Offline"},
 	} {
 		require.NoError(t, dbcore.GetDBInstance().Create(&node).Error)
+		t.Cleanup(func() { dbcore.GetDBInstance().Delete(&node) })
 	}
 	_, handler := pluginjobv1connect.NewPluginJobServiceHandler(&pluginJobService{})
 	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,27 +68,102 @@ func TestWatchPluginJobTargetsPublishesEligibilityAndPause(t *testing.T) {
 		require.True(t, stream.Receive(), "%v", stream.Err())
 		return stream.Msg().GetSnapshot()
 	}
-	require.Empty(t, next().GetTargets())
-	attach := func(challenge byte, tasks ...*pluginjobv1.TaskRef) *pluginapp.PluginJobAgent {
+	nodeStatus := func() *pluginjobv1.PluginJobTarget {
+		t.Helper()
+		targets := next().GetTargets()
+		offline := slices.IndexFunc(targets, func(target *pluginjobv1.PluginJobTarget) bool { return target.GetAgentId() == "target-offline" })
+		require.NotEqual(t, -1, offline)
+		require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, targets[offline].GetTasks()[0].GetAvailability())
+		linux := slices.IndexFunc(targets, func(target *pluginjobv1.PluginJobTarget) bool { return target.GetAgentId() == "target-linux" })
+		require.NotEqual(t, -1, linux)
+		return targets[linux]
+	}
+	taskStatus := func(target *pluginjobv1.PluginJobTarget, name string) *pluginjobv1.PluginJobTaskStatus {
+		t.Helper()
+		index := slices.IndexFunc(target.GetTasks(), func(task *pluginjobv1.PluginJobTaskStatus) bool { return task.GetTask() == name })
+		require.NotEqual(t, -1, index)
+		return target.GetTasks()[index]
+	}
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, nodeStatus().GetTasks()[0].GetAvailability())
+	attach := func(challenge byte, state pluginjobv1.ProbePolicyState, exports []string, tasks ...*pluginjobv1.TaskRef) *pluginapp.PluginJobAgent {
 		t.Helper()
 		agent, err := pluginapp.PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
 			AgentId: "target-linux", Availability: pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED,
-			StreamChallenge: append(make([]byte, 31), challenge), Versioned: &pluginjobv1.VersionedTaskCapabilities{PolicyTasks: tasks},
+			StreamChallenge: append(make([]byte, 31), challenge),
+			Versioned:       &pluginjobv1.VersionedTaskCapabilities{PolicyTasks: tasks, ExportNames: exports, ProbePolicyState: state},
 		})
 		require.NoError(t, err)
 		t.Cleanup(func() { pluginapp.PluginJobs.Detach(agent) })
 		return agent
 	}
-	attach(1, &pluginjobv1.TaskRef{Name: "http.probe", Version: 1})
-	targets := next().GetTargets()
-	require.Len(t, targets, 1)
-	require.Equal(t, "target-linux", targets[0].GetAgentId())
-	require.False(t, targets[0].GetSelected())
+	attach(1, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED, nil)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_PROBES_DISABLED, taskStatus(nodeStatus(), "http.probe").GetAvailability())
+	attach(2, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED, nil)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_PANEL_KEY_REQUIRED, taskStatus(nodeStatus(), "http.probe").GetAvailability())
+	httpProbe := &pluginjobv1.TaskRef{Name: "http.probe", Version: 1}
+	attach(3, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED, nil, httpProbe)
+	status := taskStatus(nodeStatus(), "export.read")
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_EXPORT_REQUIRED, status.GetAvailability())
+	require.Equal(t, []string{"reports"}, status.GetMissingExports())
+	attach(4, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED, []string{"reports"}, httpProbe, &pluginjobv1.TaskRef{Name: "export.read", Version: 1})
+	node := nodeStatus()
+	require.False(t, node.GetSelected())
+	require.True(t, taskStatus(node, "export.read").GetLocallyApproved())
 	require.NoError(t, pluginapp.SetPluginJobTargets("proof", row.Digest, []string{"target-linux"}, 0, func() error { return nil }))
-	require.True(t, next().GetTargets()[0].GetSelected())
-	attach(2)
-	targets = next().GetTargets()
-	require.Len(t, targets, 1)
-	require.True(t, targets[0].GetSelected())
-	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, targets[0].GetTasks()[0].GetAvailability())
+	require.True(t, nodeStatus().GetSelected())
+	attach(5, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED, nil)
+	node = nodeStatus()
+	require.True(t, node.GetSelected())
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_PROBES_DISABLED, taskStatus(node, "http.probe").GetAvailability())
+}
+
+func TestSetPluginJobTargetsBindsOneProofToTheWholeBatch(t *testing.T) {
+	admin, _, _ := actionFixture(t)
+	row := pluginManifestFixture(t, `{"short":"proof","name":"Probe fixture","version":"1","apiVersion":2,"agentTasks":["http.probe"]}`)
+	require.NoError(t, pluginapp.DecidePackage("proof", row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
+	for _, id := range []string{"batch-a", "batch-b", "batch-offline"} {
+		node := models.Client{UUID: id, Token: id}
+		require.NoError(t, dbcore.GetDBInstance().Create(&node).Error)
+		t.Cleanup(func() { dbcore.GetDBInstance().Delete(&node) })
+	}
+	attach := func(id string) *pluginapp.PluginJobAgent {
+		t.Helper()
+		agent, err := pluginapp.PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+			AgentId: id, StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED,
+			Versioned: &pluginjobv1.VersionedTaskCapabilities{PolicyTasks: []*pluginjobv1.TaskRef{{Name: "http.probe", Version: 1}}},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { pluginapp.PluginJobs.Detach(agent) })
+		return agent
+	}
+	attach("batch-a")
+	second := attach("batch-b")
+	called := 0
+	require.ErrorIs(t, pluginapp.SetPluginJobTargets("proof", row.Digest, []string{"batch-a", "batch-b"}, 0, func() error {
+		called++
+		pluginapp.PluginJobs.Detach(second)
+		return nil
+	}), pluginapp.ErrPluginJobTargetUnavailable)
+	require.Equal(t, 1, called)
+	attach("batch-b")
+
+	resource := credentialaction.ScopedResource("plugin-job:set-targets", "proof", row.Digest, "0", "batch-a", "batch-b")
+	token := actionAuthorization(t, admin, credential.SensitiveOperation, resource)
+	service := &pluginJobService{}
+	save := func(revision uint64, token string, ids ...string) error {
+		_, err := service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+			PluginId: "proof", PackageSha256: row.Digest, AgentIds: ids, ExpectedRevision: revision,
+			TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: token},
+		}))
+		return err
+	}
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(save(0, token, "batch-a", "batch-offline")))
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(save(0, token, "batch-a")))
+	require.NoError(t, save(0, token, "batch-b", "batch-a"))
+	_, targets, revision, err := pluginapp.PluginJobTargets("proof")
+	require.NoError(t, err)
+	require.Equal(t, []string{"batch-a", "batch-b"}, targets)
+	require.EqualValues(t, 1, revision)
+	require.Equal(t, connect.CodeAborted, connect.CodeOf(save(0, token, "batch-a", "batch-b")))
+	require.NoError(t, save(1, "", "batch-b"))
 }

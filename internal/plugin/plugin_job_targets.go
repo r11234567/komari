@@ -78,26 +78,28 @@ func SetPluginJobTargets(short, digest string, targets []string, expectedRevisio
 	if slices.Equal(targets, currentTargets) {
 		return nil
 	}
-	var addition string
-	for _, node := range targets {
-		if !slices.Contains(currentTargets, node) {
-			if addition != "" || node == "" {
-				return ErrPluginJobTargetUnavailable
-			}
-			addition = node
-		}
-	}
-	if addition != "" {
+	additions := slices.DeleteFunc(slices.Clone(targets), func(node string) bool {
+		return slices.Contains(currentTargets, node)
+	})
+	if len(additions) != 0 {
 		tasks := PluginJobTasks(short, digest)
 		exports := PluginJobExports(digest)
-		if !PluginJobs.CanEnable(addition, short, digest, tasks, exports) {
-			return ErrPluginJobTargetUnavailable
+		checkAdditions := func() error {
+			for _, node := range additions {
+				if !PluginJobs.CanEnable(node, short, digest, tasks, exports) {
+					return ErrPluginJobTargetUnavailable
+				}
+			}
+			return nil
+		}
+		if err := checkAdditions(); err != nil {
+			return err
 		}
 		if err := authorize(); err != nil {
 			return err
 		}
-		if !PluginJobs.CanEnable(addition, short, digest, tasks, exports) {
-			return ErrPluginJobTargetUnavailable
+		if err := checkAdditions(); err != nil {
+			return err
 		}
 	}
 	state := global.stateStore().get(short)

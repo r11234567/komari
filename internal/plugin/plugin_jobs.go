@@ -106,6 +106,13 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
 			return nil, errors.New("invalid versioned plugin capability report")
 		}
+		switch versioned.ProbePolicyState {
+		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_UNSPECIFIED, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED:
+		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED:
+			if len(versioned.PolicyTasks) != 0 {
+				return nil, errors.New("unavailable probe policy advertised runnable tasks")
+			}
+		}
 		seen := make(map[pluginjob.TaskKey]bool, len(versioned.SupportedTasks))
 		for _, ref := range versioned.SupportedTasks {
 			key, valid := pluginjob.KeyFromRef(ref)
@@ -332,14 +339,21 @@ func (q *PluginJobQueue) LiveStatus(agentID, short, digest string, tasks []plugi
 	statuses := make([]*pluginjobv1.PluginJobTaskStatus, 0, len(tasks))
 	for _, task := range tasks {
 		availability, approved := pluginTaskStatus(request, short, digest, task.Key())
-		if task.Name == "export.read" && slices.ContainsFunc(exports, func(name string) bool {
-			return !slices.Contains(request.GetVersioned().GetExportNames(), name)
-		}) && availability == pluginjobv1.Availability_AVAILABILITY_READY {
-			availability, approved = pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
+		var missingExports []string
+		if task.Name == "export.read" && (availability == pluginjobv1.Availability_AVAILABILITY_READY ||
+			request.GetVersioned().GetProbePolicyState() == pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED) {
+			for _, name := range exports {
+				if !slices.Contains(request.GetVersioned().GetExportNames(), name) {
+					missingExports = append(missingExports, name)
+				}
+			}
+			if len(missingExports) > 0 {
+				availability, approved = pluginjobv1.Availability_AVAILABILITY_EXPORT_REQUIRED, false
+			}
 		}
 		ready = ready && availability == pluginjobv1.Availability_AVAILABILITY_READY && approved
 		statuses = append(statuses, &pluginjobv1.PluginJobTaskStatus{
-			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved,
+			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved, MissingExports: missingExports,
 		})
 	}
 	return ready, statuses
@@ -359,6 +373,12 @@ func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest
 	if definition, _ := pluginjob.ByKey(task); definition.PolicyTask {
 		if supportsAgentTask(request, task, request.Versioned != nil) {
 			return pluginjobv1.Availability_AVAILABILITY_READY, true
+		}
+		switch request.GetVersioned().GetProbePolicyState() {
+		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED:
+			return pluginjobv1.Availability_AVAILABILITY_PROBES_DISABLED, false
+		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED:
+			return pluginjobv1.Availability_AVAILABILITY_PANEL_KEY_REQUIRED, false
 		}
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
 	}

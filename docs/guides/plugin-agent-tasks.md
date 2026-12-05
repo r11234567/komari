@@ -6,7 +6,9 @@ V2 插件在清单的 `agentTasks` 里声明任务。一个包可以声明多项
 
 用 `proc.sample` 获取 CPU 计数，用 `http.probe` 发送批量 HTTP 请求，用 `tcp.probe` 测试公网 TCP 80/443，用 `export.read` 读取命名导出中的普通文件。这些任务由普通 Linux Agent 直接执行。插件在 JS 中处理业务规则和结果。一批 HTTP 探测最多发出 64 次请求，重定向也计数。
 
-节点管理员在本机配置启用探测，例如在 Agent 的 JSON 配置中设置 `"enable_plugin_probes": true`。需要文件时，在 `"plugin_exports"` 中配置导出名到本机目录的映射，再在插件清单的 `agentExports` 中声明允许使用的导出名。面板审核插件包以后，到「Agent 目标」逐台启用当前在线且具有全部所需能力的节点。节点丢失能力时暂停，原选择会保留。
+节点管理员在 Agent 的 JSON 配置中设置 `"enable_plugin_probes": true`，并通过正常注册流程固定面板的 ML-DSA-65 公钥。需要文件时，在 `"plugin_exports"` 中配置导出名到本机目录的映射，再在插件清单的 `agentExports` 中声明允许使用的导出名。`export.read` 只读取已知相对路径的普通文件，暂无目录列表接口。时间戳归档可以额外导出一个固定文件名的索引，插件先读取索引再按路径读取文件。
+
+面板审核插件包以后，在「Agent 目标」勾选要启用的可用节点，保存时做一次二次验证。展开「不可用节点与准备指引」可查看缺失能力。节点丢失能力时暂停，原选择会保留。
 
 ## 旧版内置任务
 
@@ -45,7 +47,7 @@ function readIPQAArchives(id) {
 1. 在管理后台审核插件包。
 2. 在每台目标节点上通过直连 SSH 登录 Linux root Agent 的宿主。先完成 Rescue Helper 所用的本机信任和 PAM 前置配置，确保发行版的 `pamtester` 已安装。使用受信的 `komari-host` 和该 Agent 的受保护清单安装并自检沙箱。
 3. 按插件 ID、包 SHA-256 和任务逐项授权。重复执行授权命令并加上 `--revoke` 即可撤权。包摘要更新后需要重新批准。
-4. 完成节点设置后，从面板「Agent 目标」逐台启用节点。
+4. 完成节点设置后，从面板「Agent 目标」勾选要启用的节点。包 SHA-256 和每台机器的准备命令也在这里查看。
 
 ```sh
 sudo komari-host setup-plugin-sandbox --manifest "$manifest"
