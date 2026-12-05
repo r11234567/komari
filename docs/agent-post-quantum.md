@@ -12,7 +12,7 @@ Agent 和 Passkey 各有 HTTPS 地址修改及恢复自动检测入口。换 Age
 
 Agent 用独立核验的 ML-DSA-65 公钥验证绑定面板 HTTPS 来源的短期委派，握手由主控进程内独立的传输签名密钥签名。X-Wing HPKE 包含 ML-KEM-768，会话内按请求序号、方法、路径及方向派生 AES-256-GCM 密钥。每条请求仍验证原有 Agent 鉴权，长流会在记录层自动换钥。主控和 Agent 在现有 HTTP 请求与响应内加密业务头和正文，包括访问凭据、DPoP 和文件内容。代理仍能看到路由、长度、时序和 Cloudflare Access 自身的凭据。
 
-代理需要把握手路径和 Agent 路由交给同一主控实例，保留外部 Host，按可信转发链传递 HTTPS 源协议和客户端地址。和主控位于同一宿主机的回环地址默认受信。跨容器或跨主机时，通过 `komari server --trusted-proxies` 指定实际代理的 IP 或 CIDR。主控对握手执行按来源与全局限流和并发限制，已认证会话与未认证会话使用独立配额。主控重启或会话失效时，无正文的 `GET /ping` 自动重握一次，POST 和双向流由现有业务重连流程进行下一次请求。
+代理需要把握手路径和 Agent 路由交给同一主控实例，保留外部 Host，按可信转发链传递 HTTPS 源协议和客户端地址。和主控位于同一宿主机的回环地址默认受信。跨容器或跨主机时，在 **设置 → 网络接入** 保存实际代理的 IP 或 CIDR 并重启，或继续使用启动参数 `komari server --trusted-proxies`。主控对握手执行按来源与全局限流和并发限制，已认证会话与未认证会话使用独立配额。主控重启或会话失效时，无正文的 `GET /ping` 自动重握一次，POST 和双向流由现有业务重连流程进行下一次请求。
 
 Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.md)。[Cloudflare Access 会跳过原生 gRPC 流量](https://developers.cloudflare.com/network/grpc-connections/)，这两条 RPC 通过 Komari 自己的 Agent 凭据、DPoP 和工作区授权验证来控制访问。
 
@@ -28,9 +28,9 @@ Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.m
      --panel-fingerprint "$PANEL_SHA256"
    ```
 
-5. 逐节点验证上报、续期、终端、文件双向传输和 Rescue 心跳。全部需要保留的节点迁移后，在 **设置 → 网络接入 → 兼容传统 Agent** 关闭兼容，完成二次验证。已使用指纹的独立 Agent 可验证签名轮换链，在旧公钥过期前更新本地锚并重新连接。受 root 管理的 Host 仍需本机验证并更新信任。
+5. 逐节点验证上报、续期、终端、文件双向传输和 Rescue 心跳。全部需要保留的节点迁移后，在 **设置 → 网络接入 → 兼容传统 Agent** 关闭兼容，完成二次验证。已使用指纹的 Agent 可验证签名轮换链，在旧公钥过期前更新本地锚并重新连接。Linux systemd 上受 Host 管理的节点由 root 运行的定时任务独立核验轮换。手工配置的旧公钥文件仍需本机管理员维护。
 
-官方 Agent 安装器内置 ML-DSA-65 发布公钥，默认选择有相应签名的正式版本。要安装已签名的预览版，显式指定 `--install-version`。当前脚本验签需要支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。自定义发行者可继续用 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 覆盖发布公钥。
+官方安装器在宿主机支持时优先用内置 ML-DSA-65 发布公钥验签；否则可使用内置 Ed25519 公钥核验支持指纹登记的安装包。指纹登记建立的通信仍走 ML-DSA-65 和 ML-KEM-768。没有兼容的签名正式版时，自动选择兼容的签名 Snapshot 并提示。已装 Rescue 沿用本地钉扎的发布者，钉扎 ML-DSA-65 时仍需要支持该算法的验签工具。自定义发行者可使用 `KOMARI_RELEASE_PQ_PUBLIC_FILE`。
 ## 已部署专用入口
 
 本节供已部署专用入口的节点维护与迁移。该入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和 ML-DSA-65 证书链。两种入口都使用 ML-DSA-65 Agent 身份、DPoP、续期回执与控制签名。Rescue 临时 SSH 的客户端直接连接节点 sshd，SSH 密钥交换和主机认证由节点及 SSH 客户端管理。
