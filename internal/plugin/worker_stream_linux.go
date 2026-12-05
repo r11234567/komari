@@ -31,7 +31,7 @@ type workerStreamRequest struct {
 type workerStreams struct {
 	listener *net.UnixListener
 	mu       sync.Mutex
-	offers   map[string]chan net.Conn
+	offers   map[string]chan *net.UnixConn
 	slots    chan struct{}
 	long     chan struct{}
 }
@@ -47,7 +47,7 @@ func startWorkerStreams(ctx context.Context, dir string) (*workerStreams, error)
 		return nil, err
 	}
 	s := &workerStreams{
-		listener: listener, offers: make(map[string]chan net.Conn),
+		listener: listener, offers: make(map[string]chan *net.UnixConn),
 		slots: make(chan struct{}, workerStreamLimit), long: make(chan struct{}, workerStreamLimit),
 	}
 	context.AfterFunc(ctx, func() { _ = listener.Close() })
@@ -100,7 +100,7 @@ func (s *workerStreams) open(ctx context.Context, peer *workerControl, kind stri
 		return nil, errors.New("plugin worker has too many active streams")
 	}
 	token := rand.Text()
-	offer := make(chan net.Conn, 1)
+	offer := make(chan *net.UnixConn, 1)
 	s.mu.Lock()
 	s.offers[token] = offer
 	s.mu.Unlock()
@@ -123,8 +123,8 @@ func (s *workerStreams) open(ctx context.Context, peer *workerControl, kind stri
 	}
 	select {
 	case conn := <-offer:
-		result := &workerInvocationConn{Conn: conn, slots: s.slots}
-		result.stop = context.AfterFunc(peer.ctx, func() { _ = result.Conn.Close() })
+		result := &workerInvocationConn{UnixConn: conn, slots: s.slots}
+		result.stop = context.AfterFunc(peer.ctx, func() { _ = result.UnixConn.Close() })
 		return result, nil
 	case <-openCtx.Done():
 		<-s.slots
@@ -136,7 +136,7 @@ func (s *workerStreams) open(ctx context.Context, peer *workerControl, kind stri
 }
 
 type workerInvocationConn struct {
-	net.Conn
+	*net.UnixConn
 	once  sync.Once
 	slots chan struct{}
 	stop  func() bool
@@ -158,7 +158,7 @@ func (s *workerStreams) reserveLong(conn *workerInvocationConn) error {
 func (c *workerInvocationConn) Close() error {
 	c.once.Do(func() {
 		c.stop()
-		_ = c.Conn.Close()
+		_ = c.UnixConn.Close()
 		<-c.slots
 	})
 	return nil
@@ -169,15 +169,15 @@ func (c *workerCallbacks) openStream(ctx context.Context, data json.RawMessage) 
 	if err := json.Unmarshal(data, &request); err != nil {
 		return err
 	}
-	var run func(context.Context, net.Conn) error
+	var run func(context.Context, *net.UnixConn) error
 	switch callback := c.get(request.Handle).(type) {
 	case pluginRouteCallback:
 		if request.Kind == "route" {
-			run = func(ctx context.Context, conn net.Conn) error { return serveWorkerRoute(ctx, conn, callback) }
+			run = func(ctx context.Context, conn *net.UnixConn) error { return serveWorkerRoute(ctx, conn, callback) }
 		}
 	case pluginHookCallback:
 		if request.Kind == "hook" {
-			run = func(ctx context.Context, conn net.Conn) error { return serveWorkerHook(ctx, conn, callback) }
+			run = func(ctx context.Context, conn *net.UnixConn) error { return serveWorkerHook(ctx, conn, callback) }
 		}
 	}
 	if run == nil {
@@ -189,11 +189,12 @@ func (c *workerCallbacks) openStream(ctx context.Context, data json.RawMessage) 
 		return errors.New("plugin worker has too many active streams")
 	}
 	dialer := net.Dialer{Timeout: time.Second}
-	conn, err := dialer.DialContext(ctx, "unix", workerStreamSocket)
+	socket, err := dialer.DialContext(ctx, "unix", workerStreamSocket)
 	if err != nil {
 		<-c.streams
 		return err
 	}
+	conn := socket.(*net.UnixConn)
 	if err := writeWorkerFrame(conn, request.Token, 128); err != nil {
 		_ = conn.Close()
 		<-c.streams
@@ -211,7 +212,9 @@ func (c *workerCallbacks) openStream(ctx context.Context, data json.RawMessage) 
 	return nil
 }
 
-func writeWorkerBytes(w io.Writer, body []byte, limit int) error {
+// Worker frames go to the private Unix stream socket. Keeping this boundary
+// explicit prevents using the framed writer with an HTTP response writer.
+func writeWorkerBytes(w *net.UnixConn, body []byte, limit int) error {
 	if len(body) > limit {
 		return errors.New("plugin stream body exceeds its limit")
 	}

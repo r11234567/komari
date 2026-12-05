@@ -501,7 +501,7 @@ func (s *privilegedDeliveryService) GetNodeConfigState(ctx context.Context, req 
 	if err != nil {
 		return nil, connectError(connect.CodeNotFound, err)
 	}
-	out := &configv1.GetNodeConfigStateResponse{AppliedRevision: snapshot.State.AppliedRevision, UpdateSequence: snapshot.State.UpdateSequence, ProtocolVersion: snapshot.State.ProtocolVersion}
+	out := &configv1.GetNodeConfigStateResponse{AppliedRevision: snapshot.State.AppliedRevision, UpdateSequence: snapshot.State.UpdateSequence, ProtocolVersion: snapshot.State.ProtocolVersion, RescueInstalled: snapshot.State.RescueInstalled}
 	out.QgaAuditAuthorized = agent.GetConnectCapabilities(req.Msg.GetAgentId()).GetQgaAuditAuthorized()
 	out.TrafficMonitoringSupported = supportsTrafficMonitoring(req.Msg.GetAgentId())
 	out.HostOperation = snapshot.Operation

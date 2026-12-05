@@ -269,7 +269,7 @@ func (a *workerEgressActivity) refresh() {
 }
 
 type workerEgressWriter struct {
-	dst      io.Writer
+	dst      workerRelayHalf
 	activity *workerEgressActivity
 }
 

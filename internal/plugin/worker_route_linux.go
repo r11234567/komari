@@ -63,7 +63,7 @@ func (s *workerStreams) runRoute(ctx context.Context, peer *workerControl, handl
 	if err := writeWorkerFrame(conn, request, workerStreamMetadataLimit); err != nil {
 		return err
 	}
-	if err := writeWorkerBytes(conn, body, workerStreamBodyLimit); err != nil {
+	if err := writeWorkerBytes(conn.UnixConn, body, workerStreamBodyLimit); err != nil {
 		return err
 	}
 	var reply workerRouteReply
@@ -78,7 +78,7 @@ func (s *workerStreams) runRoute(ctx context.Context, peer *workerControl, handl
 		if err := s.reserveLong(conn); err != nil {
 			return err
 		}
-		return relayWorkerUpgrade(ctx, conn, state)
+		return relayWorkerUpgrade(ctx, conn.UnixConn, state)
 	}
 	if kind[0] != workerRouteWrite {
 		return errors.New("invalid plugin route response")
@@ -137,7 +137,7 @@ func (s *workerStreams) runRoute(ctx context.Context, peer *workerControl, handl
 	}
 }
 
-func serveWorkerRoute(ctx context.Context, conn net.Conn, callback pluginRouteCallback) error {
+func serveWorkerRoute(ctx context.Context, conn *net.UnixConn, callback pluginRouteCallback) error {
 	var request pluginRouteRequest
 	if err := readWorkerFrame(conn, &request, workerStreamMetadataLimit); err != nil {
 		return err
@@ -156,7 +156,7 @@ func serveWorkerRoute(ctx context.Context, conn net.Conn, callback pluginRouteCa
 	state := newRouteResponse()
 	defer state.seal()
 	upgradeReply := make(chan error, 1)
-	transport := &workerWSTransport{Conn: conn}
+	transport := &workerWSTransport{UnixConn: conn}
 	go func() {
 		var failure string
 		err := readWorkerFrame(conn, &failure, 4096)

@@ -34,7 +34,7 @@ func (s *hostService) NegotiateHostProtocol(ctx context.Context, req *connect.Re
 	for _, a := range req.Msg.SupportedActions {
 		actions = append(actions, int32(a))
 	}
-	state, err := privilegeddelivery.Negotiate(dbcore.GetDBInstance(), id, req.Msg.ServiceId, req.Msg.StartupId, int32(req.Msg.PrivilegeMode), actions)
+	state, err := privilegeddelivery.NegotiateInstallation(dbcore.GetDBInstance(), id, req.Msg.ServiceId, req.Msg.StartupId, int32(req.Msg.PrivilegeMode), actions, req.Msg.RescueInstalled)
 	if err != nil {
 		return nil, connectError(connect.CodeFailedPrecondition, err)
 	}
