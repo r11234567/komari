@@ -332,7 +332,7 @@ func testTelemetryExternalStorage(t *testing.T, ctx context.Context, e *Telemetr
 		t.Fatalf("external mixed resolution planner: %+v %v", mixed, err)
 	}
 	testScalarExternalBoundary(t, e)
-	if err = e.EnsureSchedule(ctx, []ScheduleTask{{Name: "summary", Due: time.Now().Add(-time.Second)}}); err != nil {
+	if err = e.EnsureSchedule(ctx, []ScheduleTask{{Name: "test", Due: time.Now().Add(-time.Second)}}); err != nil {
 		t.Fatal(err)
 	}
 	_, _, ran, err := e.DispatchSchedule(ctx, time.Now(), func(context.Context, ScheduleTask) (ScheduleOutcome, error) {

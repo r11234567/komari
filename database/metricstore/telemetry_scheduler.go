@@ -28,7 +28,7 @@ func ensureTelemetrySchedule(ctx context.Context, t *metric.Telemetry, now time.
 		return nil
 	}
 	var tasks []metric.ScheduleTask
-	for _, name := range []string{"traffic", "summary", "seal", "archive", "delete", "tiers", "summaries", "expire", "receipts", "erased", "checkpoint", "catalog", "ledger", "gaps"} {
+	for _, name := range []string{"seal", "archive", "delete", "tiers", "summaries", "expire", "receipts", "erased", "checkpoint", "catalog", "ledger", "gaps"} {
 		tasks = append(tasks, metric.ScheduleTask{Name: name, Due: now})
 	}
 	for _, name := range []string{"archive-audit", "sqlite-reclaim"} {
@@ -46,9 +46,8 @@ func ensureTelemetrySchedule(ctx context.Context, t *metric.Telemetry, now time.
 	return nil
 }
 
-// StartTelemetryScheduler owns one background worker. Input hints wake only the
-// summary/outbox tasks; deadlines and leases are persistent in the metric SQL.
-// The loop holds no Store lifecycle lease while sleeping or waiting for input.
+// StartTelemetryScheduler runs maintenance and the two ingestion consumers
+// independently. Each worker releases its Store lease before waiting.
 func StartTelemetryScheduler() {
 	telemetryWorker.Lock()
 	defer telemetryWorker.Unlock()
@@ -58,7 +57,16 @@ func StartTelemetryScheduler() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	telemetryWorker.cancel, telemetryWorker.done = cancel, done
-	go func() { defer close(done); telemetrySchedulerLoop(ctx) }()
+	go func() {
+		defer close(done)
+		var workers sync.WaitGroup
+		workers.Go(func() {
+			telemetryInputLoop(ctx, "summary", 3*time.Second, (*metric.Telemetry).Changes, runTelemetrySummary)
+		})
+		workers.Go(func() { telemetryInputLoop(ctx, "traffic", 0, (*metric.Telemetry).TrafficChanges, runTelemetryTraffic) })
+		telemetrySchedulerLoop(ctx)
+		workers.Wait()
+	}()
 }
 
 func StopTelemetryScheduler(ctx context.Context) error {
@@ -84,22 +92,15 @@ func StopTelemetryScheduler(ctx context.Context) error {
 }
 
 func telemetrySchedulerLoop(ctx context.Context) {
-	input := true
 	for ctx.Err() == nil {
 		started := time.Now()
 		wait := time.Minute
-		var changed <-chan struct{}
 		active := false
 		s, release, err := AcquireStore(ctx)
 		if err == nil {
 			if t := s.Telemetry(); t != nil {
 				active = true
-				changed = t.Changes()
 				err = ensureTelemetrySchedule(ctx, t, started)
-				if err == nil && input {
-					err = t.ExpediteSchedule(ctx, []string{"summary", "traffic"}, started)
-				}
-				input = false
 			}
 			release()
 		}
@@ -132,17 +133,78 @@ func telemetrySchedulerLoop(ctx context.Context) {
 		if !telemetryWait(ctx, yield) {
 			return
 		}
-		timer := time.NewTimer(max(0, wait-yield))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !telemetryWait(ctx, max(0, wait-yield)) {
 			return
-		case <-changed:
-			timer.Stop()
-			input = true
-		case <-timer.C:
 		}
 	}
+}
+
+func telemetryInputLoop(ctx context.Context, name string, coalesce time.Duration, changes func(*metric.Telemetry) <-chan struct{}, run func(context.Context, *metric.Telemetry) (bool, error)) {
+	retry := 2 * time.Second
+	for ctx.Err() == nil {
+		var hint <-chan struct{}
+		var more bool
+		s, release, err := AcquireStore(ctx)
+		if err == nil {
+			if t := s.Telemetry(); t != nil {
+				hint = changes(t)
+				select {
+				case <-hint:
+				default:
+				}
+				more, err = run(ctx, t)
+			}
+			release()
+		}
+		if err != nil {
+			if ctx.Err() == nil && hint != nil {
+				logger.Warnf("metricstore", "Telemetry %s deferred: %v", name, err)
+			}
+			telemetryWait(ctx, retry)
+			retry = min(2*retry, 16*time.Second)
+			continue
+		}
+		retry = 2 * time.Second
+		if more {
+			telemetryWait(ctx, 200*time.Millisecond)
+			continue
+		}
+		// This also discovers durable backlog on a newly reloaded Store.
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		case <-hint:
+			timer.Stop()
+			telemetryWait(ctx, coalesce)
+		}
+		timer.Stop()
+	}
+}
+
+func runTelemetrySummary(ctx context.Context, t *metric.Telemetry) (bool, error) {
+	work, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	limit := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(limit) {
+		n, err := t.SummarizeNext(work)
+		if err != nil || n == 0 {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func runTelemetryTraffic(ctx context.Context, t *metric.Telemetry) (bool, error) {
+	c := activeTelemetryConsumer.Load()
+	if c == nil || c.apply == nil {
+		return false, nil
+	}
+	// SQLite metadata can spend up to five seconds waiting for a writer.
+	work, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	n, err := t.DeliverTraffic(work, 128, c.apply)
+	return n == 128, err
 }
 
 func telemetryWait(ctx context.Context, delay time.Duration) bool {
@@ -167,9 +229,6 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 		chunk := max(8, 128>>min(task.Attempts, 4))
 		budget := 2 * time.Second
 		switch task.Name {
-		case "traffic":
-			// SQLite metadata may spend up to 5 seconds waiting for a writer.
-			budget = 8 * time.Second
 		case "archive", "delete":
 			budget = 40 * time.Second
 		}
@@ -188,30 +247,6 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 		})
 		var err error
 		switch task.Name {
-		case "summary":
-			drained := false
-			for time.Since(began) < 200*time.Millisecond {
-				var n int
-				n, err = t.SummarizeNext(work)
-				out.Progress += n
-				drained = err == nil && n == 0
-				if err != nil || n == 0 {
-					break
-				}
-			}
-			if out.Progress > 0 && !drained {
-				out.Delay = 200 * time.Millisecond
-			}
-		case "traffic":
-			if c := activeTelemetryConsumer.Load(); c != nil && c.apply != nil {
-				out.Progress, err = t.DeliverTraffic(work, chunk, c.apply)
-				if err != nil && work.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-					err = errors.Join(err, work.Err())
-				}
-			}
-			if out.Progress > 0 {
-				out.Delay = 200 * time.Millisecond
-			}
 		case "seal":
 			var n int64
 			n, err = t.SealDue(work, now)
@@ -309,7 +344,7 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 				var files metric.SQLiteFileSizes
 				files, err = s.SQLiteFiles(work)
 				if err == nil && files.WAL >= metricWALCheckpointLimit {
-					err = s.CheckpointWAL(work)
+					err = s.CheckpointWALPassive(work)
 					if err == nil {
 						out.Progress = 1
 					}
@@ -346,9 +381,6 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 	})
 	if ran {
 		switch task.Name {
-		case "summary":
-			result.Compactions = 1
-			result.Written = out.Progress
 		case "checkpoint":
 			result.Checkpoints = out.Progress
 		default:

@@ -3,6 +3,7 @@ package metric
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -18,7 +19,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/komari-monitor/komari/internal/sqliteupkeep"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 // Store is the main metric storage handle.
@@ -160,6 +161,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 
 	if cfg.DB != nil {
 		s.db = cfg.DB
+	} else if cfg.Driver == DriverSQLite {
+		s.db = s.openSQLitePool(cfg.DSN, cfg.SQLite.CacheSizeKB, !isMemoryDSN(cfg.DSN))
+		s.ownedDB = true
 	} else {
 		db, err := sql.Open(cfg.driverName(), cfg.DSN)
 		if err != nil {
@@ -186,7 +190,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 
-	if cfg.Driver == DriverSQLite {
+	if cfg.Driver == DriverSQLite && !s.ownedDB {
 		if err := s.configureSQLiteWriter(ctx); err != nil {
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -251,30 +255,17 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		// need a deferred transaction so a V4 hot/block snapshot does not reserve
 		// the write lock while it is being decoded.
 		readDSN := setSQLiteDSNParam(cfg.DSN, "_txlock", "deferred")
-		readDB, err := sql.Open(cfg.driverName(), readDSN)
-		if err != nil {
-			if s.ownedDB {
-				_ = s.db.Close()
-			}
-			return nil, err
+		readCacheKB := cfg.SQLite.ReadCacheSizeKB
+		if readCacheKB <= 0 {
+			readCacheKB = cfg.SQLite.CacheSizeKB
 		}
+		readDB := s.openSQLitePool(readDSN, readCacheKB, false)
 		readDB.SetMaxOpenConns(cfg.SQLite.ReadPoolSize)
 		readDB.SetMaxIdleConns(cfg.SQLite.ReadPoolSize)
 		if cfg.ConnMaxLifetime > 0 {
 			readDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 		}
 		if err := pingDatabaseWithTimeout(ctx, readDB, cfg.ConnectTimeout); err != nil {
-			_ = readDB.Close()
-			if s.ownedDB {
-				_ = s.db.Close()
-			}
-			return nil, err
-		}
-		readCacheKB := cfg.SQLite.ReadCacheSizeKB
-		if readCacheKB <= 0 {
-			readCacheKB = cfg.SQLite.CacheSizeKB
-		}
-		if err := s.configureSQLitePool(ctx, readDB, cfg.SQLite.ReadPoolSize, readCacheKB); err != nil {
 			_ = readDB.Close()
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -356,10 +347,6 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 			cfg.DSN = deferSQLiteWAL(cfg.DSN)
 		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
-		if cfg.SQLite.PerformanceProfile == SQLiteProfileDurable {
-			// Apply on every replacement connection, not only the initial PRAGMA.
-			cfg.DSN = setSQLiteDSNParam(cfg.DSN, "_synchronous", "FULL")
-		}
 	}
 	return cfg, nil
 }
@@ -454,62 +441,81 @@ func (s *Store) configureSQLiteWriter(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	initializeVacuum := s.ownedDB && !isMemoryDSN(s.cfg.DSN)
-	return s.configureSQLiteConnection(ctx, conn, s.cfg.SQLite.CacheSizeKB, initializeVacuum)
-}
-
-// configureSQLitePool eagerly opens every pooled connection while earlier
-// connections remain pinned. SQLite PRAGMAs such as cache_size, mmap_size and
-// temp_store are connection-local, so running them once through *sql.DB is not
-// sufficient for a multi-connection read pool.
-func (s *Store) configureSQLitePool(ctx context.Context, db *sql.DB, size, cacheSizeKB int) error {
-	if size < 1 {
-		size = 1
-	}
-	connections := make([]*sql.Conn, 0, size)
-	defer func() {
-		for _, connection := range connections {
-			_ = connection.Close()
-		}
-	}()
-	for i := 0; i < size; i++ {
-		connection, err := db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		connections = append(connections, connection)
-		if err := s.configureSQLiteConnection(ctx, connection, cacheSizeKB, false); err != nil {
+	for _, pragma := range s.sqliteConnectionPragmas(s.cfg.SQLite.CacheSizeKB) {
+		if _, err := conn.ExecContext(ctx, pragma); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) configureSQLiteConnection(ctx context.Context, db *sql.Conn, cacheSizeKB int, initializeVacuum bool) error {
-	if s.cfg.SQLite.PageSize > 0 {
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize)); err != nil {
-			return err
-		}
-	}
+type sqliteConnector struct {
+	dsn              string
+	driver           *sqlite3.SQLiteDriver
+	pragmas          []string
+	initializeVacuum bool
+}
 
-	if initializeVacuum {
-		// Inspect the database on the same connection that enables WAL. Only
-		// initialize before the first page; existing databases keep their mode.
-		var pages int64
-		if err := db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pages); err != nil {
-			return fmt.Errorf("metric: inspect SQLite page count: %w", err)
-		}
-		if pages == 0 {
-			if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
-				return fmt.Errorf("metric: initialize SQLite incremental auto-vacuum: %w", err)
+func (c sqliteConnector) Driver() driver.Driver { return c.driver }
+
+func (c sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err = c.configure(ctx, conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c sqliteConnector) configure(ctx context.Context, conn driver.Conn) error {
+	exec := conn.(driver.ExecerContext)
+	for _, pragma := range c.pragmas {
+		if c.initializeVacuum && pragma == "PRAGMA journal_mode = WAL" {
+			// WAL can create the first page. Only set the vacuum mode before
+			// that happens so an existing database preserves its layout.
+			rows, err := conn.(driver.QueryerContext).QueryContext(ctx, "PRAGMA page_count", nil)
+			if err != nil {
+				return err
+			}
+			var values [1]driver.Value
+			err = rows.Next(values[:])
+			rows.Close()
+			if err != nil {
+				return err
+			}
+			if values[0] == int64(0) {
+				if _, err = exec.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL", nil); err != nil {
+					return err
+				}
 			}
 		}
+		if _, err := exec.ExecContext(ctx, pragma, nil); err != nil {
+			return fmt.Errorf("metric: configure SQLite connection (%s): %w", pragma, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) openSQLitePool(dsn string, cacheSizeKB int, initializeVacuum bool) *sql.DB {
+	return sql.OpenDB(sqliteConnector{
+		dsn: dsn, driver: &sqlite3.SQLiteDriver{}, pragmas: s.sqliteConnectionPragmas(cacheSizeKB),
+		initializeVacuum: initializeVacuum,
+	})
+}
+
+func (s *Store) sqliteConnectionPragmas(cacheSizeKB int) []string {
+	var pragmas []string
+	if s.cfg.SQLite.PageSize > 0 {
+		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize))
 	}
 
-	if cacheSizeKB <= 0 {
-		cacheSizeKB = s.cfg.SQLite.CacheSizeKB
-	}
-	pragmas := []string{
+	pragmas = append(pragmas,
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA foreign_keys = ON",
 		sqliteSynchronousPragma(s.cfg.SQLite.PerformanceProfile),
@@ -518,19 +524,14 @@ func (s *Store) configureSQLiteConnection(ctx context.Context, db *sql.Conn, cac
 		fmt.Sprintf("PRAGMA mmap_size = %d", s.cfg.SQLite.MMapSizeBytes),
 		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", s.cfg.SQLite.WALAutoCheckpoint),
 		fmt.Sprintf("PRAGMA journal_size_limit = %d", s.cfg.SQLite.JournalSizeLimitBytes),
-	}
+	)
 	if s.cfg.SQLite.TempStoreMemory {
 		pragmas = append(pragmas, "PRAGMA temp_store = MEMORY")
 	} else {
 		pragmas = append(pragmas, "PRAGMA temp_store = FILE")
 	}
 
-	for _, pragma := range pragmas {
-		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			return err
-		}
-	}
-	return nil
+	return pragmas
 }
 
 // sqliteSynchronousPragma returns the synchronous PRAGMA for a profile.

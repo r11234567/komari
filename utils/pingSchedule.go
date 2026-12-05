@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -55,20 +56,41 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 		taskGroups[task.Interval] = append(taskGroups[task.Interval], task)
 	}
 
-	// 为每个唯一的Interval创建协程
+	// Spread task IDs across each interval. All clients assigned to the
+	// same task are dispatched in the same slot.
 	for interval, tasks := range taskGroups {
-		interval := interval
-		tasks := append([]models.PingTask(nil), tasks...)
 		m.tasks[interval] = tasks
-		if err := corn.AddContextFunc(fmt.Sprintf("ping:%d", interval), corn.Every(time.Duration(interval)*time.Second), false, func(ctx context.Context) {
-			for _, task := range tasks {
-				go executePingTask(ctx, task)
+		period := time.Duration(interval) * time.Second
+		for _, slot := range staggerPingTasks(period, tasks) {
+			task := slot.task
+			if err := corn.AddPhasedFunc(fmt.Sprintf("ping:%d:%d", interval, task.Id), period, slot.phase, func(ctx context.Context) {
+				executePingTask(ctx, task)
+			}); err != nil {
+				return err
 			}
-		}); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+type pingTaskSlot struct {
+	task  models.PingTask
+	phase time.Duration
+}
+
+func staggerPingTasks(period time.Duration, tasks []models.PingTask) []pingTaskSlot {
+	slots := make([]pingTaskSlot, len(tasks))
+	for i, task := range tasks {
+		slots[i].task = task
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i].task.Id < slots[j].task.Id })
+	if len(slots) > 0 {
+		step := period / time.Duration(len(slots))
+		for i := range slots {
+			slots[i].phase = time.Duration(i) * step
+		}
+	}
+	return slots
 }
 
 // executePingTask 执行单个PingTask

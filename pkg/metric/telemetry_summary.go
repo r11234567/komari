@@ -157,6 +157,15 @@ type telemetrySummaryKey struct {
 // commits with all base cells. Segment-qualified cells become immutable;
 // late arrivals create supplementary cells, never rewrite historical archives.
 func (t *Telemetry) SummarizeNext(ctx context.Context) (int, error) {
+	var pending int
+	err := t.s.reader().QueryRowContext(ctx, "SELECT 1 FROM "+t.table("receipts")+
+		" WHERE ingest_id>(SELECT value FROM "+t.table("progress")+" WHERE task='summary') ORDER BY ingest_id LIMIT 1").Scan(&pending)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
 	if t.scalar {
 		return t.summarizeScalar(ctx)
 	}

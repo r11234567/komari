@@ -16,9 +16,16 @@ func (t *Telemetry) claimWork(ctx context.Context, task string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = t.claimWorkTx(ctx, tx, task); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (t *Telemetry) claimWorkTx(ctx context.Context, tx *sql.Tx, task string) error {
 	var owner string
 	var expires int64
-	err = tx.QueryRowContext(ctx, t.bind("SELECT owner,expires FROM "+t.table("work")+" WHERE task=?"), task).Scan(&owner, &expires)
+	err := tx.QueryRowContext(ctx, t.bind("SELECT owner,expires FROM "+t.table("work")+" WHERE task=?"), task).Scan(&owner, &expires)
 	now := time.Now()
 	next := now.Add(t.cfg.WorkLease).UnixNano()
 	if errors.Is(err, sql.ErrNoRows) {
@@ -37,10 +44,7 @@ func (t *Telemetry) claimWork(ctx context.Context, task string) error {
 			}
 		}
 	}
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 func (t *Telemetry) renewWork(ctx context.Context, q execer, task string) error {

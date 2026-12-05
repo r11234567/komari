@@ -19,7 +19,17 @@ var maintenancePressureState struct {
 
 // OptionalMaintenanceBusy reports whether background database I/O should yield.
 func OptionalMaintenanceBusy(now time.Time) bool {
-	return ReportQueueDiagnostics().Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15
+	pingWrites.Lock()
+	hasPendingPings := len(pingWrites.pending) != 0
+	pingWrites.Unlock()
+	if hasPendingPings || ReportQueueDiagnostics().Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15 {
+		return true
+	}
+	if s := GetStore(); s != nil && s.Telemetry() != nil {
+		writer := s.PoolStats()["write"]
+		return writer.MaxOpenConnections > 0 && writer.InUse >= writer.MaxOpenConnections
+	}
+	return false
 }
 
 // MaintenanceTimeout returns a bounded wall-clock budget for one maintenance

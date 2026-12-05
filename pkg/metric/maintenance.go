@@ -112,6 +112,16 @@ func (s *Store) SQLiteFiles(ctx context.Context) (SQLiteFileSizes, error) {
 // truncates the sidecar without rewriting the database. Other backends have no
 // local WAL sidecar, so this is a no-op for them.
 func (s *Store) CheckpointWAL(ctx context.Context) error {
+	return s.checkpointWAL(ctx, sqliteCheckpointSQL)
+}
+
+// CheckpointWALPassive copies frames without waiting for readers or
+// truncating the WAL. A pinned reader can leave frames for a later checkpoint.
+func (s *Store) CheckpointWALPassive(ctx context.Context) error {
+	return s.checkpointWAL(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+}
+
+func (s *Store) checkpointWAL(ctx context.Context, pragma string) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 
@@ -123,7 +133,7 @@ func (s *Store) CheckpointWAL(ctx context.Context) error {
 	if s.cfg.Driver != DriverSQLite {
 		return nil
 	}
-	return sqliteCheckpoint(ctx, s.db)
+	return runSQLiteCheckpoint(ctx, s.db, pragma)
 }
 
 // ReclaimSpace performs the backend-specific blocking operation that returns
@@ -394,8 +404,12 @@ func (s *Store) sqliteFileSizes(ctx context.Context) (SQLiteFileSizes, error) {
 }
 
 func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
+	return runSQLiteCheckpoint(ctx, db, sqliteCheckpointSQL)
+}
+
+func runSQLiteCheckpoint(ctx context.Context, db *sql.DB, pragma string) error {
 	var busy, logFrames, checkpointedFrames int
-	if err := db.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+	if err := db.QueryRowContext(ctx, pragma).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
 		return fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
 	}
 	if busy != 0 {

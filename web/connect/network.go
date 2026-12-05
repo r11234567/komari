@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/tasks"
+	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	legacyv2 "github.com/komari-monitor/komari/protocol/v2"
 	agentRuntime "github.com/komari-monitor/komari/web/agent"
@@ -82,7 +84,10 @@ func (s *networkProbeService) SubmitPingProbeResult(ctx context.Context, req *co
 		}
 		finishedAt = req.Msg.FinishedAt.AsTime().UTC()
 	}
-	if err := tasks.SavePingRecordContext(ctx, models.PingRecord{Client: agentID, TaskId: taskID, Time: finishedAt, Value: int(req.Msg.LatencyMs)}); err != nil {
+	if err := tasks.SaveAssignedPingRecord(ctx, models.PingRecord{Client: agentID, TaskId: taskID, Time: finishedAt, Value: int(req.Msg.LatencyMs)}, req.Msg.AssignmentId); err != nil {
+		if errors.Is(err, metric.ErrTelemetryBackpressure) || errors.Is(err, metricstore.ErrStoreBusy) {
+			return nil, connectError(connect.CodeUnavailable, err)
+		}
 		return nil, connectError(connect.CodeInvalidArgument, err)
 	}
 	agentRuntime.CompletePingProbe(agentID, req.Msg.AssignmentId, taskID)
