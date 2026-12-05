@@ -10,6 +10,15 @@ import (
 
 var ErrPluginJobPackage = errors.New("plugin task support requires an approved compatible package")
 var ErrPluginJobTargetConflict = errors.New("package or target selection changed")
+var ErrPluginJobTargetUnavailable = errors.New("Agent is no longer eligible for this plugin")
+
+func PluginJobExports(digest string) []string {
+	review, err := readPackage(digest)
+	if err != nil {
+		return nil
+	}
+	return review.Plugin.AgentExports
+}
 
 func supportsPluginJobs(short, digest string) bool {
 	return len(PluginJobTasks(short, digest)) != 0
@@ -51,6 +60,8 @@ func PluginJobTargets(short string) (digest string, targets []string, revision u
 	return digest, targets, state.PluginJobTargetRevision, nil
 }
 
+// SetPluginJobTargets validates live capabilities on administrative writes.
+// Previously selected nodes remain removable even after they go offline.
 func SetPluginJobTargets(short, digest string, targets []string, expectedRevision uint64, authorize func() error) error {
 	packageMu.Lock()
 	defer packageMu.Unlock()
@@ -67,12 +78,26 @@ func SetPluginJobTargets(short, digest string, targets []string, expectedRevisio
 	if slices.Equal(targets, currentTargets) {
 		return nil
 	}
+	var addition string
 	for _, node := range targets {
 		if !slices.Contains(currentTargets, node) {
-			if err := authorize(); err != nil {
-				return err
+			if addition != "" || node == "" {
+				return ErrPluginJobTargetUnavailable
 			}
-			break
+			addition = node
+		}
+	}
+	if addition != "" {
+		tasks := PluginJobTasks(short, digest)
+		exports := PluginJobExports(digest)
+		if !PluginJobs.CanEnable(addition, short, digest, tasks, exports) {
+			return ErrPluginJobTargetUnavailable
+		}
+		if err := authorize(); err != nil {
+			return err
+		}
+		if !PluginJobs.CanEnable(addition, short, digest, tasks, exports) {
+			return ErrPluginJobTargetUnavailable
 		}
 	}
 	state := global.stateStore().get(short)

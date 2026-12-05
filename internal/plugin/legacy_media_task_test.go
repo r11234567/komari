@@ -104,7 +104,6 @@ func TestOriginalV1MediaProbeUsesSignedTaskQueue(t *testing.T) {
 		_, failure := global.callPluginHost(inst.ctx, inst, "admin:exec", map[string]any{"command": command, "clients": []string{"approved"}})
 		require.NotNil(t, failure)
 	}
-	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"approved"}, 0, func() error { return nil }))
 	grant := &pluginjobv1.PluginGrant{PluginId: staged.Short, PackageSha256: staged.Digest, GrantId: strings.Repeat("1", 32), TaskRef: task.Key().Ref()}
 	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
 		AgentId: "approved", StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
@@ -112,6 +111,7 @@ func TestOriginalV1MediaProbeUsesSignedTaskQueue(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer PluginJobs.Detach(agent)
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"approved"}, 0, func() error { return nil }))
 	created := submit(commands[0], "not-selected", "approved")
 	require.Len(t, agent.Jobs, 1)
 	job := <-agent.Jobs

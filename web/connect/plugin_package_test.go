@@ -26,6 +26,15 @@ import (
 
 func pluginApprovalFixture(t *testing.T, permissions ...string) pluginapp.PackageReview {
 	t.Helper()
+	grant := "{}"
+	if len(permissions) != 0 {
+		grant = permissions[0]
+	}
+	return pluginManifestFixture(t, `{"short":"proof","name":"2FA fixture","version":"1","permissions":`+grant+`,"configuration":{"type":"managed","data":[{"key":"fixture","type":"string","default":"manifest-default-sentinel"}]}}`)
+}
+
+func pluginManifestFixture(t *testing.T, manifest string) pluginapp.PackageReview {
+	t.Helper()
 	require.NoError(t, pluginapp.CloseAll())
 	oldDir, oldStorage := pluginapp.DataDir, pluginapp.StorageDir
 	pluginapp.DataDir = t.TempDir()
@@ -36,11 +45,7 @@ func pluginApprovalFixture(t *testing.T, permissions ...string) pluginapp.Packag
 	f, err := os.Create(path)
 	require.NoError(t, err)
 	w := zip.NewWriter(f)
-	grant := "{}"
-	if len(permissions) != 0 {
-		grant = permissions[0]
-	}
-	for name, body := range map[string]string{"komari-plugin.json": `{"short":"proof","name":"2FA fixture","version":"1","permissions":` + grant + `,"configuration":{"type":"managed","data":[{"key":"fixture","type":"string","default":"manifest-default-sentinel"}]}}`, "script.js": "function load(){}"} {
+	for name, body := range map[string]string{"komari-plugin.json": manifest, "script.js": "function load(){}"} {
 		entry, err := w.Create(name)
 		require.NoError(t, err)
 		_, err = entry.Write([]byte(body))

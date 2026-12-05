@@ -73,7 +73,6 @@ func TestOriginalV1IPQAUsesTypedArchiveOperations(t *testing.T) {
 	previous := PluginJobs
 	PluginJobs = newPluginJobQueue()
 	t.Cleanup(func() { PluginJobs = previous })
-	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"export-node"}, 0, func() error { return nil }))
 	grant := &pluginjobv1.PluginGrant{PluginId: staged.Short, PackageSha256: staged.Digest, GrantId: strings.Repeat("2", 32), TaskRef: task.Key().Ref()}
 	attach := func(challenge byte) *PluginJobAgent {
 		t.Helper()
@@ -96,6 +95,9 @@ func TestOriginalV1IPQAUsesTypedArchiveOperations(t *testing.T) {
 	outputs := make([]any, len(commands))
 	for i, command := range commands {
 		agent := attach(byte('A' + i))
+		if i == 0 {
+			require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"export-node"}, 0, func() error { return nil }))
+		}
 		created, failure := global.callPluginHost(inst.ctx, inst, "admin:exec", map[string]any{"command": command, "clients": []string{"export-node"}})
 		require.Nil(t, failure)
 		require.Len(t, agent.Jobs, 1)

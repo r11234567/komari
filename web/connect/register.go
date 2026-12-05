@@ -83,7 +83,7 @@ func Register(r *gin.Engine) {
 		newHandler(reportv1connect.NewAgentReportServiceHandler(&reportService{}, opts...)),
 		newHandler(metricsv1connect.NewMetricsServiceHandler(&metricsService{}, opts...)),
 		newHandler(pluginv1connect.NewPluginServiceHandler(&pluginService{}, opts...)),
-		newHandler(pluginjobv1connect.NewPluginJobServiceHandler(&pluginJobService{}, connect.WithInterceptors(diagnostics.OutcomeInterceptor{}, policy), connect.WithReadMaxBytes(128<<10))),
+		newHandler(pluginjobv1connect.NewPluginJobServiceHandler(&pluginJobService{}, connect.WithInterceptors(diagnostics.OutcomeInterceptor{}, policy), connect.WithReadMaxBytes(576<<10))),
 		newHandler(networkv1connect.NewNetworkProbeServiceHandler(&networkProbeService{}, opts...)),
 		newHandler(rescuev1connect.NewRescueServiceHandler(&rescueService{}, opts...)),
 		newHandler(execv1connect.NewExecutionServiceHandler(&executionService{}, opts...)),

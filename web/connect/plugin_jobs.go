@@ -12,10 +12,15 @@ import (
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	plugin "github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
+	"github.com/r11234567/komari-proto/signatures"
+	"google.golang.org/protobuf/proto"
 )
 
 type pluginJobService struct{}
@@ -77,12 +82,11 @@ func (s *pluginJobService) LeasePluginJobs(ctx context.Context, req *connect.Req
 
 func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plugin.PluginJob, stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse], heartbeat <-chan time.Time, heartbeatFrame *pluginjobv1.LeasePluginJobsResponse) (bool, error) {
 	lease := job.Lease
-	deadline := lease.Deadline.AsTime()
 	if !plugin.PluginJobs.ConfirmDispatch(agent, job) {
 		plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED)
 		return true, nil
 	}
-	envelope, err := signAgentControl(lease.AgentId, "plugin-job:"+lease.JobId, deadline, lease)
+	envelope, err := signPluginControl(lease, "plugin-job:"+lease.JobId, lease)
 	if err != nil {
 		plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED)
 		return false, connectError(connect.CodeUnavailable, errors.New("plugin task signing unavailable"))
@@ -123,7 +127,7 @@ func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plu
 			}
 			plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED)
 			message := &pluginjobv1.PluginCancellation{Lease: lease}
-			envelope, err := signAgentControl(lease.AgentId, "plugin-cancel:"+lease.LeaseId, deadline, message)
+			envelope, err := signPluginControl(lease, "plugin-cancel:"+lease.LeaseId, message)
 			if err != nil {
 				return false, nil // Closing the stream also cancels the running task.
 			}
@@ -132,6 +136,18 @@ func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plu
 			}})
 		}
 	}
+}
+
+func signPluginControl(lease *pluginjobv1.PluginLease, nonce string, message proto.Message) (*securityv1.SignedEnvelope, error) {
+	deadline := lease.Deadline.AsTime()
+	if task, _ := pluginjob.ByGrant(lease.Grant); task.PolicyTask {
+		key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+		if err != nil {
+			return nil, err
+		}
+		return signControlWithKey(key, lease.AgentId, nonce, deadline, message)
+	}
+	return signAgentControl(lease.AgentId, nonce, deadline, message)
 }
 
 func (s *pluginJobService) ReportPluginJob(ctx context.Context, req *connect.Request[pluginjobv1.ReportPluginJobRequest]) (*connect.Response[pluginjobv1.ReportPluginJobResponse], error) {
@@ -148,7 +164,58 @@ func (s *pluginJobService) GetPluginJobTargets(ctx context.Context, req *connect
 	if _, err := pluginHuman(ctx); err != nil {
 		return nil, err
 	}
-	digest, selected, revision, err := plugin.PluginJobTargets(req.Msg.PluginId)
+	snapshot, err := pluginJobTargetsSnapshot(req.Msg.PluginId)
+	if err != nil {
+		return nil, err
+	}
+	result := connect.NewResponse(snapshot)
+	result.Header().Set("Cache-Control", "no-store")
+	return result, nil
+}
+
+func (s *pluginJobService) WatchPluginJobTargets(ctx context.Context, req *connect.Request[pluginjobv1.WatchPluginJobTargetsRequest], stream *connect.ServerStream[pluginjobv1.WatchPluginJobTargetsResponse]) error {
+	if _, err := pluginHuman(ctx); err != nil {
+		return err
+	}
+	var previous *pluginjobv1.GetPluginJobTargetsResponse
+	heartbeat := false
+	refresh := time.NewTicker(15 * time.Second)
+	defer refresh.Stop()
+	for {
+		changes := plugin.PluginJobs.TargetChanges()
+		snapshot, err := pluginJobTargetsSnapshot(req.Msg.PluginId)
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(previous, snapshot) {
+			if err := stream.Send(&pluginjobv1.WatchPluginJobTargetsResponse{Snapshot: snapshot}); err != nil {
+				return err
+			}
+			previous = snapshot
+		} else if heartbeat {
+			if err := stream.Send(&pluginjobv1.WatchPluginJobTargetsResponse{}); err != nil {
+				return err
+			}
+		}
+		heartbeat = false
+		select {
+		case <-changes:
+			// Coalesce reconnect churn from multiple Agents.
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case <-refresh.C:
+			heartbeat = true
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsResponse, error) {
+	digest, selected, revision, err := plugin.PluginJobTargets(short)
 	if err != nil {
 		return nil, connectError(connect.CodeFailedPrecondition, err)
 	}
@@ -157,24 +224,29 @@ func (s *pluginJobService) GetPluginJobTargets(ctx context.Context, req *connect
 		return nil, connectError(connect.CodeInternal, errors.New("could not list Agents"))
 	}
 	response := &pluginjobv1.GetPluginJobTargetsResponse{PackageSha256: digest, Revision: revision}
-	tasks := plugin.PluginJobTasks(req.Msg.PluginId, digest)
+	tasks := plugin.PluginJobTasks(short, digest)
+	exports := plugin.PluginJobExports(digest)
+	seen := make(map[string]bool, len(selected))
 	for _, node := range nodes {
 		target := &pluginjobv1.PluginJobTarget{AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID)}
-		for _, task := range tasks {
-			availability, approved := plugin.PluginJobs.Status(node.UUID, req.Msg.PluginId, digest, task.Key())
-			target.Tasks = append(target.Tasks, &pluginjobv1.PluginJobTaskStatus{
-				Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved,
-			})
+		ready, statuses := plugin.PluginJobs.LiveStatus(node.UUID, short, digest, tasks, exports)
+		if !target.Selected && !ready {
+			continue
 		}
+		seen[node.UUID] = true
+		target.Tasks = statuses
 		if len(target.Tasks) > 0 {
 			target.Availability = target.Tasks[0].Availability
 			target.LocallyApproved = target.Tasks[0].LocallyApproved
 		}
 		response.Targets = append(response.Targets, target)
 	}
-	result := connect.NewResponse(response)
-	result.Header().Set("Cache-Control", "no-store")
-	return result, nil
+	for _, id := range selected {
+		if !seen[id] {
+			response.Targets = append(response.Targets, &pluginjobv1.PluginJobTarget{AgentId: id, Selected: true})
+		}
+	}
+	return response, nil
 }
 
 func (s *pluginJobService) SetPluginJobTargets(ctx context.Context, req *connect.Request[pluginjobv1.SetPluginJobTargetsRequest]) (*connect.Response[pluginjobv1.SetPluginJobTargetsResponse], error) {
@@ -188,16 +260,19 @@ func (s *pluginJobService) SetPluginJobTargets(ctx context.Context, req *connect
 	if len(nodes) > plugin.MaxPluginJobTargets || len(slices.Compact(slices.Clone(nodes))) != len(nodes) {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("invalid or duplicate Agent selection"))
 	}
-	if len(nodes) != 0 {
-		found, err := clients.GetClientBasicInfoByUUIDs(nodes)
-		if err != nil {
-			return nil, connectError(connect.CodeInternal, errors.New("could not validate Agents"))
-		}
-		if len(found) != len(nodes) {
-			return nil, connectError(connect.CodeInvalidArgument, errors.New("unknown Agent selected"))
-		}
-	}
 	err = plugin.SetPluginJobTargets(input.PluginId, input.PackageSha256, nodes, input.ExpectedRevision, func() error {
+		_, selected, _, err := plugin.PluginJobTargets(input.PluginId)
+		if err != nil {
+			return err
+		}
+		additions := slices.DeleteFunc(slices.Clone(nodes), func(id string) bool { return slices.Contains(selected, id) })
+		found, err := clients.GetClientBasicInfoByUUIDs(additions)
+		if err != nil {
+			return connectError(connect.CodeInternal, errors.New("could not validate Agent"))
+		}
+		if len(found) != len(additions) {
+			return connectError(connect.CodeInvalidArgument, errors.New("unknown Agent selected"))
+		}
 		targets := append([]string{input.PluginId, input.PackageSha256, strconv.FormatUint(input.ExpectedRevision, 10)}, nodes...)
 		proofCtx := credentialaction.WithToken(ctx, input.TwoFactor.GetAuthorizationToken())
 		if err := credentialaction.RequireAction(proofCtx, "plugin-job:set-targets", targets...); err != nil {

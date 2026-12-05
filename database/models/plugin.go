@@ -9,6 +9,7 @@ package models
 type Plugin struct {
 	APIVersion    uint32            `json:"apiVersion,omitempty"`
 	AgentTasks    []string          `json:"agentTasks,omitempty"`
+	AgentExports  []string          `json:"agentExports,omitempty"`
 	Name          any               `json:"name"`
 	Short         string            `json:"short"` // directory name under data/plugin
 	Description   any               `json:"description"`

@@ -101,6 +101,7 @@ func newPolicyInterceptor() *policyInterceptor {
 	add(pluginJob, rpc.RoleClient, 2*time.Minute, "LeasePluginJobs")
 	add(pluginJob, rpc.RoleClient, 5*time.Second, "ReportPluginJob")
 	add(pluginJob, rpc.RoleAdmin, 15*time.Second, "GetPluginJobTargets", "SetPluginJobTargets")
+	add(pluginJob, rpc.RoleAdmin, 2*time.Minute, "WatchPluginJobTargets")
 	add(network, rpc.RoleClient, 30*time.Second, "LeasePingProbe", "SubmitPingProbeResult", "LeaseReturnRouteProbe", "SubmitReturnRouteProbeResult")
 	add(exec, rpc.RoleAdmin, 30*time.Second, "CreateExecution", "CancelExecution", "GetExecution")
 	add(exec, rpc.RoleAdmin, 30*time.Minute, "WatchExecution")

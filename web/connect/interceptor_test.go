@@ -168,6 +168,7 @@ func TestPolicyDeclaresEveryGeneratedProcedure(t *testing.T) {
 		pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
 		pluginjobv1connect.PluginJobServiceReportPluginJobProcedure,
 		pluginjobv1connect.PluginJobServiceGetPluginJobTargetsProcedure,
+		pluginjobv1connect.PluginJobServiceWatchPluginJobTargetsProcedure,
 		pluginjobv1connect.PluginJobServiceSetPluginJobTargetsProcedure,
 		"/komari.enrollment.v1.EnrollmentAdminService/ListPendingEnrollments",
 		"/komari.enrollment.v1.EnrollmentAdminService/GetPendingEnrollment",

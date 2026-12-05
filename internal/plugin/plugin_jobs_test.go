@@ -57,9 +57,8 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 
 	authCalls := 0
 	approve := func() error { authCalls++; return nil }
-	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected", "missing"}, 0, approve))
-	require.Equal(t, 1, authCalls)
-	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"unselected"}, 0, approve), ErrPluginJobTargetConflict)
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected"}, 0, approve), ErrPluginJobTargetUnavailable)
+	require.Zero(t, authCalls)
 	inst := global.instanceFor(staged.Short)
 	require.NotNil(t, inst)
 
@@ -86,9 +85,18 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 		t.Cleanup(func() { PluginJobs.Detach(agent) })
 		return agent
 	}
-	allowed := attach("selected", staged.Digest, true, false)
+	allowed := attach("selected", staged.Digest, true, true)
 	unselected := attach("unselected", staged.Digest, true, true)
-	missing := attach("missing", strings.Repeat("a", 64), true, false)
+	missing := attach("missing", staged.Digest, true, true)
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected", "missing"}, 0, approve), ErrPluginJobTargetUnavailable)
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected"}, 0, approve))
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"selected", "missing"}, 1, approve))
+	require.Equal(t, 2, authCalls)
+	require.ErrorIs(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"unselected"}, 0, approve), ErrPluginJobTargetConflict)
+	PluginJobs.Detach(allowed)
+	allowed = attach("selected", staged.Digest, true, false)
+	PluginJobs.Detach(missing)
+	missing = attach("missing", strings.Repeat("a", 64), true, false)
 	ipqaKey := pluginjob.TaskKey{Name: "ipqa.readSnapshot", Version: 1}
 	availability, approved := PluginJobs.Status("selected", staged.Short, staged.Digest, ipqaKey)
 	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, availability)
@@ -200,8 +208,8 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	allowed = attach("selected", staged.Digest, true, false)
 	require.NoError(t, inst.runtime.Call("queueSample", "selected"))
 	job = <-allowed.Jobs
-	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, nil, 1, approve))
-	require.Equal(t, 1, authCalls, "permission removal must stay available without fresh 2FA")
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, nil, 2, approve))
+	require.Equal(t, 2, authCalls, "permission removal must stay available without fresh 2FA")
 	require.ErrorIs(t, job.Ctx.Err(), context.Canceled)
 	require.False(t, PluginJobs.ConfirmDispatch(allowed, job))
 
@@ -223,7 +231,18 @@ func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
 	}
 	first := stage("1")
 	approve := func(PackageReview) error { return nil }
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	attach := func(digest string, challenge byte) {
+		t.Helper()
+		agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+			AgentId: "node-a", StreamChallenge: append(make([]byte, 31), challenge), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+			Grants: []*pluginjobv1.PluginGrant{{PluginId: first.Short, PackageSha256: digest, Task: task.ID, GrantId: strings.Repeat("7", 32)}},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { PluginJobs.Detach(agent) })
+	}
 	require.NoError(t, DecidePackage(first.Short, first.Digest, "", "activate", "test", approve))
+	attach(first.Digest, 1)
 	require.NoError(t, SetPluginJobTargets(first.Short, first.Digest, []string{"node-a"}, 0, func() error { return nil }))
 	next := stage("2")
 	require.NoError(t, DecidePackage(next.Short, next.Digest, first.Digest, "activate", "test", approve))
@@ -233,6 +252,7 @@ func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
 	require.Empty(t, active)
 	require.Empty(t, PluginJobTargetDraft(next.Short, first.Digest))
 	require.Equal(t, []string{"node-a"}, PluginJobTargetDraft(next.Short, digest))
+	attach(next.Digest, 2)
 	decline := errors.New("missing 2FA")
 	require.ErrorIs(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return decline }), decline)
 	require.NoError(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return nil }))
@@ -272,7 +292,6 @@ func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
 
 	task, _ := pluginjob.ByID(legacyCPUProbe)
 	grant := &pluginjobv1.PluginGrant{PluginId: staged.Short, PackageSha256: staged.Digest, GrantId: strings.Repeat("3", 32), TaskRef: task.Key().Ref()}
-	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"node-a"}, 0, func() error { return nil }))
 	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
 		AgentId: "node-a", StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
 		Versioned: &pluginjobv1.VersionedTaskCapabilities{
@@ -281,6 +300,7 @@ func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { PluginJobs.Detach(agent) })
+	require.NoError(t, SetPluginJobTargets(staged.Short, staged.Digest, []string{"node-a"}, 0, func() error { return nil }))
 	created, err = call("admin:exec", map[string]any{"clients": []string{"node-a"}, "command": legacyCPUCommand})
 	require.NoError(t, err)
 	require.Len(t, agent.Jobs, 1)

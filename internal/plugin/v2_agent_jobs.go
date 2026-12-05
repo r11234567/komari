@@ -71,6 +71,12 @@ func (q *PluginJobQueue) createV2Job(inst *Instance, input map[string]any) (any,
 	if !slices.Contains(selected, target) {
 		return nil, errors.New("Agent is outside the plugin target selection")
 	}
+	if task.Name == "export.read" {
+		var read pluginjobv1.ExportReadRequest
+		if err := protojson.Unmarshal(params, &read); err != nil || !slices.Contains(inst.info.AgentExports, read.ExportName) {
+			return nil, errors.New("export is outside the plugin's declared access")
+		}
+	}
 	id, err := q.submit(inst.ctx, inst.info.Short, digest, inst.generation, task, params, []string{target}, nil)
 	return map[string]any{"id": id}, err
 }

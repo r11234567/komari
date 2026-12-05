@@ -30,6 +30,7 @@ type PluginJobQueue struct {
 	reconnecting map[string]pluginJobReconnect
 	pending      map[string][]*PluginJob
 	batches      map[string]*pluginJobBatch
+	changes      chan struct{}
 }
 
 var PluginJobs = newPluginJobQueue()
@@ -37,7 +38,7 @@ var PluginJobs = newPluginJobQueue()
 func newPluginJobQueue() *PluginJobQueue {
 	return &PluginJobQueue{
 		agents: map[string]*PluginJobAgent{}, reconnecting: map[string]pluginJobReconnect{},
-		pending: map[string][]*PluginJob{}, batches: map[string]*pluginJobBatch{},
+		pending: map[string][]*PluginJob{}, batches: map[string]*pluginJobBatch{}, changes: make(chan struct{}),
 	}
 }
 
@@ -100,6 +101,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	versioned := req.GetVersioned()
 	if versioned != nil {
 		if len(versioned.SupportedTasks) > MaxPluginJobTargets || len(versioned.Grants) > MaxPluginJobTargets ||
+			len(versioned.PolicyTasks) > MaxPluginJobTargets || len(versioned.ExportNames) > 32 ||
 			len(versioned.ProtoReflect().GetUnknown()) != 0 ||
 			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
 			return nil, errors.New("invalid versioned plugin capability report")
@@ -107,10 +109,27 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 		seen := make(map[pluginjob.TaskKey]bool, len(versioned.SupportedTasks))
 		for _, ref := range versioned.SupportedTasks {
 			key, valid := pluginjob.KeyFromRef(ref)
-			if !valid || seen[key] {
+			if task, _ := pluginjob.ByKey(key); !valid || seen[key] || task.PolicyTask {
 				return nil, errors.New("invalid or duplicate versioned task")
 			}
 			seen[key] = true
+		}
+		for _, ref := range versioned.PolicyTasks {
+			key, valid := pluginjob.KeyFromRef(ref)
+			if task, known := pluginjob.ByKey(key); !valid || seen[key] || (known && !task.PolicyTask) {
+				return nil, errors.New("invalid or duplicate policy-controlled task")
+			}
+			seen[key] = true
+		}
+		if (len(versioned.ExportNames) != 0) != seen[pluginjob.TaskKey{Name: "export.read", Version: 1}] {
+			return nil, errors.New("export names do not match export capability")
+		}
+		names := make(map[string]bool, len(versioned.ExportNames))
+		for _, name := range versioned.ExportNames {
+			if !pluginjob.ValidExportName(name) || names[name] {
+				return nil, errors.New("invalid or duplicate export name")
+			}
+			names[name] = true
 		}
 	}
 	for index, grants := range [][]*pluginjobv1.PluginGrant{req.Grants, versioned.GetGrants()} {
@@ -140,6 +159,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	agent := &PluginJobAgent{Request: proto.CloneOf(req), Jobs: make(chan *PluginJob, 1), Closed: make(chan struct{})}
 	q.agents[req.AgentId] = agent
 	delete(q.reconnecting, req.AgentId)
+	q.notifyLocked()
 	q.dispatchNextLocked(agent, time.Now())
 	return agent, nil
 }
@@ -163,7 +183,7 @@ func (q *PluginJobQueue) RefreshIdle(agent *PluginJobAgent) bool {
 
 func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent) {
 	if q.agents[agent.Request.AgentId] == agent {
-		if len(agent.Request.Grants) != 0 || len(agent.Request.GetVersioned().GetGrants()) != 0 {
+		if len(agent.Request.Grants) != 0 || len(agent.Request.GetVersioned().GetGrants()) != 0 || len(agent.Request.GetVersioned().GetPolicyTasks()) != 0 {
 			now := time.Now()
 			q.pruneReconnectLocked(now)
 			if len(q.reconnecting) < maxPluginJobReconnectAgents {
@@ -186,10 +206,22 @@ func (q *PluginJobQueue) pruneReconnectLocked(now time.Time) {
 
 func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent) {
 	delete(q.agents, agent.Request.AgentId)
+	q.notifyLocked()
 	if agent.active != nil && agent.active.done == nil {
 		q.finishLocked(agent.active, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
 	}
 	close(agent.Closed)
+}
+
+func (q *PluginJobQueue) TargetChanges() <-chan struct{} {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.changes
+}
+
+func (q *PluginJobQueue) notifyLocked() {
+	close(q.changes)
+	q.changes = make(chan struct{})
 }
 
 func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time) {
@@ -214,6 +246,10 @@ func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time
 			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED})
 			continue
 		}
+		if availability, approved := pluginTaskStatus(agent.Request, lease.Grant.PluginId, lease.Grant.PackageSha256, job.task.Key()); availability != pluginjobv1.Availability_AVAILABILITY_READY || !approved {
+			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
+			continue
+		}
 		grant := findPluginGrant(agent.Request, lease.Grant.PluginId, lease.Grant.PackageSha256, job.task.Key())
 		if grant != nil {
 			lease.Grant = proto.CloneOf(grant)
@@ -225,6 +261,14 @@ func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time
 		if err := job.task.DecodeParameters(lease, job.parameters); err != nil {
 			q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED})
 			continue
+		}
+		if job.task.Name == "export.read" {
+			value, _ := job.task.Parameters(lease)
+			read := value.(*pluginjobv1.ExportReadRequest)
+			if !slices.Contains(agent.Request.GetVersioned().GetExportNames(), read.ExportName) {
+				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
+				continue
+			}
 		}
 		job.parameters = nil
 		deadline := now.Add(job.duration)
@@ -274,8 +318,49 @@ func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjob.Ta
 	} else if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
 		request = reconnect.request
 	}
+	return pluginTaskStatus(request, short, digest, task)
+}
+
+func (q *PluginJobQueue) LiveStatus(agentID, short, digest string, tasks []pluginjob.Task, exports []string) (bool, []*pluginjobv1.PluginJobTaskStatus) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var request *pluginjobv1.LeasePluginJobsRequest
+	if agent := q.agents[agentID]; agent != nil {
+		request = agent.Request
+	}
+	ready := len(tasks) > 0
+	statuses := make([]*pluginjobv1.PluginJobTaskStatus, 0, len(tasks))
+	for _, task := range tasks {
+		availability, approved := pluginTaskStatus(request, short, digest, task.Key())
+		if task.Name == "export.read" && slices.ContainsFunc(exports, func(name string) bool {
+			return !slices.Contains(request.GetVersioned().GetExportNames(), name)
+		}) && availability == pluginjobv1.Availability_AVAILABILITY_READY {
+			availability, approved = pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
+		}
+		ready = ready && availability == pluginjobv1.Availability_AVAILABILITY_READY && approved
+		statuses = append(statuses, &pluginjobv1.PluginJobTaskStatus{
+			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved,
+		})
+	}
+	return ready, statuses
+}
+
+// CanEnable requires a live stream. A reconnect snapshot can preserve an
+// existing selection during a short gap, but cannot authorize a new node.
+func (q *PluginJobQueue) CanEnable(agentID, short, digest string, tasks []pluginjob.Task, exports []string) bool {
+	ready, _ := q.LiveStatus(agentID, short, digest, tasks, exports)
+	return ready
+}
+
+func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, task pluginjob.TaskKey) (pluginjobv1.Availability, bool) {
 	if request == nil {
 		return pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, false
+	}
+	if definition, _ := pluginjob.ByKey(task); definition.PolicyTask {
+		if supportsAgentTask(request, task, request.Versioned != nil) {
+			return pluginjobv1.Availability_AVAILABILITY_READY, true
+		}
+		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
 	}
 	if request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(request, task, request.Versioned != nil) {
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
@@ -285,7 +370,11 @@ func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjob.Ta
 
 func supportsAgentTask(req *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey, versioned bool) bool {
 	if versioned {
-		return slices.ContainsFunc(req.GetVersioned().GetSupportedTasks(), func(ref *pluginjobv1.TaskRef) bool {
+		refs := req.GetVersioned().GetSupportedTasks()
+		if task, _ := pluginjob.ByKey(key); task.PolicyTask {
+			refs = req.GetVersioned().GetPolicyTasks()
+		}
+		return slices.ContainsFunc(refs, func(ref *pluginjobv1.TaskRef) bool {
 			advertised, valid := pluginjob.KeyFromRef(ref)
 			return valid && key == advertised
 		})
@@ -314,6 +403,12 @@ func pluginGrantKey(grant *pluginjobv1.PluginGrant) (pluginjob.TaskKey, bool, bo
 }
 
 func findPluginGrant(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, task pluginjob.TaskKey) *pluginjobv1.PluginGrant {
+	if definition, _ := pluginjob.ByKey(task); definition.PolicyTask {
+		if supportsAgentTask(request, task, true) {
+			return &pluginjobv1.PluginGrant{PluginId: short, PackageSha256: digest, TaskRef: task.Ref()}
+		}
+		return nil
+	}
 	grants := request.Grants
 	if request.Versioned != nil {
 		grants = request.Versioned.Grants
@@ -373,7 +468,7 @@ func (q *PluginJobQueue) submitLegacy(ctx context.Context, short, digest string,
 		if agent != nil {
 			request, waitUntil = agent.Request, now.Add(pluginJobMaxWait)
 		}
-		if request == nil || request.Availability != pluginjobv1.Availability_AVAILABILITY_READY || !supportsAgentTask(request, task.Key(), request.Versioned != nil) {
+		if availability, allowed := pluginTaskStatus(request, short, digest, task.Key()); availability != pluginjobv1.Availability_AVAILABILITY_READY || !allowed {
 			batch.rejected[node] = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
 			continue
 		}
@@ -509,6 +604,7 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 func (q *PluginJobQueue) cancelDeselected(short, digest string, targets []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.notifyLocked()
 	for node, pending := range q.pending {
 		if slices.Contains(targets, node) {
 			continue

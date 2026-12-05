@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -48,12 +49,24 @@ func readManifest(short string) (models.Plugin, error) {
 func validateManifest(info *models.Plugin) error {
 	switch info.APIVersion {
 	case 0, 1:
-		if len(info.AgentTasks) != 0 {
+		if len(info.AgentTasks) != 0 || len(info.AgentExports) != 0 {
 			return fmt.Errorf("agentTasks requires apiVersion 2")
 		}
 	case 2:
-		if _, err := manifestPluginTasks(info.AgentTasks); err != nil {
+		tasks, err := manifestPluginTasks(info.AgentTasks)
+		if err != nil {
 			return err
+		}
+		wantsExports := slices.ContainsFunc(tasks, func(task pluginjob.Task) bool { return task.Name == "export.read" })
+		if wantsExports != (len(info.AgentExports) > 0) || len(info.AgentExports) > 32 {
+			return fmt.Errorf("export.read requires an explicit list of export names")
+		}
+		seen := make(map[string]bool, len(info.AgentExports))
+		for _, name := range info.AgentExports {
+			if !pluginjob.ValidExportName(name) || seen[name] {
+				return fmt.Errorf("invalid or duplicate Agent export name")
+			}
+			seen[name] = true
 		}
 		if info.Permissions.AllowSystemRPC || info.Permissions.AllowHooks || info.Permissions.AllowHTMLInject {
 			return fmt.Errorf("V2 plugins cannot declare legacy system RPC, hooks or HTML injection")

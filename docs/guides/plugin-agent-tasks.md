@@ -1,6 +1,14 @@
 # 插件的 Agent 任务
 
-V2 插件在清单的 `agentTasks` 里声明任务。一个包可以声明多项。普通插件通过声明和调用使用宿主已注册的任务。任务的参数类型、结果类型和沙箱执行器随 Proto 和 Agent 发布。
+V2 插件在清单的 `agentTasks` 里声明任务。一个包可以声明多项。任务参数和结果由 Proto 定义，任务在 Linux Agent 上执行。
+
+## 通用探测
+
+用 `proc.sample` 获取 CPU 计数，用 `http.probe` 发送批量 HTTP 请求，用 `tcp.probe` 测试公网 TCP 80/443，用 `export.read` 读取命名导出中的普通文件。这些任务由普通 Linux Agent 直接执行。插件在 JS 中处理业务规则和结果。一批 HTTP 探测最多发出 64 次请求，重定向也计数。
+
+节点管理员在本机配置启用探测，例如在 Agent 的 JSON 配置中设置 `"enable_plugin_probes": true`。需要文件时，在 `"plugin_exports"` 中配置导出名到本机目录的映射，再在插件清单的 `agentExports` 中声明允许使用的导出名。面板审核插件包以后，到「Agent 目标」逐台启用当前在线且具有全部所需能力的节点。节点丢失能力时暂停，原选择会保留。
+
+## 旧版内置任务
 
 以下清单声明两项只读任务。
 
@@ -34,9 +42,10 @@ function readIPQAArchives(id) {
 
 ## 在节点启用
 
-1. 在管理后台审核插件包，再从「Agent 目标」选择明确的运行节点。
+1. 在管理后台审核插件包。
 2. 在每台目标节点上通过直连 SSH 登录 Linux root Agent 的宿主。先完成 Rescue Helper 所用的本机信任和 PAM 前置配置，确保发行版的 `pamtester` 已安装。使用受信的 `komari-host` 和该 Agent 的受保护清单安装并自检沙箱。
-3. 按插件 ID、包 SHA-256 和任务逐项授权。重复执行授权命令并加上 `--revoke` 即可撤权。包摘要更新后，给新包重新选择目标并逐项批准。
+3. 按插件 ID、包 SHA-256 和任务逐项授权。重复执行授权命令并加上 `--revoke` 即可撤权。包摘要更新后需要重新批准。
+4. 完成节点设置后，从面板「Agent 目标」逐台启用节点。
 
 ```sh
 sudo komari-host setup-plugin-sandbox --manifest "$manifest"
@@ -44,7 +53,7 @@ sudo komari-host authorize-plugin-job --manifest "$manifest" \
   --plugin node-checks --sha256 "$package_sha256" --task ipqa.readArchive
 ```
 
-Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有任务都使用独立的签名下发流，沙箱中的进程使用受限 UID 和 GID。CPU 和 IPQA 关闭网络。解锁探测使用专用的出站代理，只访问节点管理员显式配置的公网目的地。
+这些旧版执行器由 Linux root 服务读取安装信任和本机审批，再以受限 UID 和 GID 在沙箱里运行。CPU 和 IPQA 关闭网络。旧版解锁探测使用专用的出站代理，只访问节点管理员显式配置的公网目的地。
 
 ### IPQA
 
