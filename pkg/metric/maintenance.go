@@ -108,20 +108,48 @@ func (s *Store) SQLiteFiles(ctx context.Context) (SQLiteFileSizes, error) {
 	return s.sqliteFileSizes(ctx)
 }
 
+// SQLiteWALSettings records the current WAL policy read from the writer connection.
+type SQLiteWALSettings struct {
+	JournalMode           string
+	AutoCheckpointPages   int
+	JournalSizeLimitBytes int64
+}
+
+// SQLiteWALSettings reads the effective PRAGMAs on a single writer connection.
+func (s *Store) SQLiteWALSettings(ctx context.Context) (SQLiteWALSettings, error) {
+	var settings SQLiteWALSettings
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.db == nil {
+		return settings, ErrClosed
+	}
+	if s.cfg.Driver != DriverSQLite {
+		return settings, fmt.Errorf("%w: WAL settings are only available for SQLite", ErrInvalidArgument)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return settings, err
+	}
+	defer conn.Close()
+	for _, setting := range []struct {
+		name string
+		dest any
+	}{
+		{"journal_mode", &settings.JournalMode},
+		{"wal_autocheckpoint", &settings.AutoCheckpointPages},
+		{"journal_size_limit", &settings.JournalSizeLimitBytes},
+	} {
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+setting.name).Scan(setting.dest); err != nil {
+			return settings, fmt.Errorf("metric: read SQLite %s: %w", setting.name, err)
+		}
+	}
+	return settings, nil
+}
+
 // CheckpointWAL copies committed SQLite WAL pages into the main database and
 // truncates the sidecar without rewriting the database. Other backends have no
 // local WAL sidecar, so this is a no-op for them.
 func (s *Store) CheckpointWAL(ctx context.Context) error {
-	return s.checkpointWAL(ctx, sqliteCheckpointSQL)
-}
-
-// CheckpointWALPassive copies frames without waiting for readers or
-// truncating the WAL. A pinned reader can leave frames for a later checkpoint.
-func (s *Store) CheckpointWALPassive(ctx context.Context) error {
-	return s.checkpointWAL(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
-}
-
-func (s *Store) checkpointWAL(ctx context.Context, pragma string) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 
@@ -133,7 +161,7 @@ func (s *Store) checkpointWAL(ctx context.Context, pragma string) error {
 	if s.cfg.Driver != DriverSQLite {
 		return nil
 	}
-	return runSQLiteCheckpoint(ctx, s.db, pragma)
+	return sqliteCheckpoint(ctx, s.db)
 }
 
 // ReclaimSpace performs the backend-specific blocking operation that returns
@@ -404,12 +432,8 @@ func (s *Store) sqliteFileSizes(ctx context.Context) (SQLiteFileSizes, error) {
 }
 
 func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
-	return runSQLiteCheckpoint(ctx, db, sqliteCheckpointSQL)
-}
-
-func runSQLiteCheckpoint(ctx context.Context, db *sql.DB, pragma string) error {
 	var busy, logFrames, checkpointedFrames int
-	if err := db.QueryRowContext(ctx, pragma).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+	if err := db.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
 		return fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
 	}
 	if busy != 0 {

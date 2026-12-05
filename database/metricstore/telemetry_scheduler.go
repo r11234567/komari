@@ -340,15 +340,12 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 			}
 		case "checkpoint":
 			out.Delay = time.Minute
-			if s.Driver() == metric.DriverSQLite {
-				var files metric.SQLiteFileSizes
-				files, err = s.SQLiteFiles(work)
-				if err == nil && files.WAL >= metricWALCheckpointLimit {
-					err = s.CheckpointWALPassive(work)
-					if err == nil {
-						out.Progress = 1
-					}
-				}
+			// Automatic checkpoints backfill WAL frames. This task reclaims
+			// disk space when the WAL file has grown past the normal budget.
+			var checkpointed bool
+			checkpointed, err = checkpointMetricWALAbove(work, s, metricWALCheckpointLimit)
+			if checkpointed && err == nil {
+				out.Progress = 1
 			}
 		case "archive-audit":
 			if OptionalMaintenanceBusy(now) {

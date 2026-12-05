@@ -561,6 +561,7 @@ func InitializeStoreContext(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	logSQLiteWALSettings(ctx, s)
 
 	storeMu.Lock()
 	store = s
@@ -627,6 +628,7 @@ func Reload(ctx context.Context) error {
 		copy := *cfg
 		activeTelemetrySettings.Store(&copy)
 	}
+	logSQLiteWALSettings(ctx, s)
 
 	storeMu.Lock()
 	old := store
@@ -644,6 +646,21 @@ func Reload(ctx context.Context) error {
 
 	logger.Infof("metricstore", "Metric store reloaded successfully (driver=%s)", ResolveDriverFromConfig(cfg.Driver, cfg.DSN))
 	return nil
+}
+
+func logSQLiteWALSettings(ctx context.Context, s *metric.Store) {
+	if s.Driver() != metric.DriverSQLite {
+		return
+	}
+	settings, err := s.SQLiteWALSettings(ctx)
+	if err != nil {
+		logger.Warnf("metricstore", "Failed to read SQLite WAL settings: %v", err)
+		return
+	}
+	logger.Info("metricstore", "SQLite WAL settings",
+		"journal_mode", settings.JournalMode,
+		"wal_autocheckpoint_pages", settings.AutoCheckpointPages,
+		"journal_size_limit_bytes", settings.JournalSizeLimitBytes)
 }
 
 // AcquireStore pins the active instance until release is called. Acquire before

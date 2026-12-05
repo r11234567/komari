@@ -85,7 +85,7 @@ func (s *networkProbeService) SubmitPingProbeResult(ctx context.Context, req *co
 		finishedAt = req.Msg.FinishedAt.AsTime().UTC()
 	}
 	if err := tasks.SaveAssignedPingRecord(ctx, models.PingRecord{Client: agentID, TaskId: taskID, Time: finishedAt, Value: int(req.Msg.LatencyMs)}, req.Msg.AssignmentId); err != nil {
-		if errors.Is(err, metric.ErrTelemetryBackpressure) || errors.Is(err, metricstore.ErrStoreBusy) {
+		if errors.Is(err, metric.ErrTelemetryBackpressure) || errors.Is(err, metricstore.ErrStoreBusy) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, connectError(connect.CodeUnavailable, err)
 		}
 		return nil, connectError(connect.CodeInvalidArgument, err)

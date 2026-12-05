@@ -194,7 +194,7 @@ func TestSQLiteReplacementConnectionKeepsPragmas(t *testing.T) {
 	s, err := Open(ctx, SQLite(path, WithRetiredLegacyStorage(), WithSQLitePageSize(8192),
 		WithSQLiteProfile(SQLiteProfileDurable), WithSQLiteWALAutoCheckpoint(1000),
 		WithSQLiteJournalSizeLimit(16<<20), WithSQLiteReadPool(2), WithSQLiteCacheSizeKB(4096),
-		WithSQLiteReadCacheSizeKB(2048), WithSQLiteTempStoreMemory(true)))
+		WithSQLiteReadCacheSizeKB(2048), WithSQLiteTempStoreMemory(true), WithMaxOpenConns(1)))
 	require.NoError(t, err)
 	defer s.Close()
 	for _, role := range []struct {
@@ -221,4 +221,30 @@ func TestSQLiteReplacementConnectionKeepsPragmas(t *testing.T) {
 			require.Equal(t, "wal", journal)
 		})
 	}
+	settings, err := s.SQLiteWALSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, SQLiteWALSettings{JournalMode: "wal", AutoCheckpointPages: 1000, JournalSizeLimitBytes: 16 << 20}, settings)
+
+	_, err = s.db.ExecContext(ctx, "PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=33554432")
+	require.NoError(t, err)
+	settings, err = s.SQLiteWALSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, SQLiteWALSettings{JournalMode: "wal", AutoCheckpointPages: 4096, JournalSizeLimitBytes: 32 << 20}, settings)
+}
+
+func TestSQLiteReadPoolLeavesJournalModeAlone(t *testing.T) {
+	ctx := t.Context()
+	dsn := sqliteFileDSN(filepath.Join(t.TempDir(), "metrics.db"))
+	s, err := Open(ctx, SQLite(dsn, WithRetiredLegacyStorage()))
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.CheckpointWAL(ctx))
+	var journal string
+	require.NoError(t, s.db.QueryRowContext(ctx, "PRAGMA journal_mode = DELETE").Scan(&journal))
+	require.Equal(t, "delete", journal)
+
+	readDB := s.openSQLitePool(dsn+"&_journal_mode=WAL&_journal=WAL", 2048, false)
+	defer readDB.Close()
+	require.NoError(t, readDB.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal))
+	require.Equal(t, "delete", journal)
 }

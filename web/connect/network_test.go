@@ -24,6 +24,53 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestConnectPingWriteTimeoutIsRetryable(t *testing.T) {
+	const (
+		node   = "ping-timeout-node"
+		taskID = 180002
+	)
+	ctx := rpc.NewContextWithMeta(t.Context(), &rpc.ContextMeta{Principal: rpc.NewAgentPrincipal(node)})
+	dir := t.TempDir()
+	s, err := metric.Open(ctx, metric.SQLite(filepath.Join(dir, "metrics.db"), metric.WithRetiredLegacyStorage(), metric.WithSQLiteProfile(metric.SQLiteProfileDurable)))
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.CreateMetric(ctx, metric.Definition{Name: metricstore.MetricPingLatency, RetentionDays: 30}))
+	var fail atomic.Bool
+	fail.Store(true)
+	require.NoError(t, s.EnableTelemetry(ctx, metric.TelemetryConfig{
+		ArchiveDirectory: filepath.Join(dir, "archive"),
+		Fault: func(stage string) error {
+			if stage == "ingest-before-commit" && fail.Load() {
+				return fmt.Errorf("write batch: %w", context.DeadlineExceeded)
+			}
+			return nil
+		},
+	}))
+	defer metricstore.SwapStoreForTest(s)()
+	require.NoError(t, utils.ReloadPingSchedule([]models.PingTask{{Id: taskID, Interval: 3600, Clients: []string{node}, Type: "tcp", Target: "localhost:12345"}}))
+	defer func() { require.NoError(t, utils.ReloadPingSchedule(nil)) }()
+	require.True(t, agentRuntime.EnqueuePingProbe(node, taskID, "tcp", "localhost:12345"))
+	assignment, err := agentRuntime.WaitPingProbe(ctx, node)
+	require.NoError(t, err)
+	req := &networkv1.SubmitPingProbeResultRequest{
+		AgentId: node, TaskId: taskID, AssignmentId: assignment.AssignmentID, FinishedAt: timestamppb.Now(), LatencyMs: 12,
+	}
+	service := &networkProbeService{}
+	_, err = service.SubmitPingProbeResult(ctx, connect.NewRequest(req))
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	completed, err := agentRuntime.ValidatePingProbeResult(node, assignment.AssignmentID, taskID)
+	require.NoError(t, err)
+	require.False(t, completed)
+
+	fail.Store(false)
+	resp, err := service.SubmitPingProbeResult(ctx, connect.NewRequest(req))
+	require.NoError(t, err)
+	require.True(t, resp.Msg.Accepted)
+	d, err := s.Telemetry().Diagnostics(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, d.Accepted)
+}
+
 func TestConnectPingResultsShareDurableCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

@@ -12,6 +12,47 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTelemetryCheckpointTruncatesOversizedWAL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics.db")
+	s, err := metric.Open(ctx, metric.SQLite(path, metric.WithRetiredLegacyStorage(),
+		metric.WithSQLiteProfile(metric.SQLiteProfileDurable), metric.WithSQLiteWALAutoCheckpoint(100000),
+		metric.WithSQLiteJournalSizeLimit(16<<20)))
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.EnableTelemetry(ctx, metric.TelemetryConfig{ArchiveDirectory: filepath.Join(dir, "archive")}))
+
+	db, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "PRAGMA wal_autocheckpoint=0; CREATE TABLE checkpoint_test (payload BLOB)")
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	require.NoError(t, ensureTelemetrySchedule(ctx, s.Telemetry(), now.Add(time.Hour)))
+	require.NoError(t, s.Telemetry().ExpediteSchedule(ctx, []string{"checkpoint"}, now))
+	result, err := runTelemetryPass(ctx, s, now)
+	require.NoError(t, err)
+	require.Zero(t, result.Checkpoints)
+	require.Positive(t, fileSize(t, path+"-wal"))
+
+	_, err = db.ExecContext(ctx, "INSERT INTO checkpoint_test VALUES (zeroblob(?))", metricWALCheckpointLimit)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, fileSize(t, path+"-wal"), int64(metricWALCheckpointLimit))
+	require.NoError(t, s.Telemetry().ExpediteSchedule(ctx, []string{"checkpoint"}, now))
+	result, err = runTelemetryPass(ctx, s, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Checkpoints)
+	// Completing the durable schedule writes a small transaction to the new WAL.
+	require.Less(t, fileSize(t, path+"-wal"), int64(1<<20))
+	var size int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT length(payload) FROM checkpoint_test").Scan(&size))
+	require.EqualValues(t, metricWALCheckpointLimit, size)
+}
+
 func TestTelemetryTrafficWorkerRetriesDurableOutbox(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

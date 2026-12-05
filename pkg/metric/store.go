@@ -162,7 +162,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.DB != nil {
 		s.db = cfg.DB
 	} else if cfg.Driver == DriverSQLite {
-		s.db = s.openSQLitePool(cfg.DSN, cfg.SQLite.CacheSizeKB, !isMemoryDSN(cfg.DSN))
+		s.db = s.openSQLitePool(cfg.DSN, cfg.SQLite.CacheSizeKB, true)
 		s.ownedDB = true
 	} else {
 		db, err := sql.Open(cfg.driverName(), cfg.DSN)
@@ -344,17 +344,16 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 			return cfg, err
 		}
 		if !isMemoryDSN(cfg.DSN) {
-			cfg.DSN = deferSQLiteWAL(cfg.DSN)
+			cfg.DSN = stripSQLiteJournalMode(cfg.DSN, true)
 		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
 	}
 	return cfg, nil
 }
 
-// The driver can enable WAL while opening a connection, creating the first
-// page before we can initialize auto-vacuum. The store enables WAL itself
-// after initializing a new database.
-func deferSQLiteWAL(dsn string) string {
+// Defer the writer's WAL setup until after auto-vacuum initialization.
+// Readers inherit the database's journal mode and must never set it.
+func stripSQLiteJournalMode(dsn string, writer bool) string {
 	base, raw, ok := strings.Cut(dsn, "?")
 	if !ok {
 		return dsn
@@ -367,7 +366,7 @@ func deferSQLiteWAL(dsn string) string {
 	if query.Has("_journal") {
 		key = "_journal"
 	}
-	if !strings.EqualFold(query.Get(key), "wal") {
+	if !query.Has(key) || (writer && !strings.EqualFold(query.Get(key), "wal")) {
 		return dsn
 	}
 	query.Del("_journal_mode")
@@ -441,7 +440,7 @@ func (s *Store) configureSQLiteWriter(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	for _, pragma := range s.sqliteConnectionPragmas(s.cfg.SQLite.CacheSizeKB) {
+	for _, pragma := range s.sqliteConnectionPragmas(s.cfg.SQLite.CacheSizeKB, true) {
 		if _, err := conn.ExecContext(ctx, pragma); err != nil {
 			return err
 		}
@@ -502,21 +501,26 @@ func (c sqliteConnector) configure(ctx context.Context, conn driver.Conn) error 
 	return nil
 }
 
-func (s *Store) openSQLitePool(dsn string, cacheSizeKB int, initializeVacuum bool) *sql.DB {
+func (s *Store) openSQLitePool(dsn string, cacheSizeKB int, writer bool) *sql.DB {
+	if !writer {
+		dsn = stripSQLiteJournalMode(dsn, false)
+	}
 	return sql.OpenDB(sqliteConnector{
-		dsn: dsn, driver: &sqlite3.SQLiteDriver{}, pragmas: s.sqliteConnectionPragmas(cacheSizeKB),
-		initializeVacuum: initializeVacuum,
+		dsn: dsn, driver: &sqlite3.SQLiteDriver{}, pragmas: s.sqliteConnectionPragmas(cacheSizeKB, writer),
+		initializeVacuum: writer && !isMemoryDSN(dsn),
 	})
 }
 
-func (s *Store) sqliteConnectionPragmas(cacheSizeKB int) []string {
+func (s *Store) sqliteConnectionPragmas(cacheSizeKB int, writer bool) []string {
 	var pragmas []string
 	if s.cfg.SQLite.PageSize > 0 {
 		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize))
 	}
 
+	if writer {
+		pragmas = append(pragmas, "PRAGMA journal_mode = WAL")
+	}
 	pragmas = append(pragmas,
-		"PRAGMA journal_mode = WAL",
 		"PRAGMA foreign_keys = ON",
 		sqliteSynchronousPragma(s.cfg.SQLite.PerformanceProfile),
 		fmt.Sprintf("PRAGMA busy_timeout = %d", durationMillis(s.cfg.SQLite.BusyTimeout)),

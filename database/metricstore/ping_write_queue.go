@@ -63,7 +63,7 @@ func WriteAssignedPingRecord(ctx context.Context, rec models.PingRecord, assignm
 		pingWrites.wake = make(chan struct{}, 1)
 		go runPingWrites(pingWrites.wake)
 	}
-	if len(pingWrites.pending) == metric.TelemetryPingGroupLimit {
+	if len(pingWrites.pending) >= metric.TelemetryPingGroupLimit {
 		wakePingWrites()
 	}
 	pingWrites.Unlock()
