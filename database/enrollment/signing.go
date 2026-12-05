@@ -37,7 +37,7 @@ import (
 var signingKeyLock sync.Mutex
 
 func ControlSigningAlgorithm() securityv1.SignatureAlgorithm {
-	if strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
+	if os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1" || strings.TrimSpace(os.Getenv("KOMARI_AGENT_PQ_LISTEN")) != "" {
 		return signatures.MLDSA65
 	}
 	return signatures.Ed25519
@@ -69,6 +69,31 @@ func ActiveSigningKeyFor(algorithm securityv1.SignatureAlgorithm) (SigningKey, e
 	signingKeyLock.Lock()
 	defer signingKeyLock.Unlock()
 	return activeSigningKey(algorithm)
+}
+
+// AgentExchangeSigningKey retrieves the independently pinned key during its
+// validity window, including the existing signing-key rotation grace period.
+func AgentExchangeSigningKey(digest []byte) (SigningKey, error) {
+	if len(digest) != sha256.Size {
+		return SigningKey{}, errors.New("invalid Agent transport key digest")
+	}
+	keyID := base64.RawURLEncoding.EncodeToString(digest[:16])
+	now := time.Now().UTC()
+	var row models.ControlPlaneKey
+	if err := dbcore.GetDBInstance().Where("key_id = ? AND algorithm = ? AND not_before <= ? AND (not_after IS NULL OR not_after > ?)",
+		keyID, signatures.MLDSA65, now, now).First(&row).Error; err != nil {
+		return SigningKey{}, err
+	}
+	key, err := loadPrivateKey(row)
+	if err != nil {
+		return SigningKey{}, err
+	}
+	actual := sha256.Sum256(key.PublicKey)
+	if !bytes.Equal(digest, actual[:]) {
+		clear(key.PrivateKey)
+		return SigningKey{}, errors.New("Agent transport key digest mismatch")
+	}
+	return key, nil
 }
 
 func ActiveSigningKeyForAgent(agentID string) (SigningKey, error) {

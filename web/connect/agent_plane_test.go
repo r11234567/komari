@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +54,42 @@ import (
 )
 
 func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
+	testPostQuantumEnrollmentTransportBoundary(t, false)
+}
+
+func TestSameOriginPostQuantumEnrollmentTransportBoundary(t *testing.T) {
+	testPostQuantumEnrollmentTransportBoundary(t, true)
+}
+
+func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
+	t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	server, oldClient := newPQBoundaryServer(t, handler, true)
+	old, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+	require.NoError(t, err)
+	clear(old.PrivateKey)
+	current, err := enrollment.RotateSigningKey(time.Minute)
+	require.NoError(t, err)
+	clear(current.PrivateKey)
+	t.Cleanup(func() {
+		db := dbcore.GetDBInstance()
+		require.NoError(t, db.Where("key_id = ?", current.KeyID).Delete(&models.ControlPlanePrivateKey{}).Error)
+		require.NoError(t, db.Where("key_id = ?", current.KeyID).Delete(&models.ControlPlaneKey{}).Error)
+		require.NoError(t, db.Model(&models.ControlPlaneKey{}).Where("key_id = ?", old.KeyID).Update("not_after", nil).Error)
+	})
+	response, err := oldClient.Get(server.URL + "/ping")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusNoContent, response.StatusCode)
+
+	require.NoError(t, dbcore.GetDBInstance().Model(&models.ControlPlaneKey{}).Where("key_id = ?", old.KeyID).Update("not_after", time.Now().UTC().Add(-time.Minute)).Error)
+	_, err = oldClient.Get(server.URL + "/ping")
+	require.ErrorIs(t, err, agenttransport.ErrAuthentication)
+}
+
+func testPostQuantumEnrollmentTransportBoundary(t *testing.T, sameOrigin bool) {
 	t.Setenv("KOMARI_PANEL_ORIGIN", "https://panel.example")
 	node, _, err := clients.CreateClientWithName("preserve this node")
 	require.NoError(t, err)
@@ -67,7 +105,11 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, legacyIdentity)
 
-	t.Setenv("KOMARI_AGENT_PQ_LISTEN", "127.0.0.1:0")
+	if sameOrigin {
+		t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
+	} else {
+		t.Setenv("KOMARI_AGENT_PQ_LISTEN", "127.0.0.1:0")
+	}
 
 	router := gin.New()
 	router.Use(api.APIAuthenticationMiddleware(), api.IdentityMiddleware(), RequireAgentPlane)
@@ -81,13 +123,7 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 		}
 		c.Data(http.StatusOK, "application/octet-stream", body)
 	})
-	server := httptest.NewUnstartedServer(AgentPlane(router))
-	cfg, caFile := pqAgentTestCertificate(t)
-	server.TLS = cfg
-	server.EnableHTTP2 = true
-	server.StartTLS()
-	defer server.Close()
-	client, err := agenttransport.NewClient(nil, server.URL, caFile)
+	server, client := newPQBoundaryServer(t, router, sameOrigin)
 	require.NoError(t, err)
 	regular := httptest.NewServer(WithoutAgentPlane(router))
 	defer regular.Close()
@@ -228,7 +264,13 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	require.Equal(t, 2, res.ProtoMajor)
 	require.Equal(t, http.StatusUnauthorized, request(server.URL, reportPath, "application/json", payload, reportJWT).StatusCode, "DPoP replay")
 	require.Equal(t, http.StatusNotFound, request(regular.URL, reportPath, "application/json", payload, reportJWT).StatusCode)
-	require.Equal(t, http.StatusNotFound, request(server.URL, "/api/login", "application/json", []byte("{}"), reportJWT).StatusCode)
+	if sameOrigin {
+		response, err := client.Post(server.URL+"/api/login", "application/json", strings.NewReader("{}"))
+		require.ErrorIs(t, err, agenttransport.ErrAuthentication)
+		require.Nil(t, response)
+	} else {
+		require.Equal(t, http.StatusNotFound, request(server.URL, "/api/login", "application/json", []byte("{}"), reportJWT).StatusCode)
+	}
 
 	transferPath := "/api/clients/transfer/fixture"
 	data := bytes.Repeat([]byte("test data"), 10000)
@@ -338,6 +380,44 @@ func TestPostQuantumEnrollmentTransportBoundary(t *testing.T) {
 	require.Error(t, heartbeats.Err())
 	revokedJWT := pqTestJWT(t, node, identity.GetAccessToken(), server.URL+reportPath, public, private, payload)
 	require.Equal(t, http.StatusUnauthorized, request(server.URL, reportPath, "application/json", payload, revokedJWT).StatusCode)
+}
+
+func newPQBoundaryServer(t *testing.T, router http.Handler, sameOrigin bool) (*httptest.Server, *http.Client) {
+	t.Helper()
+	if !sameOrigin {
+		server := httptest.NewUnstartedServer(AgentPlane(router))
+		cfg, caFile := pqAgentTestCertificate(t)
+		server.TLS, server.EnableHTTP2 = cfg, true
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		client, err := agenttransport.NewClient(nil, server.URL, caFile)
+		require.NoError(t, err)
+		return server, client
+	}
+	handler, err := SameOriginAgentPlane(router)
+	require.NoError(t, err)
+	key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+	require.NoError(t, err)
+	pin := filepath.Join(t.TempDir(), "panel.pub")
+	require.NoError(t, os.WriteFile(pin, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600))
+	origin := httptest.NewUnstartedServer(handler)
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	t.Cleanup(origin.Close)
+	upstream, err := url.Parse(origin.URL)
+	require.NoError(t, err)
+	proxy := &httputil.ReverseProxy{Transport: origin.Client().Transport, FlushInterval: -1, Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(upstream)
+		r.Out.Host = r.In.Host
+		r.SetXForwarded()
+	}}
+	server := httptest.NewUnstartedServer(proxy)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client, err := agenttransport.NewSameOriginClient(server.Client(), server.URL, pin, nil)
+	require.NoError(t, err)
+	return server, client
 }
 
 func TestPostQuantumListenerFiltersBrowserAndTransferRequests(t *testing.T) {

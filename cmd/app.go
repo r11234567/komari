@@ -923,6 +923,20 @@ func (a *App) Run() error {
 	if a.agentServer != nil {
 		publicHandler = connectapi.WithoutAgentPlane(publicHandler)
 	}
+	if os.Getenv("KOMARI_AGENT_PQ_SAME_ORIGIN") == "1" {
+		if flags.EffectivePanelOrigin() == "" {
+			return errors.New("set KOMARI_PANEL_ORIGIN for Agent enrollment approval")
+		}
+		var err error
+		if a.panelEngine != nil {
+			panelHandler, err = connectapi.SameOriginAgentPlane(a.panelEngine)
+		} else {
+			publicHandler, err = connectapi.SameOriginAgentPlane(a.engine)
+		}
+		if err != nil {
+			return fmt.Errorf("post-quantum Agent transport: %w", err)
+		}
+	}
 	httpsSettings, err := httpsserver.LoadSettings()
 	if err != nil {
 		logger.Errorf("https", "Failed to load built-in HTTPS settings: %v", err)

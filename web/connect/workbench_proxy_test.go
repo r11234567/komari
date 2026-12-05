@@ -3,12 +3,15 @@ package connectapi
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,11 +20,14 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/filemanager"
 	"github.com/komari-monitor/komari/web/workspace"
+	"github.com/r11234567/komari-proto/agenttransport"
 	filev1 "github.com/r11234567/komari-proto/gen/go/komari/file/v1"
 	filev1connect "github.com/r11234567/komari-proto/gen/go/komari/file/v1/filev1connect"
+	"github.com/r11234567/komari-proto/signatures"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
@@ -34,14 +40,20 @@ func TestWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T) {
 		t.Skip("runs only on the disposable GitHub runner with Nginx installed")
 	}
 	t.Run("Connect", func(t *testing.T) {
-		runWorkbenchNginxFileLeaseAndDuplexAttach(t, "application/connect+proto")
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, false, "application/connect+proto")
 	})
 	t.Run("gRPC", func(t *testing.T) {
-		runWorkbenchNginxFileLeaseAndDuplexAttach(t, "application/grpc", connect.WithGRPC())
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, false, "application/grpc", connect.WithGRPC())
+	})
+	t.Run("PostQuantumConnect", func(t *testing.T) {
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, true, "application/connect+proto")
+	})
+	t.Run("PostQuantumGRPC", func(t *testing.T) {
+		runWorkbenchNginxFileLeaseAndDuplexAttach(t, true, "application/grpc", connect.WithGRPC())
 	})
 }
 
-func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, contentType string, options ...connect.ClientOption) {
+func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, sameOrigin bool, contentType string, options ...connect.ClientOption) {
 	t.Helper()
 	nginx, err := exec.LookPath("nginx")
 	if err != nil {
@@ -62,18 +74,57 @@ func runWorkbenchNginxFileLeaseAndDuplexAttach(t *testing.T, contentType string,
 	service := newFileService()
 	defer filemanager.SetDispatcher(nil)
 	_, handler := filev1connect.NewFileServiceHandler(service, connect.WithInterceptors(newPolicyInterceptor()))
-	upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var origin http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == filev1connect.FileServiceAttachFileOperationsProcedure {
 			if r.ProtoMajor != 2 || r.Header.Get("Content-Type") != contentType {
 				t.Errorf("attach arrived as %s with content type %q, expected HTTP/2 and %s", r.Proto, r.Header.Get("Content-Type"), contentType)
 			}
 		}
+		if onAgentPlane(r.Context()) != sameOrigin {
+			t.Error("Agent protection state was lost before routing")
+		}
 		meta := &rpc.ContextMeta{Principal: rpc.NewAgentPrincipal("fixture-agent"), ClientUUID: "fixture-agent"}
 		handler.ServeHTTP(w, r.WithContext(rpc.NewContextWithMeta(r.Context(), meta)))
-	}), &http2.Server{}))
+	})
+	var pinFile string
+	if sameOrigin {
+		t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
+		origin, err = SameOriginAgentPlane(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(key.PrivateKey)
+		pinFile = filepath.Join(t.TempDir(), "panel.pub")
+		if err := os.WriteFile(pinFile, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upstream := httptest.NewServer(h2c.NewHandler(origin, &http2.Server{}))
 	defer upstream.Close()
 	endpoint := startWorkbenchNginx(t, nginx, strings.TrimPrefix(upstream.URL, "http://"))
 	httpClient := workbenchHTTP2Client(t)
+	if sameOrigin {
+		nginxURL, err := url.Parse(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge := httptest.NewUnstartedServer(&httputil.ReverseProxy{
+			Transport: httpClient.Transport, FlushInterval: -1,
+			Rewrite: func(request *httputil.ProxyRequest) { request.SetURL(nginxURL) },
+		})
+		edge.EnableHTTP2 = true
+		edge.StartTLS()
+		t.Cleanup(edge.Close)
+		endpoint = edge.URL
+		httpClient, err = agenttransport.NewSameOriginClient(edge.Client(), endpoint, pinFile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	client := filev1connect.NewFileServiceClient(httpClient, endpoint)
 	attachClient := filev1connect.NewFileServiceClient(httpClient, endpoint, options...)
 	leaseResult := make(chan *filev1.FileAssignment, 1)

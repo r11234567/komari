@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +27,14 @@ import (
 )
 
 func TestPostQuantumAgentBinaryReenrollAndReport(t *testing.T) {
+	testPostQuantumAgentBinaryReenrollAndReport(t, false)
+}
+
+func TestSameOriginPostQuantumAgentBinaryReenrollAndReport(t *testing.T) {
+	testPostQuantumAgentBinaryReenrollAndReport(t, true)
+}
+
+func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) {
 	binary := os.Getenv("KOMARI_TEST_PQ_AGENT_BINARY")
 	if binary == "" {
 		t.Skip("set KOMARI_TEST_PQ_AGENT_BINARY to the built Agent under test")
@@ -43,7 +52,11 @@ func TestPostQuantumAgentBinaryReenrollAndReport(t *testing.T) {
 	require.NotNil(t, old)
 
 	t.Setenv("KOMARI_PANEL_ORIGIN", "https://panel.example")
-	t.Setenv("KOMARI_AGENT_PQ_LISTEN", "127.0.0.1:0")
+	if sameOrigin {
+		t.Setenv("KOMARI_AGENT_PQ_SAME_ORIGIN", "1")
+	} else {
+		t.Setenv("KOMARI_AGENT_PQ_LISTEN", "127.0.0.1:0")
+	}
 	t.Setenv("KOMARI_AGENT_PQ_ALLOW_LEGACY", "")
 	router := gin.New()
 	router.Use(api.APIAuthenticationMiddleware(), api.IdentityMiddleware(), RequireAgentPlane)
@@ -52,17 +65,31 @@ func TestPostQuantumAgentBinaryReenrollAndReport(t *testing.T) {
 		AdvertiseAgentProof(c)
 		c.Status(http.StatusOK)
 	})
-	server := httptest.NewUnstartedServer(AgentPlane(router))
-	cfg, caFile := pqAgentTestCertificate(t)
-	server.TLS = cfg
-	server.EnableHTTP2 = true
-	server.StartTLS()
-	defer server.Close()
-
 	dir := t.TempDir()
+	var server *httptest.Server
+	var caFile, pinFile string
+	if sameOrigin {
+		server, _ = newPQBoundaryServer(t, router, true)
+		caFile = filepath.Join(dir, "edge.pem")
+		require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
+		key, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+		require.NoError(t, err)
+		pinFile = filepath.Join(dir, "panel.pub")
+		require.NoError(t, os.WriteFile(pinFile, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)), 0600))
+	} else {
+		server = httptest.NewUnstartedServer(AgentPlane(router))
+		server.TLS, caFile = pqAgentTestCertificate(t)
+		server.EnableHTTP2 = true
+		server.StartTLS()
+		t.Cleanup(server.Close)
+	}
 	credentialPath, statePath := filepath.Join(dir, "credentials.json"), filepath.Join(dir, "privileged.json")
+	oldEndpoint := "https://legacy.example"
+	if sameOrigin {
+		oldEndpoint = server.URL
+	}
 	data, err := json.Marshal(map[string]any{
-		"endpoint": "https://legacy.example", "agent_id": node, "key_id": "legacy-fixture",
+		"endpoint": oldEndpoint, "agent_id": node, "key_id": "legacy-fixture",
 		"public_key": base64.StdEncoding.EncodeToString(public), "private_key": base64.StdEncoding.EncodeToString(private),
 		"access_token": old.AccessToken, "refresh_token": old.RefreshToken,
 	})
@@ -77,10 +104,17 @@ func TestPostQuantumAgentBinaryReenrollAndReport(t *testing.T) {
 	newCommand := func(args ...string) *exec.Cmd {
 		command := exec.CommandContext(ctx, binary, append(append([]string(nil), options...), args...)...)
 		command.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir, "XDG_CONFIG_HOME="+dir, agenttransport.RootFileEnv+"=")
+		if sameOrigin {
+			command.Env = append(command.Env, "SSL_CERT_FILE="+caFile)
+		}
 		return command
 	}
 	reauth := newCommand("reauth", "--pq-endpoint", server.URL)
 	reauth.Env = append(reauth.Env, agenttransport.RootFileEnv+"="+caFile)
+	if sameOrigin {
+		reauth = newCommand("reauth", "--post-quantum")
+		reauth.Env = append(reauth.Env, agenttransport.PinFileEnv+"="+pinFile)
+	}
 	output, err := reauth.StdoutPipe()
 	require.NoError(t, err)
 	var stderr bytes.Buffer

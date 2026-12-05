@@ -11,6 +11,7 @@ import (
 	dbenrollment "github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/r11234567/komari-proto/agenttransport"
 	enrollment "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/signatures"
@@ -38,6 +39,55 @@ func agentProcedure(path string, policies map[string]procedurePolicy) bool {
 		return true
 	}
 	return policies[path].role == rpc.RoleClient
+}
+
+// SameOriginAgentPlane unwraps protected Agent traffic before the same
+// routing and authorization middleware used for ordinary Agent traffic.
+func SameOriginAgentPlane(handler http.Handler) (http.Handler, error) {
+	key, err := dbenrollment.ActiveSigningKeyFor(signatures.MLDSA65)
+	if err != nil {
+		return nil, err
+	}
+	clear(key.PrivateKey)
+	exchange := &agenttransport.ExchangeServer{Sign: func(pinDigest, message []byte) ([]byte, error) {
+		key, err := dbenrollment.AgentExchangeSigningKey(pinDigest)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key.PrivateKey)
+		return signatures.Sign(signatures.MLDSA65, key.PrivateKey, message)
+	}}
+	policies := newPolicyInterceptor().policies
+	plain := WithoutAgentPlane(handler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == agenttransport.HandshakePath:
+			exchange.Handshake(w, r)
+		case r.Header.Get(agenttransport.ProtectedHeader) != "":
+			if r.Header.Get("Origin") != "" || !agentRequest(r, policies) {
+				http.NotFound(w, r)
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), agentPlaneKey{}, true))
+			exchange.ServeProtected(w, r, handler)
+		default:
+			plain.ServeHTTP(w, r)
+		}
+	}), nil
+}
+
+func agentRequest(r *http.Request, policies map[string]procedurePolicy) bool {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return false
+	}
+	if r.URL.Path == "/ping" {
+		return r.Method == http.MethodGet
+	}
+	transferID, isTransfer := strings.CutPrefix(r.URL.Path, "/api/clients/transfer/")
+	if isTransfer {
+		return transferID != "" && !strings.Contains(transferID, "/") && (r.Method == http.MethodGet || r.Method == http.MethodPost)
+	}
+	return r.Method == http.MethodPost && agentProcedure(r.URL.Path, policies)
 }
 
 // AgentPlane exposes only node-facing procedures over the dedicated TLS server.

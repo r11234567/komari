@@ -1,8 +1,23 @@
 # 主控与 Agent 的后量子迁移
 
-Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和 ML-DSA-65 证书链。Agent 身份、DPoP、续期回执与主控下发的控制签名使用 ML-DSA-65。专用入口要求完整握手，拒绝仅使用传统算法的连接和跨源请求。Web 管理端继续使用现有入口。Rescue 临时 SSH 的客户端直接连接节点 sshd，SSH 密钥交换和主机认证由节点及 SSH 客户端管理。
+## 复用面板 HTTPS 入口
 
-## 准备
+推荐使用同源模式。Agent 继续访问原面板域名、443 和现有 HTTPS 证书。登记、续期、遥测和控制沿用 Connect。开启 Cloudflare Agent 代理时，终端和文件操作双向流沿用原生 gRPC。文件正文继续走原来的 HTTP 路由。主控通过同一域名的 `/api/agent-pq/handshake` 签发短期、单次使用的密钥交换参数。
+
+Agent 用独立核验的 ML-DSA-65 公钥验证密钥交换。X-Wing HPKE 包含 ML-KEM-768，并为每个请求导出两把独立的 AES-256-GCM 密钥。主控和 Agent 在现有 HTTP 请求与响应内加密业务头和正文，包括访问凭据、DPoP 和文件内容。代理仍能看到路由、长度、时序和 Cloudflare Access 自身的凭据。代理需要把握手路径和原有 Agent 路由交给同一主控实例，同源模式沿用现有的代理信任和 HTTP/2 配置。
+
+Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.md)。[Cloudflare Access 会跳过原生 gRPC 流量](https://developers.cloudflare.com/network/grpc-connections/)，这两条 RPC 通过 Komari 自己的 Agent 凭据、DPoP 和工作区授权验证来控制访问。
+
+1. 更新主控、Agent、Host 和 Rescue，保留主控数据库以及原节点配置、UUID 和凭据路径。主控设置 `KOMARI_AGENT_PQ_SAME_ORIGIN=1`、原面板的 `KOMARI_PANEL_ORIGIN` 和 `KOMARI_AGENT_PQ_ALLOW_LEGACY=1`，启动后在审批页查看 ML-DSA-65 主控公钥。经独立可信渠道核验，将 Base64 公钥保存为各节点上的 `panel-pq.pub`。受 Host 管理的节点应使用 root 控制的路径。保留现有 TLS 验证和代理配置。
+2. 从单个节点开始，停止 Agent 和已安装的 Rescue，使用原服务账号和原状态路径运行 `KOMARI_AGENT_PQ_PIN_FILE=/etc/komari/panel-pq.pub komari-agent reauth --post-quantum`。管理员批准绑定原节点。曾使用专用入口的节点可以用 `reauth --post-quantum --endpoint https://panel.example.com` 明确恢复面板同源地址。首次安装使用相同环境变量运行 `login`。再次启动时会使用凭据中保存的公钥文件路径。
+3. 安装了 Host 的节点使用 `komari-host trust --migrate-pq --pq-pin-file /etc/komari/panel-pq.pub`，同时提供原节点 UUID、原服务账号、面板地址以及独立核验的主控和发布签名公钥。已有 Cloudflare Access 的节点继续传入原 `--access-config`。按面板审批及本地 PAM 流程重新批准特权和 Rescue。
+4. 逐节点验证同一 UUID 上报、凭据续期、终端输入输出、双向文件正文、Rescue 心跳和撤销。以经实际代理的结果作为部署验收。全部需要保留的节点完成迁移后，移除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 并重启主控。轮换签名密钥时留出过渡期，在旧公钥失效前经独立渠道分发新公钥并重启节点。
+
+## 已部署专用入口
+
+已部署的专用入口可继续使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和 ML-DSA-65 证书链。两种入口都使用 ML-DSA-65 Agent 身份、DPoP、续期回执与控制签名。Rescue 临时 SSH 的客户端直接连接节点 sshd，SSH 密钥交换和主机认证由节点及 SSH 客户端管理。
+
+### 专用入口准备
 
 1. 以同一 `komari-proto` 版本构建主控、Web、Agent、Host 和 Rescue，Go 使用 `.go-version` 锁定的版本。保留主控数据库、加密配置主密钥和已验证的历史归档密钥。记录每个 Agent 的 UUID、服务账号、凭据文件、状态文件及已批准的特权。
 2. 建立独立的 ML-DSA-65 Agent CA。以下示例使用支持 ML-DSA 的 OpenSSL 3.5 或更高版本。CA 私钥留在离线签发机，主控只持有服务端私钥及证书链。将示例 DNS 名替换为 Agent 实际访问的域名。
@@ -43,7 +58,7 @@ Agent 专用入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和
 
 证书续期时，在原 CA 下签发后替换服务端证书和私钥。主控在新握手时检查更新，最多每 5 秒读取一次。证书和私钥分批替换或文件暂时无效时继续使用上一个有效证书，并记录告警。已有 HTTP/2 连接继续运行。容器应挂载目录，使原子替换后的文件对进程可见。
 
-## 分批切换
+### 专用入口分批切换
 
 1. 先在一个测试节点停止 Agent 和已安装的 Rescue helper，解决 Host 待处理事务，备份状态文件。用新版安装器和独立分发的 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 安装已验证的新程序。已安装 Rescue 的 Linux 节点将发布公钥放在 root 控制的绝对路径，协调升级会用它逐一验证 Agent、Host 和 Rescue，并保留服务原状态。确认两个服务均已停止，再用原服务账号与原本的状态路径执行下列命令。已有登记必须通过 `reauth` 保留 UUID。只有旧式静态令牌的节点可使用 `login`，由管理员在审批页选中原节点。生产节点的真实 UUID 应来自现有清单。
 
