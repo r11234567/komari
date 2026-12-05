@@ -11,7 +11,7 @@ This is an independently maintained fork of [Komari Monitor](https://github.com/
 
 See the [latest stable Panel release](https://github.com/r11234567/komari/releases/latest). The [release process](docs/development/release.md) explains how new releases pin published Web and Proto builds. Peer IP evidence, QGA operation auditing, and forensic archives are Dev features; third-party plugin support is experimental. Latency charts are available; latency alerts are not yet implemented.
 
-For [Linux in-panel updates](docs/guides/deployment/panel-updates.md), set `KOMARI_UPDATE_SIGNING_PUBLIC_KEY` in the `komari.service` environment to this Ed25519 public key:
+Official builds use this built-in Ed25519 public key for [Linux in-panel updates](docs/guides/deployment/panel-updates.md):
 
 ```text
 DBJvtAMgVyIzn2UKPWClDCilGxgXxAkQpf4cESz9BFs=

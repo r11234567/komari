@@ -2,24 +2,34 @@
 
 ## 复用面板 HTTPS 入口
 
-推荐使用同源模式。Agent 继续访问原面板域名、443 和现有 HTTPS 证书。登记、续期、遥测和控制沿用 Connect。开启 Cloudflare Agent 代理时，终端和文件操作双向流沿用原生 gRPC。文件正文继续走原来的 HTTP 路由。主控通过同一域名的 `/api/agent-pq/handshake` 建立短期会话。通过 Agent 身份证明的会话自建连起最长复用 15 分钟，登记等未认证会话最多有效 1 分钟。
+同源后量子 Agent 传输默认开启。Agent 继续访问原面板域名、443 和现有 HTTPS 证书。登记、续期、遥测和控制沿用 Connect。开启 Cloudflare Agent 代理时，终端和文件操作双向流沿用原生 gRPC。文件正文继续走原来的 HTTP 路由。主控通过同一域名的 `/api/agent-pq/handshake` 建立短期会话。通过 Agent 身份证明的会话自建连起最长复用 15 分钟，登记等未认证会话最多有效 1 分钟。
 
 Agent 用独立核验的 ML-DSA-65 公钥验证绑定面板 HTTPS 来源的短期委派，握手由主控进程内独立的传输签名密钥签名。X-Wing HPKE 包含 ML-KEM-768，会话内按请求序号、方法、路径及方向派生 AES-256-GCM 密钥。每条请求仍验证原有 Agent 鉴权，长流会在记录层自动换钥。主控和 Agent 在现有 HTTP 请求与响应内加密业务头和正文，包括访问凭据、DPoP 和文件内容。代理仍能看到路由、长度、时序和 Cloudflare Access 自身的凭据。
 
-代理需要把握手路径和 Agent 路由交给同一主控实例，保留外部 Host，按可信转发链传递 HTTPS 源协议和客户端地址，并在 `KOMARI_TRUSTED_PROXIES` 中只配置实际受信代理。主控对握手执行按来源与全局限流和并发限制，已认证会话与未认证会话使用独立配额。主控重启或会话失效时，无正文的 `GET /ping` 自动重握一次，POST 和双向流由现有业务重连流程进行下一次请求。
+代理需要把握手路径和 Agent 路由交给同一主控实例，保留外部 Host，按可信转发链传递 HTTPS 源协议和客户端地址。和主控位于同一宿主机的回环地址默认受信。跨容器或跨主机时，通过 `komari server --trusted-proxies` 指定实际代理的 IP 或 CIDR。主控对握手执行按来源与全局限流和并发限制，已认证会话与未认证会话使用独立配额。主控重启或会话失效时，无正文的 `GET /ping` 自动重握一次，POST 和双向流由现有业务重连流程进行下一次请求。
 
 Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.md)。[Cloudflare Access 会跳过原生 gRPC 流量](https://developers.cloudflare.com/network/grpc-connections/)，这两条 RPC 通过 Komari 自己的 Agent 凭据、DPoP 和工作区授权验证来控制访问。
 
-1. 更新主控、Agent、Host 和 Rescue，保留主控数据库以及原节点配置、UUID 和凭据路径。主控设置 `KOMARI_AGENT_PQ_SAME_ORIGIN=1`、原面板的 `KOMARI_PANEL_ORIGIN` 和 `KOMARI_AGENT_PQ_ALLOW_LEGACY=1`。同源模式与 `KOMARI_AGENT_PQ_LISTEN` 互斥。用管理员身份进入 `/bind`，在输入验证码之前即可复制或下载 `panel-pq.pub`。经独立可信渠道核验指纹后，将文件部署到各节点。受 Host 管理的节点应使用 root 控制、服务账号可读取的绝对路径。已有同源试用节点需要同步更新主控和节点二进制，可继续使用原 Pin 和登记凭据。
-2. 从单个节点开始，停止 Agent 和已安装的 Rescue，使用原服务账号和原状态路径运行 `KOMARI_AGENT_PQ_PIN_FILE=/etc/komari/panel-pq.pub komari-agent reauth --post-quantum`。管理员批准绑定原节点。曾使用专用入口的节点可以用 `reauth --post-quantum --endpoint https://panel.example.com` 明确恢复面板同源地址。首次安装使用相同环境变量运行 `login`。再次启动时会使用凭据中保存的公钥文件路径。
-3. 安装了 Host 的节点使用 `komari-host trust --migrate-pq --pq-pin-file /etc/komari/panel-pq.pub`，同时提供原节点 UUID、原服务账号、面板地址以及独立核验的主控和发布签名公钥。已有 Cloudflare Access 的节点继续传入原 `--access-config`。按面板审批及本地 PAM 流程重新批准特权和 Rescue。
-4. 逐节点验证同一 UUID 上报、凭据续期、终端输入输出、双向文件正文、Rescue 心跳和撤销。以经实际代理的结果作为部署验收。全部需要保留的节点完成迁移后，移除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 并重启主控。轮换签名密钥时留出过渡期，在旧公钥失效前经独立渠道分发新公钥并重启节点。
+1. 更新主控、Agent、Host 和 Rescue。用 Agent 实际访问的 HTTPS 地址打开 `/bind`，重新认证后复制 **SHA-256 指纹**。初次绑定会记住这个 HTTPS 地址。保持外层原有证书、端口和反代路由。已有传统节点的部署首次升级时会保留兼容，新部署默认关闭兼容。
+2. 新节点使用安装器的指纹提示，或执行 `komari-agent login --endpoint https://panel.example.com` 并粘贴指纹。自动化可加 `--panel-fingerprint "$PANEL_SHA256"`。Agent 经 HTTPS 读取公钥、逐字节比对指纹并把验证后的公钥写入凭据。按原方式在网页批准设备验证码。
+3. 已登记的节点先停止 Agent 和已安装的 Rescue，以原来的服务账号、凭据和状态路径执行 `komari-agent reauth --post-quantum`，输入指纹并批准绑定原节点。旧专用端口迁移时加 `--endpoint https://panel.example.com`。只有旧静态令牌的节点用 `login`，在审批页选原节点。保留 UUID、节点历史和普通配置。特权和 Rescue 需重新批准。
+4. 受 Host 管理的 Linux 节点在同一台机器上运行以下命令。使用原受保护安装清单中的实际身份和地址。已配置 Cloudflare Access 的节点继续传入原 `--access-config`，再按面板审批和本机 PAM 流程重新批准特权和 Rescue。
 
-全新安装时同时设置 `KOMARI_AGENT_PQ_PIN_FILE` 和独立的 `KOMARI_RELEASE_PQ_PUBLIC_FILE`。Linux 安装器会把 Pin 传给实际服务账号的登记程序，并在创建 Host 信任时采用同一个文件。Windows 安装器在输出管理员登记命令时提供 LocalService 可读的 Pin 路径及服务使用的凭据路径。已有 Host 的节点如果更换 Pin 路径，需通过 Host 信任流程同步该路径。
+   ```sh
+   sudo komari-host trust --migrate-pq \
+     --manifest /etc/komari/services/komari-agent.json \
+     --endpoint https://panel.example.com --agent-id "$NODE_UUID" \
+     --panel-fingerprint "$PANEL_SHA256"
+   ```
 
+5. 逐节点验证上报、续期、终端、文件双向传输和 Rescue 心跳。全部需要保留的节点迁移后，在 **设置 → 网络接入 → 兼容传统 Agent** 关闭兼容，完成二次验证。已使用指纹的独立 Agent 可验证签名轮换链，在旧公钥过期前更新本地锚并重新连接。受 root 管理的 Host 仍需本机验证并更新信任。
+
+官方 Agent 安装器内置 ML-DSA-65 发布公钥，默认选择有相应签名的正式版本。要安装已签名的预览版，显式指定 `--install-version`。当前脚本验签需要支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。自定义发行者可继续用 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 覆盖发布公钥。
 ## 已部署专用入口
 
 本节供已部署专用入口的节点维护与迁移。该入口使用 TLS 1.3、HTTP/2、X25519MLKEM768 混合密钥交换和 ML-DSA-65 证书链。两种入口都使用 ML-DSA-65 Agent 身份、DPoP、续期回执与控制签名。Rescue 临时 SSH 的客户端直接连接节点 sshd，SSH 密钥交换和主机认证由节点及 SSH 客户端管理。
+
+保留已有专用入口配置时，同源 HTTPS 入口可同时为迁移后的节点服务。确认旧专用入口上的节点已全部迁移后，再移除专用监听配置。
 
 ### 专用入口准备
 
@@ -87,6 +97,8 @@ Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.m
 4. 启动 Agent。核对原 UUID 的新上报及历史数据。重新批准 Host、特权配置和 Rescue 后，再启动并验证 Helper，确认隔离模式保留专用入口的地址和端口。分批执行直到每个要保留的节点均完成登记和报告。清除 `KOMARI_AGENT_PQ_ALLOW_LEGACY` 后重启主控，检查普通入口关闭 Agent 路由，已迁移节点能够重连。启动日志会报告尚未吊销的传统登记凭据数量。恢复备份时也应保留后量子监听与 CA，按需重新审批受影响节点。
 
 ## 证据归档
+
+在归档主控使用 `komari server --diagnostic-archive /path/to/archive --diagnostic-node "$NODE_UUID" --diagnostic-receipt-key /path/to/forensic-receipt-v2.key`。可重复指定 `--diagnostic-node`。历史回执使用 `--diagnostic-legacy-receipt-public-key`，仍需写入经典回执的部署可指定 `--diagnostic-legacy-signing-key`。旧环境变量仍可用于原部署。
 
 对新证据，`komari init-forensic-keys PRIVATE_DIRECTORY` 在权限 `0700` 的目录中生成 v2 密钥。离线保存 `forensic-recipient-v2.key`。归档主控在 `KOMARI_PANEL_DIAGNOSTIC_PQ_SIGNING_KEY` 指定回执签名文件 `forensic-receipt-v2.key`。已有 v1 归档通过 `KOMARI_PANEL_DIAGNOSTIC_LEGACY_RECEIPT_PUBLIC_KEY` 提供原 Ed25519 回执公钥（Base64）。读取旧信封仍需要原离线解密密钥。新版写入使用 Go 的 X-Wing HPKE、HKDF-SHA256、AES-256-GCM 和 ML-DSA-65 回执。X-Wing 的 HPKE 绑定随 IETF 草案实现，需要固定协议库和 Go 版本，验证互操作后再扩大发布。
 

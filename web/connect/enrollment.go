@@ -28,6 +28,8 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/agentsetup"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils"
 	agentRuntime "github.com/komari-monitor/komari/web/agent"
@@ -80,7 +82,13 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 	var base string
 	var err error
 	if onAgentPlane(ctx) {
-		base = flags.EffectivePanelOrigin()
+		base = agentsetup.HTTPSOrigin()
+		if base == "" {
+			base, _ = ctx.Value(sameOriginKey{}).(string)
+		}
+		if base == "" {
+			base = flags.EffectivePanelOrigin()
+		}
 	} else {
 		base, err = utils.PublicPanelURL(ctx)
 	}
@@ -329,6 +337,21 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 			meta.Principal.HasRole(rpc.RoleAdmin) && meta.SessionToken != "" {
 			algorithm = signatures.MLDSA65
 			publishLegacy = enrollment.AllowsLegacyAgentPlane()
+			if _, err := verifyBindTicket(req.Header(), meta); err == nil {
+				if origin, err := requestmeta.OriginFromContext(ctx); err == nil && strings.HasPrefix(origin, "https://") {
+					// Never adopt forwarded hosts from unrelated cross-origin requests.
+					origins := req.Header().Values("Origin")
+					if len(origins) == 1 {
+						claimed, err := requestmeta.NormalizeOrigin(origins[0])
+						if err == nil && claimed == origin &&
+							(req.Header().Get("Sec-Fetch-Site") == "" || req.Header().Get("Sec-Fetch-Site") == "same-origin") {
+							if err := agentsetup.RecordBindOrigin(origin); err != nil {
+								return nil, connectError(connect.CodeInternal, err)
+							}
+						}
+					}
+				}
+			}
 		} else if !enrollment.AllowsLegacyAgentPlane() {
 			return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator session is required for public signing keys"))
 		}
@@ -340,12 +363,14 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
 	}
+	defer clear(active.PrivateKey)
 	accepted := []securityv1.SignatureAlgorithm{algorithm}
 	if publishLegacy {
-		_, legacy, err := enrollment.TrustSigningState(signatures.Ed25519)
+		legacyActive, legacy, err := enrollment.TrustSigningState(signatures.Ed25519)
 		if err != nil {
 			return nil, connectError(connect.CodeInternal, err)
 		}
+		clear(legacyActive.PrivateKey)
 		keys = append(keys, legacy...)
 		accepted = append(accepted, signatures.Ed25519)
 	}

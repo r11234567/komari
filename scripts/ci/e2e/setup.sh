@@ -100,7 +100,7 @@ if [[ "${KOMARI_E2E_LOCAL:-}" = 1 ]]; then
 fi
 sudo nginx -t -c "$E2E_ROOT/nginx.conf" -p "$E2E_ROOT/"
 sudo nginx -c "$E2E_ROOT/nginx.conf" -p "$E2E_ROOT/"
-panel_env=(--setenv="KOMARI_TRUSTED_PROXIES=${KOMARI_TRUSTED_PROXIES:-127.0.0.1,::1}")
+panel_env=(--setenv="KOMARI_TRUSTED_PROXIES=${KOMARI_TRUSTED_PROXIES:-127.0.0.1,::1}" --setenv=KOMARI_AGENT_PQ_ALLOW_LEGACY=1)
 if [[ -n "${KOMARI_PUBLIC_ORIGIN:-}" ]]; then
   panel_env+=(--setenv="KOMARI_PUBLIC_ORIGIN=${KOMARI_PUBLIC_ORIGIN}")
 fi

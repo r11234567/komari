@@ -1,9 +1,6 @@
 package security
 
 import (
-	"os"
-	"strings"
-
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 )
@@ -29,7 +26,7 @@ func ConfigureRequestMetadata(engine *gin.Engine) error {
 // (such as EffectivePanelOrigin on the Panel listener or EffectivePublicOrigin
 // on the Public listener) without cross-contaminating split listeners.
 func ConfigureRequestMetadataForOrigin(engine *gin.Engine, canonicalOrigin string) error {
-	policy, err := requestmeta.NewPolicy(TrustedProxiesFromEnv(), canonicalOrigin)
+	policy, err := requestmeta.NewPolicy(requestmeta.ConfiguredTrustedProxies(), canonicalOrigin)
 	if err != nil {
 		return err
 	}
@@ -65,10 +62,4 @@ func ConfigureTrustedProxies(engine *gin.Engine, value string) error {
 		return err
 	}
 	return engine.SetTrustedProxies(proxies)
-}
-
-// TrustedProxiesFromEnv reads the configured value, or the empty string when
-// unset.
-func TrustedProxiesFromEnv() string {
-	return strings.TrimSpace(os.Getenv(TrustedProxyEnv))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,9 @@ import (
 	"strings"
 	"time"
 )
+
+//go:embed publisher-key.txt
+var officialUpdatePublicKey string
 
 const (
 	releaseBaseURL = "https://github.com/r11234567/komari/releases/download"
@@ -48,6 +52,9 @@ type ManifestAsset struct {
 
 func updateVerificationKey() (ed25519.PublicKey, error) {
 	value := strings.TrimSpace(os.Getenv("KOMARI_UPDATE_SIGNING_PUBLIC_KEY"))
+	if value == "" {
+		value = strings.TrimSpace(officialUpdatePublicKey)
+	}
 	key, err := base64.StdEncoding.Strict().DecodeString(value)
 	if err != nil || len(key) != ed25519.PublicKeySize {
 		return nil, errors.New("configure KOMARI_UPDATE_SIGNING_PUBLIC_KEY with the trusted Ed25519 release public key")

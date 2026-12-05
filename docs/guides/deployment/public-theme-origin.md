@@ -2,13 +2,9 @@
 
 ## One hostname
 
-Set `KOMARI_ALLOW_SHARED_ORIGIN_THEMES=true` in the Komari process environment.
-In Docker Compose, add it under the Komari service and recreate that service:
-
-```yaml
-environment:
-  KOMARI_ALLOW_SHARED_ORIGIN_THEMES: "true"
-```
+Open **Settings → Theme**, enable **Allow third-party themes to share the
+management origin**, and complete the verification. Existing CLI and
+environment opt-ins apply until a panel administrator saves this setting.
 
 Open **Settings → Theme** or **Theme Market**, choose an installed theme and
 select **Set as Active Theme**. You can switch back to the built-in theme from
@@ -36,6 +32,10 @@ The proxy forwards the external hostname and HTTPS scheme using the configured
 trusted proxy settings. Point Agents and management browsers to the panel
 hostname. Keep the Cloudflare Agent gRPC setting when proxying Agent traffic
 through the Cloudflare orange cloud.
+
+The equivalent server arguments are `--listen`, `--public-origin`,
+`--panel-listen`, and `--panel-origin`. Include `--trusted-proxies` if
+the proxy is outside the panel's loopback interface.
 
 When a hostname previously served third-party scripts, use a fresh hostname
 for the panel. Browsers may still have a service worker or cache from the old

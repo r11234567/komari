@@ -6,9 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	dbenrollment "github.com/komari-monitor/komari/database/enrollment"
+	"github.com/komari-monitor/komari/internal/agentsetup"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
@@ -20,6 +24,7 @@ import (
 )
 
 type agentPlaneKey struct{}
+type sameOriginKey struct{}
 
 func onAgentPlane(ctx context.Context) bool {
 	isAgentPlane, _ := ctx.Value(agentPlaneKey{}).(bool)
@@ -57,14 +62,16 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 	if err != nil {
 		return nil, err
 	}
-	if err := startTransportDelegations(ctx, exchange); err != nil {
+	var publicKeys atomic.Pointer[map[string]transportPanelKey]
+	if err := startTransportDelegations(ctx, exchange, func(keys map[string]transportPanelKey) { publicKeys.Store(&keys) }); err != nil {
 		return nil, err
 	}
 	policies := newPolicyInterceptor().policies
 	plain := WithoutAgentPlane(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handshake := r.URL.Path == agenttransport.HandshakePath
-		if !handshake && r.Header.Get(agenttransport.ProtectedHeader) == "" {
+		discovery := r.URL.Path == agenttransport.PanelKeyPath
+		if !handshake && !discovery && r.Header.Get(agenttransport.ProtectedHeader) == "" {
 			plain.ServeHTTP(w, r)
 			return
 		}
@@ -75,10 +82,25 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 			return
 		}
 		switch {
+		case discovery:
+			digest, ok := strings.CutPrefix(r.URL.RawQuery, "sha256=")
+			if r.Method != http.MethodGet || !ok || len(digest) != 64 {
+				http.NotFound(w, r)
+				return
+			}
+			key, ok := (*publicKeys.Load())[digest]
+			if !ok || !time.Now().Before(key.expires) {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store, no-transform")
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte(key.base64))
 		case handshake:
 			exchange.Handshake(w, r)
 		case agentRequest(r, policies):
-			r = r.WithContext(context.WithValue(r.Context(), agentPlaneKey{}, true))
+			reqCtx := context.WithValue(r.Context(), agentPlaneKey{}, true)
+			r = r.WithContext(context.WithValue(reqCtx, sameOriginKey{}, origin))
 			path := r.URL.Path
 			exchange.ServeProtected(w, r, handler, agenttransport.RequestPolicy{
 				Bootstrap: path == "/ping" || agentBootstrapProcedure(path),
@@ -87,6 +109,58 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 		default:
 			http.NotFound(w, r)
 		}
+	}), nil
+}
+
+// ConfiguredAgentPlane uses a single exchange server for the authenticated
+// panel origin. An unset origin never allocates state based on a request Host.
+func ConfiguredAgentPlane(ctx context.Context, handler http.Handler) (http.Handler, error) {
+	plain := WithoutAgentPlane(handler)
+	var lock sync.Mutex
+	var current http.Handler
+	var origin string
+	var stop context.CancelFunc
+	activate := func(next string) error {
+		planeCtx, cancel := context.WithCancel(ctx)
+		plane, err := SameOriginAgentPlane(planeCtx, handler, next)
+		if err != nil {
+			cancel()
+			return err
+		}
+		if stop != nil {
+			stop()
+		}
+		current, origin, stop = plane, next, cancel
+		return nil
+	}
+	if next := agentsetup.HTTPSOrigin(); next != "" {
+		if err := activate(next); err != nil {
+			return nil, err
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != agenttransport.HandshakePath && r.URL.Path != agenttransport.PanelKeyPath &&
+			r.Header.Get(agenttransport.ProtectedHeader) == "" {
+			plain.ServeHTTP(w, r)
+			return
+		}
+		lock.Lock()
+		next := agentsetup.HTTPSOrigin()
+		if next == "" {
+			lock.Unlock()
+			http.NotFound(w, r)
+			return
+		}
+		if next != origin {
+			if err := activate(next); err != nil {
+				lock.Unlock()
+				http.Error(w, "Agent transport temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		plane := current
+		lock.Unlock()
+		plane.ServeHTTP(w, r)
 	}), nil
 }
 
@@ -149,13 +223,10 @@ func AgentPlane(handler http.Handler) http.Handler {
 // WithoutAgentPlane closes the legacy and Connect node routes on the regular
 // HTTP(S) listeners when the dedicated port is enabled.
 func WithoutAgentPlane(handler http.Handler) http.Handler {
-	if dbenrollment.AllowsLegacyAgentPlane() {
-		return handler
-	}
 	policies := newPolicyInterceptor().policies
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/clients/") ||
-			(agentProcedure(r.URL.Path, policies) && r.URL.Path != enrollment.EnrollmentServiceGetTrustBundleProcedure) {
+		if !dbenrollment.AllowsLegacyAgentPlane() && (strings.HasPrefix(r.URL.Path, "/api/clients/") ||
+			(agentProcedure(r.URL.Path, policies) && r.URL.Path != enrollment.EnrollmentServiceGetTrustBundleProcedure)) {
 			http.NotFound(w, r)
 			return
 		}

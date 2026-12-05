@@ -14,7 +14,10 @@ import (
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/agentsetup"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
+	"github.com/komari-monitor/komari/pkg/config"
+	"gorm.io/gorm"
 )
 
 func normalizeOriginEntry(raw, rp string) (string, bool) {
@@ -45,12 +48,34 @@ func validRPID(rp string) bool {
 
 func nativePolicy() (map[string]any, error) {
 	rp := strings.ToLower(strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_RP_ID")))
+	effectivePanelOrigin := flags.EffectivePanelOrigin()
+	if origin := agentsetup.HTTPSOrigin(); origin != "" {
+		effectivePanelOrigin = origin
+	}
+	if rp == "" {
+		origin, err := url.Parse(effectivePanelOrigin)
+		if err != nil || origin.Scheme != "https" {
+			return nil, credential.ErrProviderUnavailable
+		}
+		rp = origin.Hostname()
+		// Preserve the RP ID already used by existing credentials.
+		db := dbcore.TryGetDBInstance()
+		if db == nil {
+			return nil, credential.ErrProviderUnavailable
+		}
+		var registered []string
+		if err := db.Model(&models.UserPasskey{}).Distinct("rp_id").Limit(2).Pluck("rp_id", &registered).Error; err != nil || len(registered) > 1 {
+			return nil, credential.ErrProviderUnavailable
+		}
+		if len(registered) == 1 {
+			rp = registered[0]
+		}
+	}
 	if !validRPID(rp) {
 		return nil, credential.ErrProviderUnavailable
 	}
 	rawOrigins := strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_ORIGIN"))
 	panelOrigins := strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_PANEL_ORIGIN"))
-	effectivePanelOrigin := flags.EffectivePanelOrigin()
 	combined := rawOrigins
 	if panelOrigins != "" {
 		if combined != "" {
@@ -94,10 +119,19 @@ func nativePolicy() (map[string]any, error) {
 	if synced != "" && synced != "false" && synced != "true" {
 		return nil, credential.ErrProviderUnavailable
 	}
+	allowSynced := synced == "true"
+	if dbcore.TryGetDBInstance() != nil {
+		stored, err := config.GetAs[bool](config.PasskeyAllowSyncedKey)
+		if err == nil {
+			allowSynced = stored
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, credential.ErrProviderUnavailable
+		}
+	}
 	return map[string]any{
 		"rp_id":                    rp,
 		"origins":                  strings.Join(normalized, ","),
-		"allow_synced_credentials": synced == "true",
+		"allow_synced_credentials": allowSynced,
 	}, nil
 }
 

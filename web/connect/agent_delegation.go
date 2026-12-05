@@ -2,7 +2,9 @@ package connectapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -17,7 +19,12 @@ const (
 	transportDelegationLifetime = 5 * time.Minute
 )
 
-func startTransportDelegations(ctx context.Context, exchange *agenttransport.ExchangeServer) error {
+type transportPanelKey struct {
+	base64  string
+	expires time.Time
+}
+
+func startTransportDelegations(ctx context.Context, exchange *agenttransport.ExchangeServer, publish func(map[string]transportPanelKey)) error {
 	active, err := enrollment.ActiveSigningKeyFor(signatures.MLDSA65)
 	if err != nil {
 		return err
@@ -30,6 +37,7 @@ func startTransportDelegations(ctx context.Context, exchange *agenttransport.Exc
 		}
 		now := time.Now()
 		delegations := make([]agenttransport.Delegation, 0, len(keys))
+		published := make(map[string]transportPanelKey, len(keys))
 		for _, key := range keys {
 			if key.NotBefore.After(now) || (key.NotAfter != nil && !now.Before(*key.NotAfter)) {
 				continue
@@ -51,8 +59,11 @@ func startTransportDelegations(ctx context.Context, exchange *agenttransport.Exc
 				return err
 			}
 			delegations = append(delegations, delegation)
+			digest := sha256.Sum256(public)
+			published[hex.EncodeToString(digest[:])] = transportPanelKey{base64: key.PublicKey, expires: deadline}
 		}
 		exchange.SetDelegations(delegations)
+		publish(published)
 		return nil
 	}
 	if err := refresh(); err != nil {

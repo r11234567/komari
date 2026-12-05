@@ -2,8 +2,6 @@ package router
 
 import (
 	"net/http"
-	"os"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
@@ -32,7 +30,7 @@ import (
 // second, weaker authorization path open for no production benefit. Operators
 // who still run pre-Connect Agents and need a terminal there can opt back in.
 func legacyRemoteCompatEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_LEGACY_REMOTE_COMPAT")), "true")
+	return flags.LegacyRemoteEnabled()
 }
 
 // Register binds all HTTP, WebSocket, JSON-RPC and static frontend routes in
@@ -48,9 +46,9 @@ func Register(r *gin.Engine) func() error {
 	closeExports := registerAdminRoutes(r)
 	connectapi.Register(r)
 
-	public.Static(r.Group("/"), func(handlers ...gin.HandlerFunc) {
+	public.StaticCombined(r.Group("/"), func(handlers ...gin.HandlerFunc) {
 		r.NoRoute(handlers...)
-	}, flags.SharedOriginThemesEnabled())
+	})
 	return closeExports
 }
 

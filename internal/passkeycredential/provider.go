@@ -14,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/agentsetup"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -164,7 +165,7 @@ func loadAccount(ctx context.Context, user string, records []Record, allowSynced
 			continue
 		}
 		row := models.PasskeyCounter{UserUUID: user, KeyDigest: keyDigest(id, key)}
-		if !flags.NativePasskeyConfigured() {
+		if !flags.NativePasskeyConfigured() && agentsetup.HTTPSOrigin() == "" {
 			if err := db.Omit("User").Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
 				return account{}, credential.ErrProviderUnavailable
 			}
@@ -184,7 +185,7 @@ func loadAccount(ctx context.Context, user string, records []Record, allowSynced
 
 func claimCounter(ctx context.Context, user account, verified webauthn.Credential) error {
 	db := dbcore.GetDBInstance().WithContext(ctx)
-	if !flags.NativePasskeyConfigured() {
+	if !flags.NativePasskeyConfigured() && agentsetup.HTTPSOrigin() == "" {
 		return advanceCounter(db, user, verified)
 	}
 	config, err := nativePolicy()
