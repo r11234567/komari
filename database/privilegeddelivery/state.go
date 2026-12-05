@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -227,6 +228,10 @@ func getStateTransactional(db *gorm.DB, id string) (Snapshot, error) {
 }
 
 func Negotiate(db *gorm.DB, id, service, startup string, mode int32, actions []int32) (models.ClientPrivilegedState, error) {
+	return NegotiateInstallation(db, id, service, startup, mode, actions, nil)
+}
+
+func NegotiateInstallation(db *gorm.DB, id, service, startup string, mode int32, actions []int32, rescueInstalled *bool) (models.ClientPrivilegedState, error) {
 	defer Notify(id) // after the transaction commits or rolls back
 	var out models.ClientPrivilegedState
 	if strings.TrimSpace(service) == "" || len(service) > 255 || strings.TrimSpace(startup) == "" || len(startup) > 128 || mode < 1 || mode > 5 {
@@ -248,9 +253,14 @@ func Negotiate(db *gorm.DB, id, service, startup string, mode int32, actions []i
 		data, _ := json.Marshal(actions)
 		state.ProtocolVersion = 2
 		state.ServiceID = service
-		state.StartupID = startup
 		state.PrivilegeMode = mode
 		state.SupportedActions = string(data)
+		if rescueInstalled != nil {
+			state.RescueInstalled = rescueInstalled
+		} else if state.StartupID != startup {
+			state.RescueInstalled = nil
+		}
+		state.StartupID = startup
 		state.UpdateSequence++
 		state.UpdatedAt = time.Now().UTC()
 		if state.DesiredRevision != 0 && state.AppliedRevision == 0 {
@@ -279,13 +289,9 @@ func requiredActions(tx *gorm.DB, state models.ClientPrivilegedState, row models
 		actions = append(actions, 1)
 	}
 	settings := decodeSettings(row.Config)
-	installed := false
-	if state.Observation != "" {
-		var o hostv1.DaemonObservation
-		if err := protojson.Unmarshal([]byte(state.Observation), &o); err != nil {
-			return nil, err
-		}
-		installed = o.HelperInstalled
+	installed, err := rescueInstalled(state)
+	if err != nil {
+		return nil, err
 	}
 	if settings.RescueHelperEnabled && !installed {
 		actions = append(actions, 2)
@@ -307,6 +313,20 @@ func requiredActions(tx *gorm.DB, state models.ClientPrivilegedState, row models
 		actions = append(actions, int32(hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT))
 	}
 	return actions, nil
+}
+
+func rescueInstalled(state models.ClientPrivilegedState) (bool, error) {
+	if state.RescueInstalled != nil {
+		return *state.RescueInstalled, nil
+	}
+	if state.Observation == "" {
+		return false, nil
+	}
+	var observation hostv1.DaemonObservation
+	if err := protojson.Unmarshal([]byte(state.Observation), &observation); err != nil {
+		return false, err
+	}
+	return observation.HelperInstalled, nil
 }
 
 func SupportsQGAInstall(state models.ClientPrivilegedState) bool {
@@ -346,12 +366,23 @@ func pendingApprovalExpired(db *gorm.DB, state models.ClientPrivilegedState, row
 	if row.NonceExpires != nil && !now.Before(*row.NonceExpires) {
 		return true, nil
 	}
-	if !decodeSettings(row.Config).RootExecutionAllowed {
+	settings := decodeSettings(row.Config)
+	if !settings.RootExecutionAllowed && state.RescueInstalled == nil {
 		return false, nil
 	}
 	a, err := Authorization(toRevision(row))
 	if err != nil {
 		return false, err
+	}
+	if !row.EnrollmentReset && state.RescueInstalled != nil {
+		installed := *state.RescueInstalled
+		if slices.Contains(a.GetActions(), hostv1.HostAction_HOST_ACTION_INSTALL_RESCUE_HELPER) != (settings.RescueHelperEnabled && !installed) ||
+			slices.Contains(a.GetActions(), hostv1.HostAction_HOST_ACTION_REMOVE_RESCUE_HELPER) != (!settings.RescueHelperEnabled && installed) {
+			return true, nil
+		}
+	}
+	if !settings.RootExecutionAllowed {
+		return false, nil
 	}
 	return missingRootApproval(db, state, row, a)
 }

@@ -32,7 +32,7 @@ type telemetryRecord struct {
 }
 
 type telemetryHashWriter struct {
-	w io.Writer
+	w *os.File
 	h hash.Hash
 	n int64
 }

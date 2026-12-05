@@ -33,7 +33,7 @@ func (s *workerStreams) hook(peer *workerControl, handle uint64, timeout time.Du
 			return hookResult{}, err
 		}
 		for _, body := range bodies {
-			if err := writeWorkerBytes(conn, body, workerStreamBodyLimit); err != nil {
+			if err := writeWorkerBytes(conn.UnixConn, body, workerStreamBodyLimit); err != nil {
 				return hookResult{}, err
 			}
 		}
@@ -75,7 +75,7 @@ func takeWorkerBody(values map[string]any) []byte {
 	return []byte(body)
 }
 
-func serveWorkerHook(ctx context.Context, conn net.Conn, callback pluginHookCallback) error {
+func serveWorkerHook(ctx context.Context, conn *net.UnixConn, callback pluginHookCallback) error {
 	var input hookInvocation
 	if err := readWorkerFrame(conn, &input, workerStreamMetadataLimit); err != nil {
 		return err

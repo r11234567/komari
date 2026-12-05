@@ -15,17 +15,17 @@ import (
 )
 
 type workerWSTransport struct {
-	net.Conn
+	*net.UnixConn
 	onClose func(int, string) error
 	writeMu sync.Mutex
 }
 
-func (s *workerWSTransport) netConnection() net.Conn                    { return s.Conn }
+func (s *workerWSTransport) netConnection() net.Conn                    { return s.UnixConn }
 func (s *workerWSTransport) SetCloseHandler(fn func(int, string) error) { s.onClose = fn }
 func (s *workerWSTransport) SetPingHandler(func(string) error)          {}
 
 func (s *workerWSTransport) ReadMessage() (int, []byte, error) {
-	kind, data, err := readWorkerWSMessage(s.Conn)
+	kind, data, err := readWorkerWSMessage(s.UnixConn)
 	if err == nil && kind == websocket.CloseMessage {
 		code, reason, closeErr := parseWorkerWSClose(data)
 		if closeErr != nil {
@@ -42,7 +42,7 @@ func (s *workerWSTransport) ReadMessage() (int, []byte, error) {
 func (s *workerWSTransport) WriteMessage(kind int, data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return writeWorkerWSMessage(s.Conn, kind, data)
+	return writeWorkerWSMessage(s.UnixConn, kind, data)
 }
 
 func (s *workerWSTransport) WriteControl(kind int, data []byte, deadline time.Time) error {
@@ -51,7 +51,7 @@ func (s *workerWSTransport) WriteControl(kind int, data []byte, deadline time.Ti
 	if err := s.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	err := writeWorkerWSMessage(s.Conn, kind, data)
+	err := writeWorkerWSMessage(s.UnixConn, kind, data)
 	return errors.Join(err, s.SetWriteDeadline(time.Time{}))
 }
 
@@ -98,7 +98,7 @@ func (u *workerHostUpgrade) abort() {
 	}
 }
 
-func relayWorkerUpgrade(ctx context.Context, conn net.Conn, state *routeResponse) error {
+func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeResponse) error {
 	socket := &workerHostUpgrade{}
 	defer socket.abort()
 	stop := context.AfterFunc(ctx, socket.abort)
@@ -195,7 +195,7 @@ func readWorkerWSMessage(conn net.Conn) (int, []byte, error) {
 	return int(kind[0]), data, err
 }
 
-func writeWorkerWSMessage(conn net.Conn, kind int, data []byte) error {
+func writeWorkerWSMessage(conn *net.UnixConn, kind int, data []byte) error {
 	if _, err := conn.Write([]byte{byte(kind)}); err != nil {
 		return err
 	}

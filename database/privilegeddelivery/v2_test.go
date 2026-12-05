@@ -467,6 +467,42 @@ func TestV2ObservationRejectsTamperingAndDisabledCapabilities(t *testing.T) {
 	_, err := Observe(db, id, "", observation(r))
 	require.Error(t, err)
 }
+
+func TestV2RescueReapprovalUsesInstallationAfterEnrollmentReset(t *testing.T) {
+	db, id := fixtureV2(t)
+	_, err := Negotiate(db, id, "custom.service", "old-agent", 2, []int32{1, 2})
+	require.NoError(t, err)
+
+	// The owner already has an invalid install authorization in production.
+	_, stale := saveConfirm(t, db, id, Settings{RequiredPrivilegeMode: 2, RescueHelperEnabled: true})
+	require.Equal(t, StateNeedsManualAuthorization, stale.State)
+	installed := true
+	_, err = NegotiateInstallation(db, id, "custom.service", "new-agent", 2, []int32{1, 2, 3}, &installed)
+	require.NoError(t, err)
+	state, err := GetStateWithDB(db, id)
+	require.NoError(t, err)
+	require.Equal(t, StateExpired, state.Desired.State)
+
+	reauthorized, err := ConfirmWithDB(db, id, stale.Revision, "admin")
+	require.NoError(t, err)
+	require.Equal(t, StateAwaitingAgent, reauthorized.State)
+	require.Greater(t, reauthorized.ApprovalGeneration, stale.ApprovalGeneration)
+	auth, err := Authorization(reauthorized)
+	require.NoError(t, err)
+	require.Empty(t, auth.Actions)
+	allowed, err := clients.PrivilegedCapabilityAllowedWithDB(db, id, "rescue")
+	require.NoError(t, err)
+	require.False(t, allowed)
+
+	ack := observation(reauthorized)
+	ack.HelperInstalled, ack.HelperAuthorized, ack.HelperRunning, ack.HelperLeaseReady = true, true, true, true
+	ack.EffectiveCapabilities.RescueHelper = &reportv1.CapabilityState{Available: true}
+	_, err = Observe(db, id, "existing-helper-ready", ack)
+	require.NoError(t, err)
+	allowed, err = clients.PrivilegedCapabilityAllowedWithDB(db, id, "rescue")
+	require.NoError(t, err)
+	require.True(t, allowed)
+}
 func TestV2MigrationRetainsLegacyHistoryWithoutInventingApproval(t *testing.T) {
 	db, id := fixtureV2(t)
 	require.NoError(t, db.Migrator().DropTable(&models.ClientPrivilegedRevision{}, &models.ClientPrivilegedState{}, &models.ClientHostOperation{}, &models.ClientPrivilegedReceipt{}))

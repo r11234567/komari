@@ -309,6 +309,9 @@ func Observe(db *gorm.DB, id, key string, o *hostv1.DaemonObservation) (Revision
 		}
 		state.AppliedRevision = row.Revision
 		state.Observation = string(encoded)
+		if !row.EnrollmentReset && state.RescueInstalled != nil {
+			state.RescueInstalled = proto.Bool(o.HelperInstalled)
+		}
 		state.PrivilegeMode = int32(o.PrivilegeMode)
 		state.StartupID = o.StartupId
 		row.State = StateDelivered

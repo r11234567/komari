@@ -147,6 +147,7 @@ type ClientPrivilegedState struct {
 	PrivilegeMode    int32  `gorm:"not null;default:0"`
 	StartupID        string `gorm:"type:varchar(128)"`
 	Observation      string `gorm:"type:text"`
+	RescueInstalled  *bool
 	UpdatedAt        time.Time
 }
 
