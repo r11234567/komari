@@ -16,6 +16,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/security"
 	"github.com/r11234567/komari-proto/agenttransport"
 	enrollment "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
@@ -67,6 +68,7 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 		return nil, err
 	}
 	policies := newPolicyInterceptor().policies
+	discoveryBudget := security.NewRateLimitController(true)
 	plain := WithoutAgentPlane(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handshake := r.URL.Path == agenttransport.HandshakePath
@@ -83,6 +85,9 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 		}
 		switch {
 		case discovery:
+			if !discoveryBudget.AllowAgentKeyDiscovery(w, r) {
+				return
+			}
 			digest, ok := strings.CutPrefix(r.URL.RawQuery, "sha256=")
 			if r.Method != http.MethodGet || !ok || len(digest) != 64 {
 				http.NotFound(w, r)

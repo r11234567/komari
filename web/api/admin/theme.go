@@ -294,7 +294,7 @@ func SetTheme(c *gin.Context) {
 		return
 	}
 	if themeName != public.DefaultTheme && !flags.SplitPanelEnabled() && !public.SharedOriginThemesEnabled() {
-		api.RespondError(c, http.StatusConflict, "Installed themes require KOMARI_ALLOW_SHARED_ORIGIN_THEMES=true or a separate public origin")
+		api.RespondError(c, http.StatusConflict, "To use installed themes on this address, enable shared-origin themes in Settings → Theme.")
 		return
 	}
 	themeMutationMu.Lock()

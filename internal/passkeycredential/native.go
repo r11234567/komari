@@ -65,20 +65,45 @@ type nativeSetup struct {
 }
 
 func panelPasskeyOrigin() (nativeSetup, error) {
-	if origin, err := agentsetup.NormalizeHTTPSOrigin(flags.EffectivePanelOrigin()); err == nil {
-		return nativeSetup{Origin: origin}, nil
-	}
-	setup, err := config.GetAs[nativeSetup](config.PasskeySetupKey)
-	if err == nil {
+	setup, err := config.GetAs[*nativeSetup](config.PasskeySetupKey)
+	if err == nil && setup != nil {
 		if _, ok := normalizeOriginEntry(setup.Origin, setup.RPID); !ok || !validRPID(setup.RPID) {
 			return nativeSetup{}, credential.ErrProviderUnavailable
 		}
-		return setup, nil
+		return *setup, nil
 	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nativeSetup{}, credential.ErrProviderUnavailable
 	}
 	return nativeSetup{Origin: agentsetup.HTTPSOrigin()}, nil
+}
+
+// HTTPSOrigin reports the origin selected for the native Passkey provider.
+func HTTPSOrigin() string {
+	setup, _ := panelPasskeyOrigin()
+	return setup.Origin
+}
+
+// SetHTTPSOrigin selects an HTTPS origin and keeps the active RP ID if it
+// covers that host. Credentials for other RP IDs stay in the database.
+func SetHTTPSOrigin(origin string) error {
+	if origin == "" {
+		return config.Set(config.PasskeySetupKey, nil)
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return err
+	}
+	rp := parsed.Hostname()
+	if current, _, available := ActivePolicy(); available {
+		if _, matches := normalizeOriginEntry(origin, current); matches {
+			rp = current
+		}
+	}
+	if _, err := nativePolicyFor(rp, origin); err != nil {
+		return err
+	}
+	return config.Set(config.PasskeySetupKey, nativeSetup{Origin: origin, RPID: rp})
 }
 
 func nativePolicyFor(rp, effectivePanelOrigin string) (map[string]any, error) {

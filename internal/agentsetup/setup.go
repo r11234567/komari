@@ -39,8 +39,13 @@ func AllowsLegacy() bool {
 	return !Enabled() || os.Getenv("KOMARI_AGENT_PQ_ALLOW_LEGACY") == "1"
 }
 
+func ConfiguredHTTPSOrigin() string {
+	origin, _ := NormalizeHTTPSOrigin(flags.EffectivePanelOrigin())
+	return origin
+}
+
 func HTTPSOrigin() string {
-	if origin, err := NormalizeHTTPSOrigin(flags.EffectivePanelOrigin()); err == nil {
+	if origin := ConfiguredHTTPSOrigin(); origin != "" {
 		return origin
 	}
 	if current := active.Load(); current != nil {
@@ -109,6 +114,22 @@ func RecordBindOrigin(origin string) error {
 		return err
 	}
 	active.Store(&settings{origin: normalized, legacy: current.legacy})
+	return nil
+}
+
+// SetHTTPSOrigin changes the running Agent plane. An empty origin allows
+// another authenticated HTTPS bind ceremony to set it.
+func SetHTTPSOrigin(origin string) error {
+	loadLock.Lock()
+	defer loadLock.Unlock()
+	current := active.Load()
+	if current == nil {
+		return errors.New("Agent transport is not initialized")
+	}
+	if err := config.Set(config.AgentHTTPSOriginKey, origin); err != nil {
+		return err
+	}
+	active.Store(&settings{origin: origin, legacy: current.legacy})
 	return nil
 }
 

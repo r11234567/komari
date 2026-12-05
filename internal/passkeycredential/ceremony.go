@@ -833,7 +833,11 @@ func CompleteRegistration(ctx context.Context, b credential.Binding, user models
 				return err
 			}
 			item := config.ConfigItem{Key: config.PasskeySetupKey, Value: string(value)}
-			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&item)
+			result := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "key"}},
+				DoUpdates: clause.AssignmentColumns([]string{"value"}),
+				Where:     clause.Where{Exprs: []clause.Expression{clause.Eq{Column: "value", Value: "null"}}},
+			}).Create(&item)
 			if result.Error != nil {
 				return result.Error
 			}

@@ -34,6 +34,8 @@ import (
 	"gorm.io/gorm"
 )
 
+const passkeyHTTPSOriginSetting = "passkey_https_origin"
+
 // admin.misc.go
 // 杂项 admin RPC2 方法：会话管理、设置、客户端排序。
 
@@ -155,6 +157,10 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	cst["panel_origin"] = flags.EffectivePanelOrigin()
 	cst[config.AgentLegacyTransportKey] = agentsetup.AllowsLegacy()
 	cst[config.AgentHTTPSOriginKey] = agentsetup.HTTPSOrigin()
+	cst["agent_https_origin_locked"] = agentsetup.ConfiguredHTTPSOrigin() != ""
+	cst[passkeyHTTPSOriginSetting] = passkeycredential.HTTPSOrigin()
+	cst["passkey_https_origin_locked"] = flags.NativePasskeyConfigured()
+	cst["untrusted_https_proxy"] = requestmeta.UntrustedHTTPSProxy(ctx)
 	_, _, passkeyAvailable := passkeycredential.ActivePolicy()
 	allowSynced, _ := passkeycredential.SyncedCredentialsAllowed()
 	cst[config.PasskeyAllowSyncedKey] = allowSynced
@@ -165,6 +171,9 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	cst[config.SharedOriginThemesKey] = publicweb.SharedOriginThemesEnabled()
 	trustedProxies, _ := requestmeta.TrustedProxies(requestmeta.ConfiguredTrustedProxies())
 	cst["trusted_proxy_addresses"] = trustedProxies
+	cst["trusted_proxy_locked"] = requestmeta.TrustedProxiesOverridden()
+	storedProxies, _ := cst[config.TrustedProxyPeersKey].(string)
+	cst["trusted_proxy_restart_required"] = !requestmeta.TrustedProxiesOverridden() && storedProxies != requestmeta.StoredTrustedProxies
 	cst["legacy_remote_compat"] = flags.LegacyRemoteEnabled()
 	configuredTheme, _ := cst[config.ThemeKey].(string)
 	cst[config.ThemeKey] = publicweb.EffectiveThemeID(configuredTheme)
@@ -205,6 +214,7 @@ var sensitiveSettingKeys = []string{
 	config.CustomHeadKey, config.CustomBodyKey, config.HTTPSEnabledKey, config.HTTPSListenKey,
 	config.HTTPSRedirectHTTPKey, config.HTTPSCertificatePathKey, config.HTTPSPrivateKeyPathKey,
 	config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey,
+	config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey,
 	config.PluginPrivateTargetsKey, config.JSSenderPrivateTargetsKey,
 	config.SharedOriginThemesKey,
 }
@@ -255,6 +265,15 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	} else if len(targets) != 0 {
 		if err := credentialaction.RequireAction(ctx, "settings:edit", targets...); err != nil {
 			return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
+		}
+	}
+	for _, key := range []string{config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey} {
+		if value, found := cfg[key]; found {
+			text, ok := value.(string)
+			if !ok || len(cfg) != 1 || len(text) > 4096 {
+				return nil, rpc.MakeError(rpc.InvalidParams, "save each network setting separately", nil)
+			}
+			return saveNetworkSetting(ctx, key, strings.TrimSpace(text))
 		}
 	}
 	var pluginID, pluginTargets string
@@ -368,10 +387,14 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	delete(cfg, "panel_listen_enabled")
 	delete(cfg, "public_origin")
 	delete(cfg, "panel_origin")
-	delete(cfg, config.AgentHTTPSOriginKey)
 	delete(cfg, "agent_legacy_count")
 	delete(cfg, "passkey_native_available")
 	delete(cfg, config.PasskeySetupKey)
+	delete(cfg, "agent_https_origin_locked")
+	delete(cfg, "passkey_https_origin_locked")
+	delete(cfg, "untrusted_https_proxy")
+	delete(cfg, "trusted_proxy_locked")
+	delete(cfg, "trusted_proxy_restart_required")
 	delete(cfg, "trusted_proxy_addresses")
 	delete(cfg, "legacy_remote_compat")
 	for _, key := range []string{config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey, config.SharedOriginThemesKey} {
@@ -458,6 +481,53 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	}
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, message, "info")
+	return nil, nil
+}
+
+func saveNetworkSetting(ctx context.Context, key, value string) (any, *rpc.JsonRpcError) {
+	var err error
+	if key == config.TrustedProxyPeersKey {
+		if requestmeta.TrustedProxiesOverridden() {
+			return nil, rpc.MakeError(rpc.InvalidParams, "trusted proxies are configured by server startup settings", nil)
+		}
+		proxies, parseErr := requestmeta.TrustedProxies(value)
+		if parseErr != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, parseErr.Error(), nil)
+		}
+		switch {
+		case value == "":
+			// Empty restores the default loopback policy.
+		case len(proxies) == 0:
+			value = "none"
+		default:
+			value = strings.Join(proxies, ",")
+		}
+		err = config.Set(key, value)
+	} else {
+		if value != "" {
+			normalized, parseErr := agentsetup.NormalizeHTTPSOrigin(value)
+			if parseErr != nil {
+				return nil, rpc.MakeError(rpc.InvalidParams, parseErr.Error(), nil)
+			}
+			value = normalized
+		}
+		if key == config.AgentHTTPSOriginKey {
+			if agentsetup.ConfiguredHTTPSOrigin() != "" {
+				return nil, rpc.MakeError(rpc.InvalidParams, "Agent HTTPS origin is configured by server startup settings", nil)
+			}
+			err = agentsetup.SetHTTPSOrigin(value)
+		} else {
+			if flags.NativePasskeyConfigured() {
+				return nil, rpc.MakeError(rpc.InvalidParams, "Passkey policy is configured by server startup settings", nil)
+			}
+			err = passkeycredential.SetHTTPSOrigin(value)
+		}
+	}
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to update network settings: "+err.Error(), nil)
+	}
+	actor, ip := auditActor(ctx)
+	auditlog.Log(ip, actor, "update network setting: "+key, "warn")
 	return nil, nil
 }
 

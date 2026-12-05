@@ -76,6 +76,14 @@ func TestAuthenticatedBindEnablesDefaultPQFingerprint(t *testing.T) {
 	bundle, err := service.GetTrustBundle(ctx, ceremony)
 	require.NoError(t, err)
 	require.Equal(t, server.URL, agentsetup.HTTPSOrigin())
+	require.Equal(t, server.URL, bundle.Header().Get("X-Komari-Agent-Origin"))
+	require.NoError(t, agentsetup.SetHTTPSOrigin("https://other.example"))
+	require.Equal(t, "https://other.example", agentsetup.HTTPSOrigin())
+	require.NoError(t, agentsetup.SetHTTPSOrigin(""))
+	require.Empty(t, agentsetup.HTTPSOrigin())
+	bundle, err = service.GetTrustBundle(ctx, ceremony)
+	require.NoError(t, err)
+	require.Equal(t, server.URL, bundle.Header().Get("X-Komari-Agent-Origin"))
 	var activeKey []byte
 	for _, published := range bundle.Msg.GetSigningKeys() {
 		if published.GetAlgorithm() == signatures.MLDSA65 && published.GetNotAfter() == nil {

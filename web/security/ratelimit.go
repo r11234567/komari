@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 )
 
 const (
@@ -161,6 +162,19 @@ func (ctrl *RateLimitController) evictLocked(incoming string, now time.Time) {
 			return
 		}
 	}
+}
+
+func (ctrl *RateLimitController) AllowAgentKeyDiscovery(w http.ResponseWriter, r *http.Request) bool {
+	now := time.Now()
+	ok, wait := ctrl.allow(requestmeta.ClientIP(r), 4, 16, now)
+	if ok {
+		ok, wait = ctrl.ceremonies.allow("agent-key-discovery", 64, 128, now)
+	}
+	if !ok {
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second), 10))
+		http.Error(w, "Agent key discovery is rate limited", http.StatusTooManyRequests)
+	}
+	return ok
 }
 
 func (ctrl *RateLimitController) snapshotEnabled() bool {

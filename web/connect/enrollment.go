@@ -331,6 +331,7 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	challenge := req.Msg.GetChallenge()
 	algorithm := agentPlaneAlgorithm(ctx)
 	publishLegacy := false
+	bindOrigin := ""
 	if enrollment.ControlSigningAlgorithm() == signatures.MLDSA65 && !onAgentPlane(ctx) {
 		meta := rpc.MetaFromContext(ctx)
 		if len(challenge) == 0 && meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser &&
@@ -338,16 +339,23 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 			algorithm = signatures.MLDSA65
 			publishLegacy = enrollment.AllowsLegacyAgentPlane()
 			if _, err := verifyBindTicket(req.Header(), meta); err == nil {
-				if origin, err := requestmeta.OriginFromContext(ctx); err == nil && strings.HasPrefix(origin, "https://") {
-					// Never adopt forwarded hosts from unrelated cross-origin requests.
-					origins := req.Header().Values("Origin")
-					if len(origins) == 1 {
-						claimed, err := requestmeta.NormalizeOrigin(origins[0])
-						if err == nil && claimed == origin &&
-							(req.Header().Get("Sec-Fetch-Site") == "" || req.Header().Get("Sec-Fetch-Site") == "same-origin") {
-							if err := agentsetup.RecordBindOrigin(origin); err != nil {
-								return nil, connectError(connect.CodeInternal, err)
-							}
+				if peer := requestmeta.UntrustedHTTPSProxy(ctx); peer != "" && agentsetup.DedicatedAddress() == "" {
+					return nil, connectError(connect.CodeFailedPrecondition, fmt.Errorf(
+						"HTTPS termination at %s is not trusted. Add that proxy in Settings → Network access and restart Komari", peer))
+				}
+				origin, originErr := requestmeta.OriginFromContext(ctx)
+				origins := req.Header().Values("Origin")
+				if len(origins) == 1 && (req.Header().Get("Sec-Fetch-Site") == "" || req.Header().Get("Sec-Fetch-Site") == "same-origin") {
+					claimed, err := agentsetup.NormalizeHTTPSOrigin(origins[0])
+					if err == nil && agentsetup.DedicatedAddress() == "" && (originErr != nil || !strings.HasPrefix(origin, "https://")) {
+						return nil, connectError(connect.CodeFailedPrecondition, errors.New("Komari could not verify the browser's HTTPS origin. Check the reverse proxy and its forwarded HTTPS settings"))
+					}
+					if err == nil && originErr == nil && claimed == origin {
+						if err := agentsetup.RecordBindOrigin(origin); err != nil {
+							return nil, connectError(connect.CodeInternal, err)
+						}
+						if agentsetup.DedicatedAddress() == "" {
+							bindOrigin = agentsetup.HTTPSOrigin()
 						}
 					}
 				}
@@ -425,6 +433,9 @@ func (s *enrollmentService) GetTrustBundle(ctx context.Context, req *connect.Req
 	}
 	result := connect.NewResponse(response)
 	result.Header().Set("Cache-Control", "no-store")
+	if bindOrigin != "" {
+		result.Header().Set("X-Komari-Agent-Origin", bindOrigin)
+	}
 	return result, nil
 }
 

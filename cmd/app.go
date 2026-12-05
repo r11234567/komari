@@ -39,6 +39,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/historyexport"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/migrations"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/utils/cloudflared"
 	"github.com/komari-monitor/komari/utils/geoip"
@@ -164,6 +165,11 @@ func (a *App) Bootstrap() error {
 	}
 	a.dbReady = true
 	a.addCleanup("database", dbcore.CloseContext)
+	if proxies, err := config.GetAs[string](config.TrustedProxyPeersKey, ""); err != nil {
+		return fmt.Errorf("load trusted proxy settings: %w", err)
+	} else {
+		requestmeta.StoredTrustedProxies = proxies
+	}
 	if err := os.MkdirAll(datadir.Resolve("./data/theme"), os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
 	}
