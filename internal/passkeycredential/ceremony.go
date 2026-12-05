@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -50,6 +51,7 @@ type ceremony struct {
 	synced               bool
 	register             bool
 	accountFirst         bool
+	setup                nativeSetup
 }
 
 type ceremonyPool struct {
@@ -229,6 +231,9 @@ func nativeVerifier(ctx context.Context) (*webauthn.WebAuthn, string, bool, erro
 	if err != nil {
 		return nil, "", false, err
 	}
+	return verifierFor(ctx, c)
+}
+func verifierFor(ctx context.Context, c map[string]any) (*webauthn.WebAuthn, string, bool, error) {
 	rp, origin, synced, err := relyingParty(ctx, c)
 	if err != nil {
 		return nil, "", false, err
@@ -241,7 +246,7 @@ func currentAccount(ctx context.Context, id string, synced bool) (account, error
 	if err != nil {
 		return account{}, err
 	}
-	return loadAccount(ctx, id, s.Records, synced)
+	return loadAccount(ctx, id, s.Records, synced, false)
 }
 
 type lengthSlot struct {
@@ -741,13 +746,21 @@ func CompleteLoginWithIP(ctx context.Context, ip, token string, raw []byte) (str
 	if err != nil || verified == nil || verified.Authenticator.CloneWarning || !verified.Flags.UserVerified {
 		return "", credential.ErrVerificationFailed
 	}
-	if err = claimCounter(ctx, a, *verified); err != nil {
+	if err = claimCounter(ctx, a, *verified, w.Config.RPID); err != nil {
 		return "", err
 	}
 	return a.id, nil
 }
-func BeginRegistration(ctx context.Context, b credential.Binding, name string) (any, string, error) {
+func BeginRegistration(ctx context.Context, b credential.Binding, name string, allowSetup bool) (any, string, error) {
 	w, origin, synced, err := nativeVerifier(ctx)
+	var setup nativeSetup
+	if err != nil && allowSetup {
+		policy, initial, setupErr := setupPolicy(ctx)
+		if setupErr == nil {
+			w, origin, synced, err = verifierFor(ctx, policy)
+			setup = initial
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -766,7 +779,7 @@ func BeginRegistration(ctx context.Context, b credential.Binding, name string) (
 	if err != nil {
 		return nil, "", err
 	}
-	token, err := remember(ceremony{session: session, register: true, binding: b, name: name, origin: origin, synced: synced, source: b.UserID}, "")
+	token, err := remember(ceremony{session: session, register: true, binding: b, name: name, origin: origin, synced: synced, source: b.UserID, setup: setup}, "")
 	return options, token, err
 }
 func CompleteRegistration(ctx context.Context, b credential.Binding, user models.User, token string, raw []byte) (models.UserPasskey, error) {
@@ -775,7 +788,20 @@ func CompleteRegistration(ctx context.Context, b credential.Binding, user models
 	if err != nil {
 		return row, err
 	}
-	w, origin, synced, err := nativeVerifier(ctx)
+	var policy map[string]any
+	if c.setup.Origin != "" {
+		var setup nativeSetup
+		policy, setup, err = setupPolicy(ctx)
+		if err != nil || setup != c.setup {
+			return row, credential.ErrVerificationFailed
+		}
+	} else {
+		policy, err = nativePolicy()
+		if err != nil {
+			return row, credential.ErrVerificationFailed
+		}
+	}
+	w, origin, synced, err := verifierFor(ctx, policy)
 	if err != nil || b != c.binding || origin != c.origin || synced != c.synced || w.Config.RPID != c.session.RelyingPartyID {
 		return row, credential.ErrVerificationFailed
 	}
@@ -798,6 +824,22 @@ func CompleteRegistration(ctx context.Context, b credential.Binding, user models
 	err = dbcore.GetDBInstance().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := accounts.RotateCredentialVersion(tx, user); err != nil {
 			return err
+		}
+		if c.setup.Origin != "" {
+			// The first successful registration fixes the origin and RP ID.
+			// A competing registration must retry with the saved policy.
+			value, err := json.Marshal(c.setup)
+			if err != nil {
+				return err
+			}
+			item := config.ConfigItem{Key: config.PasskeySetupKey, Value: string(value)}
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&item)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return credential.ErrVerificationFailed
+			}
 		}
 		var revoked int64
 		if err := tx.Model(&models.PasskeyRevocation{}).Where("credential_hash = ?", row.CredentialHash).Count(&revoked).Error; err != nil {

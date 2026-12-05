@@ -17,6 +17,7 @@ import (
 	"github.com/komari-monitor/komari/internal/agentsetup"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"gorm.io/gorm"
 )
 
@@ -48,10 +49,39 @@ func validRPID(rp string) bool {
 
 func nativePolicy() (map[string]any, error) {
 	rp := strings.ToLower(strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_RP_ID")))
-	effectivePanelOrigin := flags.EffectivePanelOrigin()
-	if origin := agentsetup.HTTPSOrigin(); origin != "" {
-		effectivePanelOrigin = origin
+	origin, err := panelPasskeyOrigin()
+	if err != nil {
+		return nil, err
 	}
+	if rp == "" {
+		rp = origin.RPID
+	}
+	return nativePolicyFor(rp, origin.Origin)
+}
+
+type nativeSetup struct {
+	Origin string `json:"origin"`
+	RPID   string `json:"rp_id"`
+}
+
+func panelPasskeyOrigin() (nativeSetup, error) {
+	if origin, err := agentsetup.NormalizeHTTPSOrigin(flags.EffectivePanelOrigin()); err == nil {
+		return nativeSetup{Origin: origin}, nil
+	}
+	setup, err := config.GetAs[nativeSetup](config.PasskeySetupKey)
+	if err == nil {
+		if _, ok := normalizeOriginEntry(setup.Origin, setup.RPID); !ok || !validRPID(setup.RPID) {
+			return nativeSetup{}, credential.ErrProviderUnavailable
+		}
+		return setup, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nativeSetup{}, credential.ErrProviderUnavailable
+	}
+	return nativeSetup{Origin: agentsetup.HTTPSOrigin()}, nil
+}
+
+func nativePolicyFor(rp, effectivePanelOrigin string) (map[string]any, error) {
 	if rp == "" {
 		origin, err := url.Parse(effectivePanelOrigin)
 		if err != nil || origin.Scheme != "https" {
@@ -115,24 +145,56 @@ func nativePolicy() (map[string]any, error) {
 	if len(normalized) == 0 {
 		return nil, credential.ErrProviderUnavailable
 	}
-	synced := strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_ALLOW_SYNCED"))
-	if synced != "" && synced != "false" && synced != "true" {
-		return nil, credential.ErrProviderUnavailable
-	}
-	allowSynced := synced == "true"
-	if dbcore.TryGetDBInstance() != nil {
-		stored, err := config.GetAs[bool](config.PasskeyAllowSyncedKey)
-		if err == nil {
-			allowSynced = stored
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, credential.ErrProviderUnavailable
-		}
+	allowSynced, err := SyncedCredentialsAllowed()
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
 		"rp_id":                    rp,
 		"origins":                  strings.Join(normalized, ","),
 		"allow_synced_credentials": allowSynced,
 	}, nil
+}
+
+// SyncedCredentialsAllowed reports the saved policy even before registration.
+func SyncedCredentialsAllowed() (bool, error) {
+	if dbcore.TryGetDBInstance() != nil {
+		stored, err := config.GetAs[bool](config.PasskeyAllowSyncedKey)
+		if err == nil {
+			return stored, nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, credential.ErrProviderUnavailable
+		}
+	}
+	synced := strings.TrimSpace(os.Getenv("KOMARI_PASSKEY_ALLOW_SYNCED"))
+	if synced != "" && synced != "false" && synced != "true" {
+		return false, credential.ErrProviderUnavailable
+	}
+	return synced == "true", nil
+}
+
+// setupPolicy builds the policy for the first registration. The request origin
+// comes from the listener's trusted proxy policy, never the request body.
+func setupPolicy(ctx context.Context) (map[string]any, nativeSetup, error) {
+	configured, err := panelPasskeyOrigin()
+	if err != nil || configured.Origin != "" || flags.NativePasskeyConfigured() {
+		return nil, nativeSetup{}, credential.ErrProviderUnavailable
+	}
+	origin, err := requestmeta.OriginFromContext(ctx)
+	if err != nil || !strings.HasPrefix(origin, "https://") {
+		return nil, nativeSetup{}, credential.ErrProviderUnavailable
+	}
+	policy, err := nativePolicyFor("", origin)
+	if err != nil {
+		return nil, nativeSetup{}, err
+	}
+	return policy, nativeSetup{Origin: origin, RPID: policy["rp_id"].(string)}, nil
+}
+
+func CanInitializeAtOrigin(ctx context.Context) bool {
+	_, _, err := setupPolicy(ctx)
+	return err == nil
 }
 
 // ActivePolicy returns the active native RP policy when valid native Passkey

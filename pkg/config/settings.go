@@ -100,6 +100,7 @@ const (
 	AgentHTTPSOriginKey       = "agent_https_origin"
 	AgentLegacyTransportKey   = "agent_legacy_transport"
 	PasskeyAllowSyncedKey     = "passkey_allow_synced"
+	PasskeySetupKey           = "passkey_setup"
 	HTTPSEnabledKey           = "https_enabled"
 	HTTPSListenKey            = "https_listen"
 	HTTPSRedirectHTTPKey      = "https_redirect_http"

@@ -138,6 +138,7 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	}
 	delete(cst, config.CloudflareTunnelTokenKey)
 	delete(cst, config.LowResourceModeKey)
+	delete(cst, config.PasskeySetupKey)
 	delete(cst, security.TempShareConfigKey)
 	delete(cst, security.LegacyTempShareTokenKey)
 	delete(cst, security.LegacyTempShareExpiryKey)
@@ -153,7 +154,8 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	cst["panel_origin"] = flags.EffectivePanelOrigin()
 	cst[config.AgentLegacyTransportKey] = agentsetup.AllowsLegacy()
 	cst[config.AgentHTTPSOriginKey] = agentsetup.HTTPSOrigin()
-	_, allowSynced, passkeyAvailable := passkeycredential.ActivePolicy()
+	_, _, passkeyAvailable := passkeycredential.ActivePolicy()
+	allowSynced, _ := passkeycredential.SyncedCredentialsAllowed()
 	cst[config.PasskeyAllowSyncedKey] = allowSynced
 	cst["passkey_native_available"] = passkeyAvailable
 	if count, err := agentsetup.LegacyNodeCount(); err == nil {
@@ -356,6 +358,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	delete(cfg, config.AgentHTTPSOriginKey)
 	delete(cfg, "agent_legacy_count")
 	delete(cfg, "passkey_native_available")
+	delete(cfg, config.PasskeySetupKey)
 	delete(cfg, "trusted_proxy_addresses")
 	delete(cfg, "legacy_remote_compat")
 	for _, key := range []string{config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey, config.SharedOriginThemesKey} {

@@ -12,7 +12,7 @@ import (
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 )
 
-func (g *Gateway) BeginPasskeyRegistration(ctx context.Context, name, token, password string) (any, string, error) {
+func (g *Gateway) BeginPasskeyRegistration(ctx context.Context, name, token, password string, allowSetup bool) (any, string, error) {
 	b, user, err := identity(ctx)
 	if err != nil {
 		return nil, "", err
@@ -24,7 +24,7 @@ func (g *Gateway) BeginPasskeyRegistration(ctx context.Context, name, token, pas
 	if err = g.authorizeEnrollment(ctx, b, user, "passkey:register:"+name, token, password); err != nil {
 		return nil, "", err
 	}
-	return passkeycredential.BeginRegistration(ctx, b, name)
+	return passkeycredential.BeginRegistration(ctx, b, name, allowSetup)
 }
 func (g *Gateway) CompletePasskeyRegistration(ctx context.Context, id string, raw []byte) (models.UserPasskey, error) {
 	b, user, err := identity(ctx)
