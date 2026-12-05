@@ -7,12 +7,46 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReceiptDigestReadBoundary(t *testing.T) {
+	withTempDataDir(t)
+	const short = "receipt-fixture"
+	dir := filepath.Join(DataDir, short)
+	require.NoError(t, os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, packageReceipt)
+	digest := strings.Repeat("a", 64)
+	require.NoError(t, writeReceipt(dir, digest))
+	require.Equal(t, digest, receiptDigest(short))
+
+	t.Run("oversized receipt", func(t *testing.T) {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data = append(data, strings.Repeat(" ", 1025-len(data))...)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		require.Empty(t, receiptDigest(short))
+	})
+	t.Run("receipt outside the plugin directory", func(t *testing.T) {
+		sibling := filepath.Join(DataDir, "another-plugin")
+		require.NoError(t, os.Mkdir(sibling, 0700))
+		require.NoError(t, writeReceipt(sibling, digest))
+		require.NoError(t, os.Remove(path))
+		target := filepath.Join("..", "another-plugin", packageReceipt)
+		err := os.Symlink(target, path)
+		if runtime.GOOS == "windows" && err != nil {
+			t.Skipf("cannot create a symbolic link: %v", err)
+		}
+		require.NoError(t, err)
+		require.Empty(t, receiptDigest(short))
+	})
+}
 
 func stageReviewFixture(t *testing.T, version, script string) PackageReview {
 	t.Helper()

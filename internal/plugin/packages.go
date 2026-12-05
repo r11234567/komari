@@ -438,12 +438,32 @@ func snapshotInstalled(short string) error {
 }
 
 func receiptDigest(short string) string {
+	if !validShort(short) || !filepath.IsLocal(short) {
+		return ""
+	}
+	root, err := os.OpenRoot(datadir.Resolve(DataDir))
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	pluginRoot, err := root.OpenRoot(short)
+	if err != nil {
+		return ""
+	}
+	defer pluginRoot.Close()
+	file, err := pluginRoot.Open(packageReceipt)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+
+	const maxReceiptBytes = 1024
+	b, err := io.ReadAll(io.LimitReader(file, maxReceiptBytes+1))
+	if err != nil || len(b) > maxReceiptBytes {
+		return ""
+	}
 	var receipt struct {
 		Digest string `json:"digest"`
-	}
-	b, e := os.ReadFile(filepath.Join(datadir.Resolve(DataDir), short, packageReceipt))
-	if e != nil || len(b) > 1024 {
-		return ""
 	}
 	if json.Unmarshal(b, &receipt) != nil || !validDigest(receipt.Digest) {
 		return ""
