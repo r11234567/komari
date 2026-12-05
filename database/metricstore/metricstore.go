@@ -143,6 +143,8 @@ func buildMetricConfig(cfg *MetricStoreConfig, autoMigrate bool) (metric.Config,
 		// 只会引入锁竞争而非提升吞吐。
 		opts = append(opts,
 			metric.WithSQLiteProfile(metric.SQLiteProfileDurable),
+			metric.WithSQLiteWALAutoCheckpoint(1000),
+			metric.WithSQLiteJournalSizeLimit(16<<20),
 			metric.WithMaxOpenConns(1),
 			metric.WithMaxIdleConns(1),
 			metric.WithConnMaxLifetime(0),
@@ -559,6 +561,7 @@ func InitializeStoreContext(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	logSQLiteWALSettings(ctx, s)
 
 	storeMu.Lock()
 	store = s
@@ -587,6 +590,11 @@ func startupStoreContext(cfg *MetricStoreConfig) (context.Context, context.Cance
 // 搬运到新目标（如 MySQL/PostgreSQL）。跨库数据迁移由启动迁移
 // （RunStartupMigration）在下次启动时按目标指纹自动完成。
 func Reload(ctx context.Context) error {
+	resume, err := pauseAndDrainPingWrites(ctx)
+	if err != nil {
+		return fmt.Errorf("drain ping writes before reload: %w", err)
+	}
+	defer resume()
 	if err := storeOperations.Acquire(ctx); err != nil {
 		return fmt.Errorf("wait for metric store operations before reload: %w", err)
 	}
@@ -620,6 +628,7 @@ func Reload(ctx context.Context) error {
 		copy := *cfg
 		activeTelemetrySettings.Store(&copy)
 	}
+	logSQLiteWALSettings(ctx, s)
 
 	storeMu.Lock()
 	old := store
@@ -637,6 +646,21 @@ func Reload(ctx context.Context) error {
 
 	logger.Infof("metricstore", "Metric store reloaded successfully (driver=%s)", ResolveDriverFromConfig(cfg.Driver, cfg.DSN))
 	return nil
+}
+
+func logSQLiteWALSettings(ctx context.Context, s *metric.Store) {
+	if s.Driver() != metric.DriverSQLite {
+		return
+	}
+	settings, err := s.SQLiteWALSettings(ctx)
+	if err != nil {
+		logger.Warnf("metricstore", "Failed to read SQLite WAL settings: %v", err)
+		return
+	}
+	logger.Info("metricstore", "SQLite WAL settings",
+		"journal_mode", settings.JournalMode,
+		"wal_autocheckpoint_pages", settings.AutoCheckpointPages,
+		"journal_size_limit_bytes", settings.JournalSizeLimitBytes)
 }
 
 // AcquireStore pins the active instance until release is called. Acquire before
@@ -1026,6 +1050,12 @@ func CloseStoreContext(ctx context.Context) error {
 		clearStoreClosing()
 		return err
 	}
+	resume, err := pauseAndDrainPingWrites(ctx)
+	if err != nil {
+		clearStoreClosing()
+		return fmt.Errorf("drain ping writes before close: %w", err)
+	}
+	defer resume()
 	if err := storeOperations.Acquire(ctx); err != nil {
 		clearStoreClosing()
 		return fmt.Errorf("wait for metric store operations before close: %w", err)
@@ -1113,36 +1143,31 @@ func createMetricDefinitionsWithDefaultRetention(ctx context.Context, s *metric.
 
 // WritePingRecord 将 ping 记录写入 metric store
 func WritePingRecord(ctx context.Context, rec models.PingRecord) error {
-	if EntityWritesBlocked(rec.Client) || PingTaskWritesBlocked(rec.TaskId) {
-		return ErrMetricWriteBlocked
-	}
+	return WriteAssignedPingRecord(ctx, rec, "", nil)
+}
+
+func writePingRecord(ctx context.Context, rec models.PingRecord, assignmentID string, validate func(models.PingRecord) error) error {
 	if err := storeOperations.AcquireShared(ctx); err != nil {
 		return fmt.Errorf("wait for metric store operation before writing ping record: %w", err)
 	}
 	defer storeOperations.ReleaseShared()
-	if EntityWritesBlocked(rec.Client) || PingTaskWritesBlocked(rec.TaskId) {
-		return ErrMetricWriteBlocked
+	if err := validatePingWrite(rec, validate); err != nil {
+		return err
 	}
 	s := GetStore()
 	if s == nil {
 		return fmt.Errorf("metric store not enabled")
 	}
 
-	ts := rec.Time
-	entityID := rec.Client
-	tags := map[string]string{
-		"task_id": fmt.Sprintf("%d", rec.TaskId),
+	latency := pingLatencyPoint(rec)
+	if t := s.Telemetry(); t != nil && s.Driver() == metric.DriverSQLite {
+		results, err := t.AcceptPingGroup(ctx, []metric.TelemetryPing{{Point: latency, AssignmentID: assignmentID}}, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		return results[0].Err
 	}
-
-	points := []metric.Point{
-		{
-			MetricName: MetricPingLatency,
-			EntityID:   entityID,
-			Timestamp:  ts,
-			Value:      float64(rec.Value),
-			Tags:       tags,
-		},
-	}
+	points := []metric.Point{latency}
 	if s.Driver() != metric.DriverSQLite {
 		loss := 0.0
 		if rec.Value < 0 {
@@ -1150,10 +1175,10 @@ func WritePingRecord(ctx context.Context, rec models.PingRecord) error {
 		}
 		points = append(points, metric.Point{
 			MetricName: MetricPingLoss,
-			EntityID:   entityID,
-			Timestamp:  ts,
+			EntityID:   latency.EntityID,
+			Timestamp:  latency.Timestamp,
 			Value:      loss,
-			Tags:       tags,
+			Tags:       latency.Tags,
 		})
 	}
 

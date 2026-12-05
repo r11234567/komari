@@ -40,6 +40,9 @@ func (t *Telemetry) EnsureSchedule(ctx context.Context, tasks []ScheduleTask) er
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "DELETE FROM "+t.table("schedule")+" WHERE task IN ('summary','traffic')"); err != nil {
+		return err
+	}
 	if t.scalar {
 		// Scalar aging is owned by tiers; there are no compressed statistics
 		// to rewrite. Retire persisted v7 jobs before dispatching the queue.
@@ -48,7 +51,7 @@ func (t *Telemetry) EnsureSchedule(ctx context.Context, tasks []ScheduleTask) er
 		}
 	}
 	for _, task := range tasks {
-		if task.Name == "" || len(task.Name) > 64 {
+		if task.Name == "" || len(task.Name) > 64 || task.Name == "summary" || task.Name == "traffic" {
 			return ErrInvalidArgument
 		}
 		q := "INSERT INTO " + t.table("schedule") + " (task,due,attempts,scan_after,owner,expires,last_error) VALUES (?,?,0,'','',0,'')"
@@ -64,7 +67,7 @@ func (t *Telemetry) EnsureSchedule(ctx context.Context, tasks []ScheduleTask) er
 	return tx.Commit()
 }
 
-// An input notification may shorten an idle wait, never a failure backoff or
+// A maintenance dependency may shorten an idle wait, never a failure backoff or
 // an active lease. Failure deadlines survive process restart and config reload.
 func (t *Telemetry) ExpediteSchedule(ctx context.Context, names []string, at time.Time) error {
 	for _, name := range names {
@@ -95,10 +98,15 @@ func (t *Telemetry) DispatchSchedule(ctx context.Context, now time.Time, run fun
 	default:
 		return task, out, false, ErrTelemetryBackpressure
 	}
-	if err := t.claimWork(ctx, "maintenance"); err != nil {
+	dueWhere := " WHERE due<=? AND expires<=? ORDER BY due,task LIMIT 1"
+	var pending int
+	err := t.s.reader().QueryRowContext(ctx, t.bind("SELECT 1 FROM "+t.table("schedule")+dueWhere), now.UnixNano(), now.UnixNano()).Scan(&pending)
+	if errors.Is(err, sql.ErrNoRows) {
+		return task, out, false, nil
+	}
+	if err != nil {
 		return task, out, false, err
 	}
-	defer t.releaseWork("maintenance")
 	release, err := t.acquire(ctx)
 	if err != nil {
 		return task, out, false, err
@@ -109,13 +117,18 @@ func (t *Telemetry) DispatchSchedule(ctx context.Context, now time.Time, run fun
 		return task, out, false, err
 	}
 	var due int64
-	err = tx.QueryRowContext(ctx, t.bind("SELECT task,due,attempts,scan_after FROM "+t.table("schedule")+" WHERE due<=? AND expires<=? ORDER BY due,task LIMIT 1"), now.UnixNano(), now.UnixNano()).Scan(&task.Name, &due, &task.Attempts, &task.Cursor)
+	err = tx.QueryRowContext(ctx, t.bind("SELECT task,due,attempts,scan_after FROM "+t.table("schedule")+dueWhere), now.UnixNano(), now.UnixNano()).Scan(&task.Name, &due, &task.Attempts, &task.Cursor)
 	if err != nil {
 		tx.Rollback()
 		release()
 		if errors.Is(err, sql.ErrNoRows) {
 			return task, out, false, nil
 		}
+		return task, out, false, err
+	}
+	if err = t.claimWorkTx(ctx, tx, "maintenance"); err != nil {
+		tx.Rollback()
+		release()
 		return task, out, false, err
 	}
 	task.Due = time.Unix(0, due).UTC()
@@ -130,6 +143,12 @@ func (t *Telemetry) DispatchSchedule(ctx context.Context, now time.Time, run fun
 	if err != nil {
 		return task, out, false, err
 	}
+	releaseLease := true
+	defer func() {
+		if releaseLease {
+			t.releaseWork("maintenance")
+		}
+	}()
 	out, workErr := run(ctx, task)
 	finished := time.Now().UTC()
 	delay := out.Delay
@@ -141,13 +160,7 @@ func (t *Telemetry) DispatchSchedule(ctx context.Context, now time.Time, run fun
 	if workErr != nil {
 		out.Cursor = task.Cursor
 		attempts = min(task.Attempts+1, 1000)
-		if task.Name == "traffic" && (errors.Is(workErr, context.DeadlineExceeded) || errors.Is(workErr, ErrTelemetryBackpressure)) {
-			// Traffic accounting is foreground-visible. Bound retries after a
-			// transient stall without bypassing the durable schedule deadline.
-			delay = (2 * time.Second) << min(attempts-1, 3)
-		} else {
-			delay = telemetryRetryDelay(attempts)
-		}
+		delay = telemetryRetryDelay(attempts)
 		message = workErr.Error()
 		if len(message) > 512 {
 			message = message[:512]
@@ -157,16 +170,32 @@ func (t *Telemetry) DispatchSchedule(ctx context.Context, now time.Time, run fun
 	// transaction is independent of the cancelled data operation.
 	finishCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	r, finishErr := t.s.db.ExecContext(finishCtx, t.bind("UPDATE "+t.table("schedule")+" SET due=?,attempts=?,scan_after=?,owner='',expires=0,last_error=? WHERE task=? AND owner=?"), finished.Add(delay).UnixNano(), attempts, out.Cursor, message, task.Name, task.token)
-	if finishErr == nil {
-		n, e := r.RowsAffected()
-		if e != nil {
-			finishErr = e
-		} else if n != 1 {
-			finishErr = fmt.Errorf("telemetry scheduled task lease lost: %s", task.Name)
-		}
-	}
+	finishErr := t.finishSchedule(finishCtx, task, finished.Add(delay), attempts, out.Cursor, message)
+	releaseLease = finishErr != nil
 	return task, out, true, errors.Join(workErr, finishErr)
+}
+
+func (t *Telemetry) finishSchedule(ctx context.Context, task ScheduleTask, due time.Time, attempts int, cursor, message string) error {
+	tx, err := t.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	r, err := tx.ExecContext(ctx, t.bind("UPDATE "+t.table("schedule")+" SET due=?,attempts=?,scan_after=?,owner='',expires=0,last_error=? WHERE task=? AND owner=?"), due.UnixNano(), attempts, cursor, message, task.Name, task.token)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("telemetry scheduled task lease lost: %s", task.Name)
+	}
+	if _, err = tx.ExecContext(ctx, t.bind("DELETE FROM "+t.table("work")+" WHERE task=? AND owner=?"), "maintenance", t.owner); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (t *Telemetry) ScheduleDelay(ctx context.Context, now time.Time) (time.Duration, error) {
@@ -181,13 +210,14 @@ func (t *Telemetry) ScheduleDelay(ctx context.Context, now time.Time) (time.Dura
 	return max(200*time.Millisecond, time.Unix(0, next.Int64).Sub(now)), nil
 }
 
-// Changes is a coalesced hint. It is safe to lose hints: acceptance and all
-// work progress are durable, and the scheduler rechecks indexed cursors.
-func (t *Telemetry) Changes() <-chan struct{} { return t.changed }
+// Changes and TrafficChanges are coalesced post-commit hints. Workers also
+// check durable progress to recover after restart or a missed hint.
+func (t *Telemetry) Changes() <-chan struct{}        { return t.changed }
+func (t *Telemetry) TrafficChanges() <-chan struct{} { return t.trafficChanged }
 
-func (t *Telemetry) notify() {
+func telemetryNotify(ch chan struct{}) {
 	select {
-	case t.changed <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
 }

@@ -237,10 +237,21 @@ func SavePingRecord(record models.PingRecord) error {
 
 // SavePingRecordContext preserves request cancellation for typed transports.
 func SavePingRecordContext(ctx context.Context, record models.PingRecord) error {
+	return SaveAssignedPingRecord(ctx, record, "")
+}
+
+func SaveAssignedPingRecord(ctx context.Context, record models.PingRecord, assignmentID string) error {
+	if err := validatePingAssignment(record); err != nil {
+		return err
+	}
+	return metricstore.WriteAssignedPingRecord(ctx, record, assignmentID, validatePingAssignment)
+}
+
+func validatePingAssignment(record models.PingRecord) error {
 	if !utils.IsPingTaskAssigned(record.TaskId, record.Client) {
 		return fmt.Errorf("ping task %d is not assigned to client %s", record.TaskId, record.Client)
 	}
-	return metricstore.WritePingRecord(ctx, record)
+	return nil
 }
 
 func DeletePingRecords(id []uint) error {
