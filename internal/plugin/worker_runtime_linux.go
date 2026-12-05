@@ -30,6 +30,8 @@ type workerLoadRequest struct {
 	AgentJobs   bool
 }
 
+const workerDataLimit = 512 << 20
+
 type workerFunctionCall struct {
 	Name string
 	Args []any
@@ -333,6 +335,9 @@ func restrictPluginWorker() error {
 		unix.RLIMIT_NOFILE: 256,
 		unix.RLIMIT_CORE:   0,
 		unix.RLIMIT_FSIZE:  128 << 20,
+		// Limit the writable data mappings Go uses for its heap while allowing
+		// it to reserve the virtual address space required by the runtime.
+		unix.RLIMIT_DATA: workerDataLimit,
 	} {
 		var limit unix.Rlimit
 		if err := unix.Getrlimit(kind, &limit); err != nil {

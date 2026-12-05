@@ -24,6 +24,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
+	"golang.org/x/sys/unix"
 )
 
 const workerIsolationTestFlag = "-komari-worker-isolation-fixture"
@@ -152,6 +153,9 @@ func TestSandboxWorkerProcess(t *testing.T) {
 }
 
 func runSandboxWorkerFixture(input io.ReadCloser, output io.WriteCloser) error {
+	if err := restrictPluginWorker(); err != nil {
+		return err
+	}
 	callbacks := &workerCallbacks{}
 	peer := startWorkerControl(context.Background(), input, output, func(ctx context.Context, peer *workerControl, method string, params json.RawMessage) (any, error) {
 		if method == workerInvokeMethod {
@@ -262,6 +266,21 @@ func loadSandboxSMTP(peer *workerControl, callbacks *workerCallbacks) error {
 }
 
 func checkSandboxWorkerFixture(request sandboxTestRequest) error {
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_DATA, &limit); err != nil {
+		return fmt.Errorf("read sandbox data limit: %w", err)
+	}
+	if limit.Cur > workerDataLimit || limit.Max > workerDataLimit {
+		return fmt.Errorf("sandbox data limit was not applied: %+v", limit)
+	}
+	mapped, err := unix.Mmap(-1, 0, workerDataLimit, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err == nil {
+		_ = unix.Munmap(mapped)
+		return errors.New("sandbox allowed an oversized writable mapping")
+	}
+	if !errors.Is(err, unix.ENOMEM) {
+		return fmt.Errorf("check sandbox data limit: %w", err)
+	}
 	if os.Getuid() != 65534 || os.Getgid() != 65534 {
 		return errors.New("worker used the panel UID or GID")
 	}

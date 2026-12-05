@@ -84,6 +84,11 @@ directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
 including non-Linux systems, plugin startup fails and Plugin Management
 shows the error. The rest of the panel can still start.
 
+Each Worker uses a Linux data segment limit of at most 512 MiB for its
+writable data mappings, a Go memory target of 192 MiB, and a Go thread
+limit of 32. The Worker exits when its measured Go memory exceeds
+320 MiB. The data segment limit does not bound total RSS or disk use.
+
 Containers need a sandbox configuration that permits the nested namespaces
 and mounts. Docker's default seccomp profile blocks the namespace creation
 required by Bubblewrap. A host AppArmor profile may also restrict user
