@@ -99,8 +99,10 @@ func testPostQuantumAgentBinaryReenrollAndReport(t *testing.T, sameOrigin bool) 
 
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
+	// Keep the first report independent of public IP discovery services.
 	options := []string{"--credentials-file", credentialPath, "--privileged-state-file", statePath,
-		"--runtime-state-file", filepath.Join(dir, "runtime.json"), "--replay-state-file", filepath.Join(dir, "replay.json")}
+		"--runtime-state-file", filepath.Join(dir, "runtime.json"), "--replay-state-file", filepath.Join(dir, "replay.json"),
+		"--custom-ipv4", "192.0.2.1", "--custom-ipv6", "2001:db8::1"}
 	newCommand := func(args ...string) *exec.Cmd {
 		command := exec.CommandContext(ctx, binary, append(append([]string(nil), options...), args...)...)
 		command.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir, "XDG_CONFIG_HOME="+dir, agenttransport.RootFileEnv+"=")
