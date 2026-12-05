@@ -18,13 +18,13 @@ Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.m
 
 1. 更新主控、Agent、Host 和 Rescue。用 Agent 实际访问的 HTTPS 地址打开 `/bind`，重新认证后复制 **SHA-256 指纹**。初次绑定会记住这个 HTTPS 地址。保持外层原有证书、端口和反代路由。已有传统节点的部署首次升级时会保留兼容，新部署默认关闭兼容。
 2. 新节点使用安装器的指纹提示，或执行 `komari-agent login --endpoint https://panel.example.com` 并粘贴指纹。自动化可加 `--panel-fingerprint "$PANEL_SHA256"`。Agent 经 HTTPS 读取公钥、逐字节比对指纹并把验证后的公钥写入凭据。按原方式在网页批准设备验证码。
-3. 已登记、受 Host 管理的 Linux 节点，在节点上运行以下命令，粘贴指纹并在网页批准原节点。Host 从现有安装获取 UUID、HTTPS 地址和服务账号，保留普通配置与历史，并在凭据获批后协调 Agent 和 Rescue 切换，恢复两项服务各自原来的启停状态。旧专用端口迁移时加 `--endpoint https://panel.example.com`。已有 Cloudflare Access 的同地址迁移沿用原服务令牌。
+3. 已登记、受 Host 管理的 Linux 节点，在节点上运行以下命令，粘贴指纹并在网页批准原节点。Agent 自动找到本机安装并委托 Host 操作。Host 沿用原 UUID、HTTPS 地址和服务账号，协调更新 Agent 凭据及 root 保护的信任记录，恢复 Agent 和 Rescue 各自原来的启停状态。普通软件升级保留现有身份，只有从传统身份切换时才需重新认证。旧专用端口迁移时加 `--endpoint https://panel.example.com`。已有 Cloudflare Access 的同地址迁移沿用原服务令牌。
 
    ```sh
-   sudo komari-host migrate-pq --manifest /etc/komari/services/komari-agent.json
+   sudo komari-agent reauth --post-quantum
    ```
 
-4. 迁移中断时重跑同一命令。若旧版本已完成 ML-DSA-65 登记但日志显示 `enrollment identity differs from protected host trust`，同一命令在核验指纹后可补齐 Host 信任。重新启用 Rescue 时，在面板重新确认需要的配置。已安装且原本有本地授权的 Rescue 可复用，等 Agent 回执和 Rescue 心跳后核对生效。若旧审批显示过期，刷新后重新确认当前修订。涉及新增本机权限的操作仍按面板提示完成 PAM 授权。
+4. 迁移中断时重跑同一命令。自定义安装如果没有创建全局命令，请使用该服务实际安装的 Agent 路径。若旧版本已完成 ML-DSA-65 登记但日志显示 `enrollment identity differs from protected host trust`，同一命令在核验指纹后可补齐 Host 信任。重新启用 Rescue 时，在面板重新确认需要的配置。已安装且原本有本地授权的 Rescue 可复用，等 Agent 回执和 Rescue 心跳后核对生效。若旧审批显示过期，刷新后重新确认当前修订。涉及新增本机权限的操作仍按面板提示完成 PAM 授权。
 5. 无 Host 的节点先停止 Agent，再以原服务账号及原配置路径执行 `komari-agent reauth --post-quantum`，批准后启动。只有旧静态令牌的节点用 `login`，在审批页选择原节点。
 6. 逐节点验证上报、续期、终端、文件双向传输和 Rescue 心跳。全部需要保留的节点迁移后，在 **设置 → 网络接入 → 兼容传统 Agent** 关闭兼容，再验证一次。已使用指纹的 Agent 可验证签名轮换链，受 Host 管理的 Linux 节点由 root 定时任务独立核验轮换。
 
@@ -72,7 +72,7 @@ Cloudflare 橙云部署沿用 [Agent gRPC 配置](guides/deployment/cloudflare.m
    KOMARI_AGENT_PQ_ALLOW_LEGACY=1
    ```
 
-4. 发布团队保留现有 Ed25519 发布密钥及其 `*.release.json` 签名，独立生成 ML-DSA-65 发布签名密钥。发布和 Snapshot 工作流从 `KOMARI_RELEASE_PQ_SIGNING_KEY` secret 读取 Go ML-DSA-65 私钥种子的 Base64，从 `KOMARI_RELEASE_PQ_SIGNING_KEY_ID` 和 `KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON` 读取公开参数。三项齐备时为同一二进制生成额外的 `*.release.pq.json`，并上传通过 preflight 核验的 `release-signing-key-pq.json`。传统节点继续读取 Ed25519 清单。后量子节点只读取相同版本的 ML-DSA-65 清单。通过独立渠道分发发布公钥文件，在后量子安装或更新时通过 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 指定。安装脚本要求启用 ML-DSA-65 的 OpenSSL 3.5 或更高版本，已经迁移的 Host 使用 Go 内置验证器下载 Rescue。
+4. 发布团队保留现有 Ed25519 发布密钥及其 `*.release.json` 签名，独立生成 ML-DSA-65 发布签名密钥。发布和 Snapshot 工作流从 `KOMARI_RELEASE_PQ_SIGNING_KEY` secret 读取 Go ML-DSA-65 私钥种子的 Base64，从 `KOMARI_RELEASE_PQ_SIGNING_KEY_ID` 和 `KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON` 读取公开参数。三项齐备时为同一二进制生成额外的 `*.release.pq.json`，并上传通过 preflight 核验的 `release-signing-key-pq.json`。安装器的验签规则见上面的同源安装说明。自定义发布者通过独立渠道分发公钥，并使用 `KOMARI_RELEASE_PQ_PUBLIC_FILE` 指定。Host 下载 Rescue 时使用内置验证器和本地已钉扎的发布公钥。
 
 证书续期时，在原 CA 下签发后替换服务端证书和私钥。主控在新握手时检查更新，最多每 5 秒读取一次。证书和私钥分批替换或文件暂时无效时继续使用上一个有效证书，并记录告警。已有 HTTP/2 连接继续运行。容器应挂载目录，使原子替换后的文件对进程可见。
 
