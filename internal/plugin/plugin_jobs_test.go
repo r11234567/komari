@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,6 +207,36 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 
 	require.NoError(t, SetEnabled(staged.Short, false, false))
 	require.ErrorIs(t, inst.ctx.Err(), context.Canceled)
+}
+
+func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	stage := func(version string) PackageInstallResult {
+		t.Helper()
+		pkg, err := InstallOrStageZip(writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"Draft","short":"job-draft","version":"` + version + `","apiVersion":2,"agentTasks":["cpuSteal.sample"]}`,
+			defaultEntry: `function load() {}`,
+		}), "fixture", "", "", "test")
+		require.NoError(t, err)
+		return pkg
+	}
+	first := stage("1")
+	approve := func(PackageReview) error { return nil }
+	require.NoError(t, DecidePackage(first.Short, first.Digest, "", "activate", "test", approve))
+	require.NoError(t, SetPluginJobTargets(first.Short, first.Digest, []string{"node-a"}, 0, func() error { return nil }))
+	next := stage("2")
+	require.NoError(t, DecidePackage(next.Short, next.Digest, first.Digest, "activate", "test", approve))
+	digest, active, revision, err := PluginJobTargets(next.Short)
+	require.NoError(t, err)
+	require.Equal(t, next.Digest, digest)
+	require.Empty(t, active)
+	require.Empty(t, PluginJobTargetDraft(next.Short, first.Digest))
+	require.Equal(t, []string{"node-a"}, PluginJobTargetDraft(next.Short, digest))
+	decline := errors.New("missing 2FA")
+	require.ErrorIs(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return decline }), decline)
+	require.NoError(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return nil }))
+	require.Empty(t, PluginJobTargetDraft(next.Short, digest))
 }
 
 func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {

@@ -58,7 +58,7 @@ Agent 以 Linux root 服务运行以读取安装信任和本机审批。所有�
 }
 ```
 
-原版 `ipqa-alert-report` 0.2.6 和 V2 的 `ipqa.readArchive` 使用 `/etc/komari/services/<agent-service>.ipqa-export/`。授权时选 `ipqa.readArchive`。导出目录由 root 拥有，权限为 `0700`。导出 `alerts.log` 以及 `v4/` 和 `v6/` 下名为 `YYYY-MM-DD_HHMMSS.json` 的归档。每个文件须为 root 拥有的 `0600` 普通文件，并以同目录原子替换发布。日志示例为 `2026-12-03 08:05:00|ipv4|IPQA alert`，时间列使用节点 Agent 配置的时区。具体格式和大小限制见[归档导出](../development/plugin-agent-jobs.md#ipqa-archive-export)。
+原版 `ipqa-alert-report` 0.2.6 和 V2 的 `ipqa.readArchive` 使用 `/etc/komari/services/<agent-service>.ipqa-export/`。在节点通过 `komari-host sync-ipqa-export --manifest <安装清单> --source <IPQA 数据目录>` 生成导出，可按 Agent 沙箱文档配置 systemd 定时同步。授权时选 `ipqa.readArchive`。导出目录由 root 拥有，权限为 `0700`，日志和归档文件权限为 `0600`。日志示例为 `2026-12-03 08:05:00|ipv4|IPQA alert`，时间列使用节点 Agent 配置的时区。具体格式和大小限制见[归档导出](../development/plugin-agent-jobs.md#ipqa-archive-export)。
 
 ## 解锁检测
 
