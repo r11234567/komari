@@ -15,8 +15,8 @@ import (
 // ErrTelemetryMetadataUnavailable indicates the metadata ledger database has not been configured.
 var ErrTelemetryMetadataUnavailable = errors.New("telemetry metadata unavailable")
 
-// TelemetryPublicSeries returns sum-aggregated traffic deltas aligned to UTC
-// buckets contained within [start, end] for public:queryMetrics compatibility.
+// TelemetryPublicSeries returns sum-aggregated traffic deltas across the minute,
+// hourly, and daily ledger tiers within [start, end] for public:queryMetrics.
 func TelemetryPublicSeries(ctx context.Context, clientIDs []string, start, end time.Time, interval time.Duration) (map[string][]HourlyUsage, time.Duration, error) {
 	db := telemetryMetadata.Load()
 	if db == nil {
@@ -69,7 +69,9 @@ func telemetryPublicSeries(ctx context.Context, db *gorm.DB, clientIDs []string,
 
 	err := WithTelemetryReadSnapshot(ctx, db, func(tx *gorm.DB) error {
 		states := make(map[string]models.TelemetryTrafficState, len(unique))
-		useMinutes := interval < time.Hour && endUTC.Sub(startUTC) <= telemetryMinuteRetention
+		span := endUTC.Sub(startUTC)
+		useMinutes := interval < time.Hour && span <= telemetryMinuteRetention
+		hourlyCovered := span <= TelemetryHourlyRetentionDays*24*time.Hour
 		for offset := 0; offset < len(unique); offset += telemetryClientBatch {
 			ids := unique[offset:min(offset+telemetryClientBatch, len(unique))]
 			var batch []models.TelemetryTrafficState
@@ -86,30 +88,23 @@ func telemetryPublicSeries(ctx context.Context, db *gorm.DB, clientIDs []string,
 						useMinutes = false
 					}
 				}
+				if hourlyCovered && state.HourlyPrunedThrough > startUTC.UnixNano() {
+					hourlyCovered = false
+				}
 			}
-		}
-		if len(states) == 0 {
-			return nil
 		}
 
-		if useMinutes {
+		if len(states) > 0 && useMinutes {
 			effectiveInterval = ((interval + time.Minute - 1) / time.Minute) * time.Minute
 			firstBucket := startUTC.Truncate(time.Minute)
-			if firstBucket.Before(startUTC) {
-				firstBucket = firstBucket.Add(time.Minute)
-			}
 			firstNs := firstBucket.UnixNano()
+			endNs := endUTC.UnixNano()
 			intervalNs := int64(effectiveInterval)
-			fullBuckets := endUTC.Sub(firstBucket) / effectiveInterval
-			if fullBuckets <= 0 {
-				return nil
-			}
-			lastEndNs := firstBucket.Add(fullBuckets * effectiveInterval).UnixNano()
 
 			for offset := 0; offset < len(unique); offset += telemetryClientBatch {
 				ids := unique[offset:min(offset+telemetryClientBatch, len(unique))]
 				var rows []models.TelemetryTrafficMinute
-				if err := tx.Where("client IN ? AND start >= ? AND start < ?", ids, firstNs, lastEndNs).
+				if err := tx.Where("client IN ? AND start >= ? AND start < ?", ids, firstNs, endNs).
 					Order("client, start").Limit(telemetryMaxResultGroups + 1).Find(&rows).Error; err != nil {
 					return err
 				}
@@ -118,7 +113,7 @@ func telemetryPublicSeries(ctx context.Context, db *gorm.DB, clientIDs []string,
 				}
 				for _, row := range rows {
 					bucket := ((row.Start-firstNs)/intervalNs)*intervalNs + firstNs
-					if bucket < firstNs || bucket+intervalNs > lastEndNs {
+					if bucket < firstNs || bucket >= endNs {
 						continue
 					}
 					if err := emit(row.Client, bucket, Usage{Up: row.UpBytes, Down: row.DownBytes}); err != nil {
@@ -129,45 +124,83 @@ func telemetryPublicSeries(ctx context.Context, db *gorm.DB, clientIDs []string,
 			return nil
 		}
 
-		if interval < time.Hour {
-			effectiveInterval = time.Hour
-		} else {
-			effectiveInterval = ((interval + time.Hour - 1) / time.Hour) * time.Hour
-		}
-		firstBucket := startUTC.Truncate(time.Hour)
-		if firstBucket.Before(startUTC) {
-			firstBucket = firstBucket.Add(time.Hour)
-		}
-		firstNs := firstBucket.UnixNano()
-		intervalNs := int64(effectiveInterval)
-		fullBuckets := endUTC.Sub(firstBucket) / effectiveInterval
-		if fullBuckets <= 0 {
+		if len(states) > 0 && hourlyCovered {
+			if interval < time.Hour {
+				effectiveInterval = time.Hour
+			} else {
+				effectiveInterval = ((interval + time.Hour - 1) / time.Hour) * time.Hour
+			}
+			firstBucket := startUTC.Truncate(time.Hour)
+			firstNs := firstBucket.UnixNano()
+			endNs := endUTC.UnixNano()
+			intervalNs := int64(effectiveInterval)
+
+			for offset := 0; offset < len(unique); offset += telemetryClientBatch {
+				ids := unique[offset:min(offset+telemetryClientBatch, len(unique))]
+				var rows []models.TelemetryTrafficSlice
+				if err := tx.Where("client IN ? AND start < ? AND end > ?", ids, endNs, firstNs).
+					Order("client, start").Limit(telemetryMaxResultGroups + 1).Find(&rows).Error; err != nil {
+					return err
+				}
+				if len(rows) > telemetryMaxResultGroups {
+					return metric.ErrTelemetryBackpressure
+				}
+				for _, row := range rows {
+					state, hasState := states[row.Client]
+					if !hasState {
+						continue
+					}
+					effectiveStart := max(row.Start, firstNs)
+					bucket := ((effectiveStart-firstNs)/intervalNs)*intervalNs + firstNs
+					if bucket < firstNs || bucket >= endNs {
+						continue
+					}
+					if state.HourlyPrunedThrough > bucket {
+						continue
+					}
+					if err := emit(row.Client, bucket, Usage{Up: row.UpBytes, Down: row.DownBytes}); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		}
-		lastEndNs := firstBucket.Add(fullBuckets * effectiveInterval).UnixNano()
+
+		const dailyUnit = 24 * time.Hour
+		if interval <= dailyUnit {
+			effectiveInterval = dailyUnit
+		} else {
+			effectiveInterval = ((interval + dailyUnit - 1) / dailyUnit) * dailyUnit
+		}
+		if !tx.Migrator().HasTable(&models.TrafficDailyLedger{}) {
+			return nil
+		}
+		startDay := BeijingDay(startUTC)
+		endDay := BeijingDay(endUTC)
+		startKey := startDay.Format(time.DateOnly)
+		endKey := endDay.Format(time.DateOnly)
+		intervalNs := int64(effectiveInterval)
 
 		for offset := 0; offset < len(unique); offset += telemetryClientBatch {
 			ids := unique[offset:min(offset+telemetryClientBatch, len(unique))]
-			var rows []models.TelemetryTrafficSlice
-			if err := tx.Where("client IN ? AND start >= ? AND end <= ?", ids, firstNs, lastEndNs).
-				Order("client, start").Limit(telemetryMaxResultGroups + 1).Find(&rows).Error; err != nil {
+			var rows []models.TrafficDailyLedger
+			if err := tx.Where("client IN ? AND day >= ? AND day <= ?", ids, startKey, endKey).
+				Order("client, day").Limit(telemetryMaxResultGroups + 1).Find(&rows).Error; err != nil {
 				return err
 			}
 			if len(rows) > telemetryMaxResultGroups {
 				return metric.ErrTelemetryBackpressure
 			}
 			for _, row := range rows {
-				state, hasState := states[row.Client]
-				if !hasState {
+				dayTime, parseErr := time.ParseInLocation(time.DateOnly, row.Day, BeijingLocation)
+				if parseErr != nil {
 					continue
 				}
-				bucket := ((row.Start-firstNs)/intervalNs)*intervalNs + firstNs
-				if bucket < firstNs || bucket+intervalNs > lastEndNs {
+				dayOffset := int64(dayTime.Sub(startDay))
+				if dayOffset < 0 {
 					continue
 				}
-				if state.HourlyPrunedThrough > bucket {
-					continue
-				}
+				bucket := startDay.Add(time.Duration((dayOffset / intervalNs) * intervalNs)).UTC().UnixNano()
 				if err := emit(row.Client, bucket, Usage{Up: row.UpBytes, Down: row.DownBytes}); err != nil {
 					return err
 				}

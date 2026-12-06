@@ -163,7 +163,7 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 	for _, def := range defs {
 		retentionDays := def.RetentionDays
 		if telemetryEnabled && (def.Name == metricstore.MetricTrafficUp || def.Name == metricstore.MetricTrafficDown) {
-			retentionDays = maxInt(retentionDays, trafficledger.TelemetryHourlyRetentionDays)
+			retentionDays = maxInt(retentionDays, trafficledger.TelemetryDailyRetentionDays)
 		}
 		out = append(out, metricDefinitionResponse{
 			Name:          def.Name,
@@ -304,7 +304,7 @@ func queryPublicMetricSeries(ctx context.Context, store *metric.Store, params pu
 				}
 			}
 			if ledgerErr == nil {
-				retentionDays := maxInt(def.RetentionDays, trafficledger.TelemetryHourlyRetentionDays)
+				retentionDays := maxInt(def.RetentionDays, trafficledger.TelemetryDailyRetentionDays)
 				for _, entityID := range entityIDs {
 					rows := cached.buckets[entityID]
 					points := make([]publicMetricPoint, 0, len(rows))
@@ -324,26 +324,30 @@ func queryPublicMetricSeries(ctx context.Context, store *metric.Store, params pu
 						})
 					}
 					covStart, covEnd := start, end
+					entry := publicMetricSeries{
+						Coverage:                 "complete",
+						RequestedIntervalSeconds: cached.interval.Seconds(),
+						MetricKey:                metricKey,
+						EntityID:                 entityID,
+						Type:                     string(def.Type),
+						Unit:                     def.Unit,
+						RetentionDays:            retentionDays,
+						Downsampled:              true,
+						DownsampleAlgorithm:      string(metric.AggSum),
+						FillEmpty:                metricFillEmpty,
+						MaxPoints:                maxPoints,
+						IntervalSeconds:          cached.interval.Seconds(),
+						CoverageStart:            &covStart,
+						CoverageEnd:              &covEnd,
+						Count:                    len(points),
+						Points:                   points,
+					}
+					if metricFillEmpty {
+						entry = adaptiveFillPublicMetricSeries(entry, covStart, covEnd)
+					}
 					plans = append(plans, publicMetricBatchPlan{
-						metricKey: metricKey,
-						ledgerSeries: []publicMetricSeries{{
-							Coverage:                 "complete",
-							RequestedIntervalSeconds: cached.interval.Seconds(),
-							MetricKey:                metricKey,
-							EntityID:                 entityID,
-							Type:                     string(def.Type),
-							Unit:                     def.Unit,
-							RetentionDays:            retentionDays,
-							Downsampled:              true,
-							DownsampleAlgorithm:      string(metric.AggSum),
-							FillEmpty:                metricFillEmpty,
-							MaxPoints:                maxPoints,
-							IntervalSeconds:          cached.interval.Seconds(),
-							CoverageStart:            &covStart,
-							CoverageEnd:              &covEnd,
-							Count:                    len(points),
-							Points:                   points,
-						}},
+						metricKey:    metricKey,
+						ledgerSeries: []publicMetricSeries{entry},
 					})
 				}
 				continue

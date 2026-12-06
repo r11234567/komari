@@ -584,8 +584,8 @@ func TestPublicMetricsProjectsTrafficLedgerSeries(t *testing.T) {
 		t.Fatalf("series len = %d, want 2", len(series))
 	}
 	for _, item := range series {
-		if item.RetentionDays < trafficledger.TelemetryHourlyRetentionDays {
-			t.Fatalf("%s retention_days = %d, want >= %d", item.MetricKey, item.RetentionDays, trafficledger.TelemetryHourlyRetentionDays)
+		if item.RetentionDays < trafficledger.TelemetryDailyRetentionDays {
+			t.Fatalf("%s retention_days = %d, want >= %d", item.MetricKey, item.RetentionDays, trafficledger.TelemetryDailyRetentionDays)
 		}
 		if len(item.Points) != 1 || item.Points[0].Value == nil {
 			t.Fatalf("%s points = %#v, want 1 non-nil point", item.MetricKey, item.Points)
@@ -597,5 +597,23 @@ func TestPublicMetricsProjectsTrafficLedgerSeries(t *testing.T) {
 		if *item.Points[0].Value != want {
 			t.Fatalf("%s point value = %v, want %v", item.MetricKey, *item.Points[0].Value, want)
 		}
+	}
+
+	fillEmpty := true
+	filledParams := publicMetricQueryParams{
+		Downsample:  &downsample,
+		Aggregation: "sum",
+		FillEmpty:   &fillEmpty,
+		MaxPoints:   48,
+	}
+	filledSeries, rpcErr := queryPublicMetricSeries(ctx, s, filledParams, []string{metricstore.MetricTrafficUp}, []string{"node-a"}, start, start.Add(4*time.Hour), start.Add(4*time.Hour))
+	if rpcErr != nil {
+		t.Fatalf("queryPublicMetricSeries(fill_empty=true) failed: %v", rpcErr)
+	}
+	if len(filledSeries) != 1 || filledSeries[0].Count != len(filledSeries[0].Points) || len(filledSeries[0].Points) < 2 {
+		t.Fatalf("filled series = %#v, want >= 2 points with trailing null gap", filledSeries)
+	}
+	if last := filledSeries[0].Points[len(filledSeries[0].Points)-1]; last.Value != nil {
+		t.Fatalf("expected trailing null gap point when fill_empty=true, got %#v", last)
 	}
 }

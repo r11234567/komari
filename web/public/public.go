@@ -411,6 +411,7 @@ var (
 	legacyFlagImages     map[string]string
 	legacyLogoImages     map[string]string
 	legacyRootImages     map[string]string
+	legacyDistRootImages map[string]string
 )
 
 var legacyLogoAliases = map[string]string{
@@ -436,7 +437,17 @@ func initLegacyThemeImageIndex() {
 		legacyFlagImages = make(map[string]string)
 		legacyLogoImages = make(map[string]string)
 		legacyRootImages = make(map[string]string)
-		assetsRoot := path.Join(defaultThemeBundle, DistDir, "assets")
+		legacyDistRootImages = make(map[string]string)
+		distRoot := path.Join(defaultThemeBundle, DistDir)
+		if entries, err := fs.ReadDir(PublicFS, distRoot); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !isAllowedLegacyImageExt(entry.Name()) {
+					continue
+				}
+				legacyDistRootImages[strings.ToLower(entry.Name())] = path.Join(DistDir, entry.Name())
+			}
+		}
+		assetsRoot := path.Join(distRoot, "assets")
 		_ = fs.WalkDir(PublicFS, assetsRoot, func(entryPath string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil || entry.IsDir() {
 				return nil
@@ -471,17 +482,17 @@ func legacyThemeImagePath(relativePath string) string {
 	if !isAllowedLegacyImageExt(name) {
 		return ""
 	}
+	lowerName := strings.ToLower(name)
+	if canonical, ok := legacyLogoAliases[lowerName]; ok {
+		lowerName = canonical
+	}
 	switch dir {
 	case "dist/assets/flags/":
-		if len(name) != len("AA.svg") || !strings.EqualFold(path.Ext(name), ".svg") {
+		if !strings.EqualFold(path.Ext(name), ".svg") {
 			return ""
 		}
 		return legacyFlagImages[strings.ToUpper(name)]
 	case "dist/assets/", "dist/assets/logo/":
-		lowerName := strings.ToLower(name)
-		if canonical, ok := legacyLogoAliases[lowerName]; ok {
-			lowerName = canonical
-		}
 		if resolved, ok := legacyLogoImages[lowerName]; ok {
 			return resolved
 		}
@@ -489,6 +500,17 @@ func legacyThemeImagePath(relativePath string) string {
 			if resolved, ok := legacyRootImages[lowerName]; ok {
 				return resolved
 			}
+		}
+		return ""
+	case "dist/":
+		if resolved, ok := legacyDistRootImages[strings.ToLower(name)]; ok {
+			return resolved
+		}
+		if resolved, ok := legacyLogoImages[lowerName]; ok {
+			return resolved
+		}
+		if resolved, ok := legacyRootImages[lowerName]; ok {
+			return resolved
 		}
 		return ""
 	default:

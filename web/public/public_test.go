@@ -311,6 +311,7 @@ func TestInstalledThemeServingModes(t *testing.T) {
 	StaticPanel(panel.Group("/"), panel.NoRoute)
 	for _, server := range []*gin.Engine{trusted, public} {
 		for _, image := range []string{
+			"/logo.png",
 			"/assets/flags/US.svg",
 			"/assets/flags/us.svg",
 			"/assets/os-debian.svg",
@@ -329,6 +330,13 @@ func TestInstalledThemeServingModes(t *testing.T) {
 			check(panel, image, http.StatusNotFound, false)
 		}
 		check(server, "/assets/missing.js", http.StatusNotFound, false)
+	}
+	for _, rootFavicon := range []string{"/themes/third-party/dist/favicon.ico"} {
+		faviconResp := httptest.NewRecorder()
+		public.ServeHTTP(faviconResp, httptest.NewRequest(http.MethodGet, rootFavicon, nil))
+		if faviconResp.Code != http.StatusOK || !strings.HasPrefix(faviconResp.Header().Get("Content-Type"), "image/") {
+			t.Fatalf("%s: status=%d, Content-Type=%q", rootFavicon, faviconResp.Code, faviconResp.Header().Get("Content-Type"))
+		}
 	}
 	themeFallbackResponse := httptest.NewRecorder()
 	public.ServeHTTP(themeFallbackResponse, httptest.NewRequest(http.MethodGet, "/themes/third-party/dist/assets/flags/US.svg", nil))

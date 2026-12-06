@@ -19,6 +19,7 @@ type trafficPruneRow struct {
 }
 
 const TelemetryHourlyRetentionDays = 35
+const TelemetryDailyRetentionDays = 365
 
 // PruneTelemetrySlices expires hour/minute/edge rows in one bounded, fair
 // transaction. Watermarks and deletion commit together. Lifetime counters,
