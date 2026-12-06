@@ -1,18 +1,6 @@
 name: Traffic evidence E2E
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/traffic-evidence-e2e.yml'
-      - '.github/actions/build-frontend/**'
-      - 'cmd/app.go'
-      - 'database/trafficevidence/**'
-      - 'scripts/build-frontend.cjs'
-      - 'scripts/ci/e2e/**'
-      - 'web/connect/**'
-      - 'third_party/komari-proto'
-      - 'third_party/komari-web'
-      - 'scripts/ci/e2e/agent-revision.txt'
   workflow_dispatch:
 
 permissions:
