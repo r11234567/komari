@@ -447,3 +447,133 @@ func TestOriginalNotificationPackagesKeepChannelIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginJobDiagnosticsValidationAndProjection(t *testing.T) {
+	queue := newPluginJobQueue()
+	mediaTask, ok := pluginjob.ByID(pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE)
+	require.True(t, ok)
+	ipqaTask, ok := pluginjob.ByID(pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT)
+	require.True(t, ok)
+	tasks := []pluginjob.Task{mediaTask, ipqaTask}
+
+	// Legacy / minimal Agent without new diagnostic fields still attaches cleanly.
+	legacyAgent, err := queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "legacy-node",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		Versioned:       &pluginjobv1.VersionedTaskCapabilities{},
+	})
+	require.NoError(t, err)
+	legacyStatuses := queue.TargetStatuses("legacy-node", "unlock-test", strings.Repeat("a", 64), tasks, nil)
+	require.Len(t, legacyStatuses, 2)
+	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED, legacyStatuses[0].GetDiagnostic())
+	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, legacyStatuses[0].GetSandboxDiagnostic())
+	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, queue.SandboxDiagnostic("legacy-node"))
+	queue.Detach(legacyAgent)
+
+	// New Agent reports SandboxDiagnostic, SandboxDiagnosticDetail, and per-task TaskDiagnostics + Detail.
+	diagAgent, err := queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "diag-node",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SandboxDiagnostic:       pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED,
+			SandboxDiagnosticDetail: "bwrap: setting up uid map: Permission denied",
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY, Detail: "local media unlock destination policy is unavailable"},
+				{Task: ipqaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT, Detail: "missing export dir"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { queue.Detach(diagAgent) })
+
+	statuses := queue.TargetStatuses("diag-node", "unlock-test", strings.Repeat("a", 64), tasks, nil)
+	require.Len(t, statuses, 2)
+	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY, statuses[0].GetDiagnostic())
+	require.Equal(t, "local media unlock destination policy is unavailable", statuses[0].GetDiagnosticDetail())
+	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED, statuses[0].GetSandboxDiagnostic())
+	require.Equal(t, "bwrap: setting up uid map: Permission denied", statuses[0].GetSandboxDiagnosticDetail())
+	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT, statuses[1].GetDiagnostic())
+	require.Equal(t, "missing export dir", statuses[1].GetDiagnosticDetail())
+	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED, queue.SandboxDiagnostic("diag-node"))
+	require.Equal(t, "bwrap: setting up uid map: Permission denied", queue.SandboxDiagnosticDetail("diag-node"))
+
+	// Reject oversized or control-character diagnostic details.
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "bad-sandbox-detail",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SandboxDiagnostic:       pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED,
+			SandboxDiagnosticDetail: "line1\nline2",
+		},
+	})
+	require.Error(t, err)
+
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "oversized-task-detail",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_CHECK_FAILED, Detail: strings.Repeat("x", 161)},
+			},
+		},
+	})
+	require.Error(t, err)
+
+	// Reject invalid SandboxDiagnostic enum value.
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "bad-sandbox-diag",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SandboxDiagnostic: pluginjobv1.SandboxDiagnostic(99),
+		},
+	})
+	require.Error(t, err)
+
+	// Reject invalid TaskDiagnostic enum value.
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "bad-task-diag",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic(99)},
+			},
+		},
+	})
+	require.Error(t, err)
+
+	// Reject duplicate TaskDiagnostics entries.
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "dup-task-diag",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_ARTIFACT},
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY},
+			},
+		},
+	})
+	require.Error(t, err)
+
+	// Reject unknown fields on TaskReadiness.
+	readinessWithUnknown := &pluginjobv1.TaskReadiness{
+		Task:       mediaTask.Key().Ref(),
+		Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY,
+	}
+	readinessWithUnknown.ProtoReflect().SetUnknown([]byte{0x48, 0x01})
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "unknown-field-diag",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{readinessWithUnknown},
+		},
+	})
+	require.Error(t, err)
+}

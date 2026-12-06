@@ -214,6 +214,19 @@ func (s *pluginJobService) WatchPluginJobTargets(ctx context.Context, req *conne
 	}
 }
 
+func isNonLinuxClientOS(osName string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(osName))
+	if normalized == "" || strings.Contains(normalized, "linux") {
+		return false
+	}
+	for _, prefix := range []string{"windows", "darwin", "macos", "mac os", "freebsd", "openbsd", "netbsd"} {
+		if strings.Contains(normalized, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsResponse, error) {
 	digest, selected, revision, err := plugin.PluginJobTargets(short)
 	if err != nil {
@@ -228,8 +241,24 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 	exports := plugin.PluginJobExports(digest)
 	seen := make(map[string]bool, len(selected))
 	for _, node := range nodes {
-		target := &pluginjobv1.PluginJobTarget{AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID)}
+		target := &pluginjobv1.PluginJobTarget{
+			AgentId:                 node.UUID,
+			Name:                    node.Name,
+			Selected:                slices.Contains(selected, node.UUID),
+			SandboxDiagnostic:       plugin.PluginJobs.SandboxDiagnostic(node.UUID),
+			SandboxDiagnosticDetail: plugin.PluginJobs.SandboxDiagnosticDetail(node.UUID),
+		}
 		statuses := plugin.PluginJobs.TargetStatuses(node.UUID, short, digest, tasks, exports)
+		if isNonLinuxClientOS(node.OS) {
+			for _, status := range statuses {
+				if status.Diagnostic == pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED &&
+					(status.Availability == pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED ||
+						status.Availability == pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED) {
+					status.Diagnostic = pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_PLATFORM_UNSUPPORTED
+					status.DiagnosticDetail = "requires-linux"
+				}
+			}
+		}
 		seen[node.UUID] = true
 		target.Tasks = statuses
 		if len(target.Tasks) > 0 {

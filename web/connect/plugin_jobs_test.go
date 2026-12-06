@@ -167,3 +167,23 @@ func TestSetPluginJobTargetsBindsOneProofToTheWholeBatch(t *testing.T) {
 	require.Equal(t, connect.CodeAborted, connect.CodeOf(save(0, token, "batch-a", "batch-b")))
 	require.NoError(t, save(1, "", "batch-b"))
 }
+
+func TestPluginJobTargetsSnapshotMarksNonLinuxPlatformUnsupported(t *testing.T) {
+	_, _, _ = actionFixture(t)
+	row := pluginManifestFixture(t, `{"short":"proof","name":"Probe fixture","version":"1","apiVersion":2,"agentTasks":["http.probe"]}`)
+	require.NoError(t, pluginapp.DecidePackage("proof", row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
+	winNode := models.Client{UUID: "target-windows", Token: "tok-windows", Name: "WinNode", OS: "Microsoft Windows 11"}
+	require.NoError(t, dbcore.GetDBInstance().Create(&winNode).Error)
+	t.Cleanup(func() { dbcore.GetDBInstance().Delete(&winNode) })
+
+	snapshot, err := pluginJobTargetsSnapshot("proof")
+	require.NoError(t, err)
+	idx := slices.IndexFunc(snapshot.GetTargets(), func(target *pluginjobv1.PluginJobTarget) bool {
+		return target.GetAgentId() == "target-windows"
+	})
+	require.NotEqual(t, -1, idx)
+	winTarget := snapshot.GetTargets()[idx]
+	require.Len(t, winTarget.GetTasks(), 1)
+	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_PLATFORM_UNSUPPORTED, winTarget.GetTasks()[0].GetDiagnostic())
+	require.Equal(t, "requires-linux", winTarget.GetTasks()[0].GetDiagnosticDetail())
+}
