@@ -99,27 +99,23 @@ dropped. For managed containers, use a host-approved profile or run plugins
 on a native Linux panel.
 Open Plugin Management for the sandbox status, or run
 `/app/komari plugin-sandbox-check` as the panel user in the container.
-To allow a plugin to reach a private service, open **Private network** on
-that plugin and approve the exact TCP host and port. Use a fixed destination IP
-for services with stable addresses, including shared IPv4 addresses on Tailscale.
-For a container whose address changes, enter its DNS name and the CIDR of its
-private network. Every connection is checked against the approved destination.
-Grants apply to the installed package digest. After a package update, select
-the previous destinations you still trust and approve them together.
-Deployments that set `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` must migrate the
-required destinations to individual plugin grants.
+The Worker checks every connection against its outbound policy. Existing
+private destination grants carry over on updates from the same market source
+when the package keeps the same permission and Agent task declarations.
 
 ## V1 packages
 
-Upload the upstream ZIP or select it in the market. Review the package and its
-requested permissions before enabling it. Updates that change permissions or
-the content of a package with selected Agent targets need fresh approval.
+Upload the upstream ZIP or select it in the market. Choose whether to start
+the plugin in its package review. The same verification covers that choice and
+any optional access to private monitoring data or complete public node addresses.
+Updates that expand permissions or come from a different market source need
+fresh review. Older Agent tasks that require local approval of a package
+digest still use that digest after an update.
 Previously approved packages with system RPC also need review when moving to
 the new V1 operation table.
 
 Notification channels use the existing channel IDs. Approved system RPC calls
-can read ordinary site metadata and visible monitoring and node data. Private
-site data and public node addresses each require their own package approval.
+can read ordinary site metadata and visible monitoring and node data.
 The panel mediates ordinary notifications and translates recognized CPU,
 unlock and IPQA requests. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
 for the current operation list.

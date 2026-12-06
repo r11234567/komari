@@ -220,6 +220,109 @@ func TestPackageHumanUpdateReusesGrantAndPreservesDisabledState(t *testing.T) {
 	require.Equal(t, second.Digest, receiptDigest("review"))
 }
 
+func TestPackageCatalogUpdateRetainsSelectedGrants(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	const short = "catalog-grants"
+	const source = "https://catalog.example/plugins.json"
+	install := func(version, catalog string) PackageInstallResult {
+		t.Helper()
+		path := writePluginZip(t, map[string]string{
+			manifestFile: fmt.Sprintf(`{"short":%q,"name":"Grant fixture","version":%q,"permissions":{"allowSystemRPC":true}}`, short, version),
+			defaultEntry: "function load() {}",
+		})
+		result, err := InstallOrStageZip(path, catalog+"\nhttps://downloads.example/"+version+".zip", short, version, "admin")
+		require.NoError(t, err)
+		return result
+	}
+	first := install("1", source)
+	require.True(t, first.RequiresApproval)
+	data := LegacyDataAccess{PrivateMonitoring: true, PublicAddresses: true}
+	require.NoError(t, DecidePackageWithActivation(short, first.Digest, "", "activate", "admin",
+		&PackageActivation{DataAccess: &data}, func(review PackageReview) error {
+			require.True(t, review.RequiresApproval)
+			require.Equal(t, []string{"false", "0", "true", "true"}, review.Targets()[5:])
+			return nil
+		}))
+	require.False(t, global.stateStore().get(short).Enabled)
+	grant := EgressGrant{Endpoint: "gotify.lan:8080", IP: "192.168.1.21"}
+	require.NoError(t, SetPluginEgress(short, first.Digest, 0, []EgressGrant{grant}, false, func() error { return nil }))
+
+	update := install("2", source)
+	require.False(t, update.RequiresApproval)
+	access, ok := LegacyPluginDataAccess(short, update.Digest)
+	require.True(t, ok)
+	require.Equal(t, LegacyDataAccess{PrivateMonitoring: true, PublicAddresses: true, Revision: 1}, access)
+	digest, grants, _, _, err := PluginEgress(short)
+	require.NoError(t, err)
+	require.Equal(t, update.Digest, digest)
+	require.Equal(t, []EgressGrant{grant}, grants)
+	require.False(t, global.stateStore().get(short).Enabled)
+
+	different := install("3", "https://other.example/plugins.json")
+	require.True(t, different.RequiresApproval)
+	require.Equal(t, update.Digest, receiptDigest(short))
+	require.NoError(t, DecidePackageWithActivation(short, different.Digest, update.Digest, "activate", "admin",
+		&PackageActivation{}, func(PackageReview) error { return nil }))
+	access, ok = LegacyPluginDataAccess(short, different.Digest)
+	require.True(t, ok)
+	require.False(t, access.PrivateMonitoring || access.PublicAddresses)
+	_, grants, draft, _, err := PluginEgress(short)
+	require.NoError(t, err)
+	require.Empty(t, grants)
+	require.Equal(t, []EgressGrant{grant}, draft)
+}
+
+func TestPackageBatchDiscardProtectsInstalledPackage(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	first := stageReviewFixture(t, "1", reviewScript("first"))
+	decideFixture(t, first, "activate")
+	second := stageReviewFixture(t, "2", reviewScript("second"))
+	decideFixture(t, second, "activate")
+	third := stageReviewFixture(t, "3", reviewScript("third"))
+	decideFixture(t, third, "activate")
+	require.Error(t, DiscardPluginPackages([]string{first.Digest, third.Digest}))
+	_, err := readPackage(first.Digest)
+	require.NoError(t, err)
+	require.NoError(t, DiscardPluginPackages([]string{first.Digest, second.Digest}))
+	for _, digest := range []string{first.Digest, second.Digest} {
+		_, err := readPackage(digest)
+		require.True(t, os.IsNotExist(err))
+	}
+	require.Equal(t, third.Digest, receiptDigest("review"))
+}
+
+func TestPackageUninstallCanKeepConfigurationAndStorage(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%t", keep), func(t *testing.T) {
+			withTempDataDir(t)
+			Init(gin.New())
+			pkg := stageReviewFixture(t, "1", reviewScript("active"))
+			decideFixture(t, pkg, "activate")
+			require.NoError(t, SaveConfiguration("review", map[string]any{"name": "saved"}))
+			file := filepath.Join(StorageDir, "review", "data.txt")
+			require.NoError(t, os.WriteFile(file, []byte("stored"), 0600))
+			require.NotEmpty(t, GetLogs("review"))
+			require.NoError(t, ClearLogs("review"))
+			require.Empty(t, GetLogs("review"))
+			require.NoError(t, Uninstall("review", keep))
+			require.Empty(t, List())
+			require.Empty(t, global.stateStore().get("review").ApprovedPackageDigest)
+			require.Empty(t, GetLogs("review"))
+			configuration, err := savedConfiguration("review")
+			require.NoError(t, err)
+			if keep {
+				require.Equal(t, "saved", configuration["name"])
+				require.FileExists(t, file)
+			} else {
+				require.Empty(t, configuration)
+				require.NoFileExists(t, file)
+			}
+		})
+	}
+}
+
 func TestPackageUpdateExpansionRevocationAndFirstInstallStillRequire2FA(t *testing.T) {
 	withTempDataDir(t)
 	engine := gin.New()

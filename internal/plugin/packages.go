@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,23 +35,40 @@ const maxPackageStoreBytes int64 = 512 << 20
 const maxStoredPackages = 64
 
 type PackageReview struct {
-	Plugin           models.Plugin `json:"plugin"`
-	Digest           string        `json:"digest"`
-	EntrySHA256      string        `json:"entry_sha256,omitempty"`
-	LegacyAgentTasks []string      `json:"legacy_agent_tasks"`
-	Source           string        `json:"source"`
-	PermissionsHash  string        `json:"permissions_hash"`
-	CreatedAt        time.Time     `json:"created_at"`
-	ApprovedAt       *time.Time    `json:"approved_at,omitempty"`
-	ApprovedBy       string        `json:"approved_by,omitempty"`
-	Revoked          bool          `json:"revoked"`
-	Status           string        `json:"status"`
-	CurrentDigest    string        `json:"current_digest"`
-	RequiresApproval bool          `json:"requires_approval"`
+	Plugin           models.Plugin      `json:"plugin"`
+	Digest           string             `json:"digest"`
+	EntrySHA256      string             `json:"entry_sha256,omitempty"`
+	LegacyAgentTasks []string           `json:"legacy_agent_tasks"`
+	Source           string             `json:"source"`
+	PermissionsHash  string             `json:"permissions_hash"`
+	CreatedAt        time.Time          `json:"created_at"`
+	ApprovedAt       *time.Time         `json:"approved_at,omitempty"`
+	ApprovedBy       string             `json:"approved_by,omitempty"`
+	Revoked          bool               `json:"revoked"`
+	Status           string             `json:"status"`
+	CurrentDigest    string             `json:"current_digest"`
+	RequiresApproval bool               `json:"requires_approval"`
+	Activation       *PackageActivation `json:"-"`
+}
+
+type PackageActivation struct {
+	Enable     bool
+	DataAccess *LegacyDataAccess
 }
 
 func (p PackageReview) Targets() []string {
-	return []string{p.Plugin.Short, p.Digest, p.Plugin.Version, p.PermissionsHash, p.CurrentDigest}
+	targets := []string{p.Plugin.Short, p.Digest, p.Plugin.Version, p.PermissionsHash, p.CurrentDigest}
+	if p.Activation != nil {
+		targets = append(targets, strconv.FormatBool(p.Activation.Enable))
+		if p.Activation.DataAccess != nil {
+			targets = append(targets, p.Activation.DataAccess.Targets(p.Plugin.Short, p.Digest)[2:]...)
+		}
+	}
+	return targets
+}
+
+func canReviewLegacyData(p PackageReview) bool {
+	return p.Plugin.APIVersion < 2 && p.Plugin.Permissions.AllowSystemRPC && !legacyReviewRequired(p)
 }
 
 func legacyReviewRequired(p PackageReview) bool {
@@ -149,6 +168,44 @@ func deleteRetainedPackages(short string) error {
 			return err
 		}
 		if err = os.Remove(packagePath(p.Digest, ".json")); err != nil {
+			return err
+		}
+	}
+	return syncPackageDirectory(packageDir())
+}
+
+func DiscardPluginPackages(digests []string) error {
+	packageMu.Lock()
+	defer packageMu.Unlock()
+	return discardPluginPackages(digests)
+}
+
+func discardPluginPackages(digests []string) error {
+	if len(digests) == 0 || len(digests) > maxStoredPackages {
+		return errors.New("select between 1 and 64 packages to discard")
+	}
+	seen := make(map[string]bool, len(digests))
+	for _, digest := range digests {
+		if seen[digest] {
+			return errors.New("duplicate package digest")
+		}
+		seen[digest] = true
+		p, err := readPackage(digest)
+		if err != nil {
+			return err
+		}
+		if receiptDigest(p.Plugin.Short) == digest || global.stateStore().get(p.Plugin.Short).ApprovedPackageDigest == digest {
+			return errors.New("cannot discard an installed package")
+		}
+		if _, err := os.Stat(journalPath(p.Plugin.Short)); !os.IsNotExist(err) {
+			return errors.New("cannot discard packages during activation recovery")
+		}
+	}
+	for _, digest := range digests {
+		if err := os.Remove(packagePath(digest, ".zip")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Remove(packagePath(digest, ".json")); err != nil {
 			return err
 		}
 	}
@@ -501,12 +558,44 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || st.ApprovedPermissionsHash != approvalPermissionsHash(installed.Permissions) {
 		return false
 	}
-	if installed.APIVersion != candidate.Plugin.APIVersion ||
-		(len(candidate.Plugin.AgentTasks) != 0 || len(candidate.LegacyAgentTasks) != 0 || len(st.PluginJobTargets) != 0) &&
-			candidate.Digest != st.ApprovedPackageDigest {
+	if installed.APIVersion != candidate.Plugin.APIVersion {
 		return false
 	}
+	if candidate.Digest != st.ApprovedPackageDigest {
+		oldSource, newSource := packageCatalog(approved.Source), packageCatalog(candidate.Source)
+		if oldSource != newSource {
+			return false
+		}
+		hasExtraGrants := st.LegacyDataAccess.PrivateMonitoring || st.LegacyDataAccess.PublicAddresses ||
+			len(st.WorkerEgressGrants) != 0 || len(st.PluginJobTargets) != 0
+		hasAgentTasks := len(candidate.Plugin.AgentTasks) != 0 || len(candidate.LegacyAgentTasks) != 0
+		if (hasExtraGrants || hasAgentTasks) && !samePackageScope(approved, candidate) {
+			return false
+		}
+	}
 	return !permissionsExpand(installed.Permissions, candidate.Plugin.Permissions)
+}
+
+// Catalog entries carry the source URL and the release download URL on separate
+// lines. A release may move, but its catalog and its capabilities must match.
+// An upload label is not an identity for extending a package grant.
+func samePackageScope(old, next PackageReview) bool {
+	source := packageCatalog(old.Source)
+	return source != "" && source == packageCatalog(next.Source) &&
+		old.Plugin.APIVersion == next.Plugin.APIVersion &&
+		approvalPermissionsHash(old.Plugin.Permissions) == approvalPermissionsHash(next.Plugin.Permissions) &&
+		slices.Equal(old.Plugin.AgentTasks, next.Plugin.AgentTasks) &&
+		slices.Equal(old.Plugin.AgentExports, next.Plugin.AgentExports) &&
+		slices.Equal(old.LegacyAgentTasks, next.LegacyAgentTasks)
+}
+
+func packageCatalog(source string) string {
+	catalog, _, separated := strings.Cut(source, "\n")
+	u, err := url.Parse(catalog)
+	if !separated || err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return catalog
 }
 
 type PackageInstallResult struct {
@@ -530,7 +619,7 @@ func InstallOrStageZip(path, source, expectedShort, expectedVersion, actor strin
 		return result, err
 	}
 	result = PackageInstallResult{Plugin: info, Digest: digest, RequiresApproval: true}
-	err = decidePackage(info.Short, digest, receiptDigest(info.Short), "activate", actor, func(p PackageReview) error {
+	err = decidePackage(info.Short, digest, receiptDigest(info.Short), "activate", actor, nil, func(p PackageReview) error {
 		if p.RequiresApproval {
 			return ErrPermissionApprovalRequired
 		}
@@ -627,6 +716,10 @@ func ListPackages() ([]PackageReview, error) {
 			p.Status = "revoked"
 		}
 		p.RequiresApproval = !canReusePackageApproval(p)
+		if p.RequiresApproval && canReviewLegacyData(p) {
+			st := global.stateStore().get(p.Plugin.Short)
+			p.Activation = &PackageActivation{DataAccess: &LegacyDataAccess{Revision: st.LegacyDataAccess.Revision}}
+		}
 		if (p.Status == "pending" || p.Status == "retained") && !p.RequiresApproval {
 			p.Status = "ready"
 		}
@@ -644,17 +737,24 @@ func ListPackages() ([]PackageReview, error) {
 // DecidePackage is the only untrusted-input admission path. The verifier is
 // supplied by trusted Go transport code, not serialized in an RPC request.
 func DecidePackage(short, digest, current, action, actor string, verify func(PackageReview) error) error {
-	packageMu.Lock()
-	defer packageMu.Unlock()
-	return decidePackage(short, digest, current, action, actor, verify)
+	return DecidePackageWithActivation(short, digest, current, action, actor, nil, verify)
 }
 
-func decidePackage(short, digest, current, action, actor string, verify func(PackageReview) error) error {
+func DecidePackageWithActivation(short, digest, current, action, actor string, activation *PackageActivation, verify func(PackageReview) error) error {
+	packageMu.Lock()
+	defer packageMu.Unlock()
+	return decidePackage(short, digest, current, action, actor, activation, verify)
+}
+
+func decidePackage(short, digest, current, action, actor string, activation *PackageActivation, verify func(PackageReview) error) error {
 	if !validShort(short) || actor == "" || verify == nil {
 		return errors.New("human package approval is required")
 	}
 	if action != "activate" && action != "revoke" && action != "discard" {
 		return errors.New("invalid package action")
+	}
+	if action != "activate" && activation != nil {
+		return errors.New("activation options require package activation")
 	}
 	p, e := readPackage(digest)
 	if e != nil {
@@ -665,6 +765,9 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 	}
 	if action == "activate" && IsRetiredPlugin(short, p.Plugin.Short) {
 		return errors.New("legacy Passkey plugin is retired; configure native Passkey instead")
+	}
+	if _, err := os.Stat(journalPath(short)); !os.IsNotExist(err) {
+		return errors.New("plugin activation recovery is pending")
 	}
 	p.CurrentDigest = receiptDigest(short)
 	if current != p.CurrentDigest {
@@ -699,17 +802,28 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 	if action == "discard" && p.CurrentDigest == digest {
 		return errors.New("cannot discard an installed package")
 	}
+	old := global.stateStore().get(short)
 	// Only granting execution can expand authority. Revoking and discarding
 	// must remain available without a second factor.
 	p.RequiresApproval = action == "activate" && !canReusePackageApproval(p)
+	p.Activation = activation
+	if activation != nil {
+		if activation.Enable && !old.Enabled {
+			p.RequiresApproval = true
+		}
+		if access := activation.DataAccess; access != nil {
+			if !canReviewLegacyData(p) ||
+				access.Revision != old.LegacyDataAccess.Revision || access.Revision == ^uint64(0) {
+				return ErrLegacyDataConflict
+			}
+			p.RequiresApproval = true
+		}
+	}
 	if e = verify(p); e != nil {
 		return e
 	}
 	if action == "discard" {
-		if e = os.Remove(packagePath(digest, ".zip")); e != nil && !os.IsNotExist(e) {
-			return e
-		}
-		return os.Remove(packagePath(digest, ".json"))
+		return discardPluginPackages([]string{digest})
 	}
 	now := time.Now().UTC()
 	if action == "revoke" {
@@ -734,8 +848,7 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 		p.Revoked = true
 		return errors.Join(e, savePackage(p))
 	}
-	old := global.stateStore().get(short)
-	if !p.RequiresApproval && p.CurrentDigest == digest && packageApproved(short, old) &&
+	if activation == nil && !p.RequiresApproval && p.CurrentDigest == digest && packageApproved(short, old) &&
 		old.ApprovedPermissionsHash == approvalPermissionsHash(p.Plugin.Permissions) {
 		p.ApprovedAt = &now
 		p.ApprovedBy = actor
@@ -757,7 +870,11 @@ func decidePackage(short, digest, current, action, actor string, verify func(Pac
 	if e = savePackage(p); e != nil {
 		return e
 	}
-	return activatePrepared(short, digest, prepared, old, p.RequiresApproval || old.Enabled)
+	enabled := p.RequiresApproval || old.Enabled
+	if activation != nil {
+		enabled = activation.Enable
+	}
+	return activatePrepared(p, prepared, old, enabled)
 }
 
 type packageJournal struct {
@@ -767,7 +884,12 @@ type packageJournal struct {
 }
 
 func journalPath(short string) string { return filepath.Join(packageDir(), "journal-"+short+".json") }
-func activatePrepared(short, digest, prepared string, old PluginState, enabled bool) error {
+func activatePrepared(review PackageReview, prepared string, old PluginState, enabled bool) error {
+	short, digest := review.Plugin.Short, review.Digest
+	prev, err := readPackage(old.ApprovedPackageDigest)
+	reuse := packageApproved(short, old) && err == nil && !prev.Revoked &&
+		prev.ApprovedAt != nil && !legacyReviewRequired(prev) &&
+		(prev.Digest == digest || samePackageScope(prev, review))
 	active := filepath.Join(datadir.Resolve(DataDir), short)
 	backup, e := os.MkdirTemp(datadir.Resolve(DataDir), ".rollback-")
 	if e != nil {
@@ -834,6 +956,22 @@ func activatePrepared(short, digest, prepared string, old PluginState, enabled b
 	st.WorkerEgressGrants = nil
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
+	}
+	if reuse {
+		st.LegacyDataAccess = old.LegacyDataAccess
+		st.WorkerEgressGrants = old.WorkerEgressGrants
+		st.WorkerEgressDraft = old.WorkerEgressDraft
+		if old.PluginJobPackageDigest == old.ApprovedPackageDigest && supportsPluginJobs(short, digest) {
+			// Retain the panel's selection. Lease dispatch still checks the
+			// new package against the live Agent capabilities and local grants.
+			st.PluginJobPackageDigest = digest
+			st.PluginJobTargets = old.PluginJobTargets
+			st.PluginJobTargetDraft = old.PluginJobTargetDraft
+		}
+	}
+	if review.Activation != nil && review.Activation.DataAccess != nil {
+		st.LegacyDataAccess = *review.Activation.DataAccess
+		st.LegacyDataAccess.Revision++
 	}
 	info, e := readManifest(short)
 	if e != nil {

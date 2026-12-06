@@ -53,11 +53,27 @@ func (s *pluginService) ListPluginPackages(ctx context.Context, _ *connect.Reque
 		if access, ok := pluginapp.LegacyPluginDataAccess(row.Plugin.Short, row.Digest); ok {
 			item.LegacyDataAccess = &pluginv1.LegacyPluginDataAccess{PrivateMonitoring: access.PrivateMonitoring, PublicAddresses: access.PublicAddresses, Revision: access.Revision}
 		}
+		if row.Activation != nil && row.Activation.DataAccess != nil {
+			item.ActivationDataAccess = &pluginv1.LegacyPluginDataAccess{Revision: row.Activation.DataAccess.Revision}
+		}
 		response.Packages = append(response.Packages, item)
 	}
 	result := connect.NewResponse(response)
 	result.Header().Set("Cache-Control", "no-store")
 	return result, nil
+}
+
+func (s *pluginService) DiscardPluginPackages(ctx context.Context, req *connect.Request[pluginv1.DiscardPluginPackagesRequest]) (*connect.Response[pluginv1.DiscardPluginPackagesResponse], error) {
+	owner, err := pluginHuman(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := pluginapp.DiscardPluginPackages(req.Msg.Digests); err != nil {
+		auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "failed to discard selected plugin packages", "warn")
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "discard plugin packages:"+strings.Join(req.Msg.Digests, ","), "info")
+	return connect.NewResponse(&pluginv1.DiscardPluginPackagesResponse{}), nil
 }
 
 func (s *pluginService) SetLegacyPluginDataAccess(ctx context.Context, req *connect.Request[pluginv1.SetLegacyPluginDataAccessRequest]) (*connect.Response[pluginv1.SetLegacyPluginDataAccessResponse], error) {
@@ -100,8 +116,17 @@ func (s *pluginService) DecidePluginPackage(ctx context.Context, req *connect.Re
 	// activation. Fresh grants always need scoped 2FA, including zero-capability
 	// first installs. Reuse is checked against authoritative bytes under lock.
 	token := req.Msg.TwoFactor.GetAuthorizationToken()
+	var activation *pluginapp.PackageActivation
+	if options := req.Msg.Activation; options != nil {
+		activation = &pluginapp.PackageActivation{Enable: options.Enable}
+		if access := options.LegacyDataAccess; access != nil {
+			activation.DataAccess = &pluginapp.LegacyDataAccess{
+				PrivateMonitoring: access.PrivateMonitoring, PublicAddresses: access.PublicAddresses, Revision: access.Revision,
+			}
+		}
+	}
 	authorized := false
-	err = pluginapp.DecidePackage(req.Msg.ShortName, req.Msg.Digest, req.Msg.ExpectedCurrentDigest, req.Msg.Action, owner, func(review pluginapp.PackageReview) error {
+	err = pluginapp.DecidePackageWithActivation(req.Msg.ShortName, req.Msg.Digest, req.Msg.ExpectedCurrentDigest, req.Msg.Action, owner, activation, func(review pluginapp.PackageReview) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -125,7 +150,7 @@ func (s *pluginService) DecidePluginPackage(ctx context.Context, req *connect.Re
 		authorized = true
 		// Persist an audit of the authorization attempt before code can execute;
 		// package state also retains the approving user/time for successful grants.
-		auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "authorize plugin package:"+req.Msg.Action+":"+review.Plugin.Short+":"+review.Digest+" previous:"+review.CurrentDigest, "warn")
+		auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "authorize plugin package:"+req.Msg.Action+":"+strings.Join(review.Targets(), ":"), "warn")
 		return nil
 	})
 	if err != nil {

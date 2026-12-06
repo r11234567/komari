@@ -190,13 +190,11 @@ func (q *PluginJobQueue) RefreshIdle(agent *PluginJobAgent) bool {
 
 func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent) {
 	if q.agents[agent.Request.AgentId] == agent {
-		if len(agent.Request.Grants) != 0 || len(agent.Request.GetVersioned().GetGrants()) != 0 || len(agent.Request.GetVersioned().GetPolicyTasks()) != 0 {
-			now := time.Now()
-			q.pruneReconnectLocked(now)
-			if len(q.reconnecting) < maxPluginJobReconnectAgents {
-				q.reconnecting[agent.Request.AgentId] = pluginJobReconnect{
-					request: agent.Request, until: now.Add(pluginJobReconnectGrace),
-				}
+		now := time.Now()
+		q.pruneReconnectLocked(now)
+		if len(q.reconnecting) < maxPluginJobReconnectAgents {
+			q.reconnecting[agent.Request.AgentId] = pluginJobReconnect{
+				request: agent.Request, until: now.Add(pluginJobReconnectGrace),
 			}
 		}
 		q.detachLocked(agent)
@@ -331,10 +329,32 @@ func (q *PluginJobQueue) Status(agentID, short, digest string, task pluginjob.Ta
 func (q *PluginJobQueue) LiveStatus(agentID, short, digest string, tasks []pluginjob.Task, exports []string) (bool, []*pluginjobv1.PluginJobTaskStatus) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	var request *pluginjobv1.LeasePluginJobsRequest
 	if agent := q.agents[agentID]; agent != nil {
-		request = agent.Request
+		return pluginTaskStatuses(agent.Request, short, digest, tasks, exports)
 	}
+	return pluginTaskStatuses(nil, short, digest, tasks, exports)
+}
+
+// TargetStatuses keeps a preparation reason visible during a short reconnect.
+// Only a live report can make a disconnected node appear eligible.
+func (q *PluginJobQueue) TargetStatuses(agentID, short, digest string, tasks []pluginjob.Task, exports []string) []*pluginjobv1.PluginJobTaskStatus {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if agent := q.agents[agentID]; agent != nil {
+		_, statuses := pluginTaskStatuses(agent.Request, short, digest, tasks, exports)
+		return statuses
+	}
+	if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
+		ready, statuses := pluginTaskStatuses(reconnect.request, short, digest, tasks, exports)
+		if !ready {
+			return statuses
+		}
+	}
+	_, statuses := pluginTaskStatuses(nil, short, digest, tasks, exports)
+	return statuses
+}
+
+func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, tasks []pluginjob.Task, exports []string) (bool, []*pluginjobv1.PluginJobTaskStatus) {
 	ready := len(tasks) > 0
 	statuses := make([]*pluginjobv1.PluginJobTaskStatus, 0, len(tasks))
 	for _, task := range tasks {

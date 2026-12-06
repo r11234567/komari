@@ -218,6 +218,54 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.ErrorIs(t, inst.ctx.Err(), context.Canceled)
 }
 
+func TestPluginJobTargetStatusDuringReconnect(t *testing.T) {
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	tasks := []pluginjob.Task{task}
+	const node = "node"
+	const short = "cpu"
+	digest := strings.Repeat("a", 64)
+	queue := newPluginJobQueue()
+	attach := func(challenge byte, ready, approved bool) *PluginJobAgent {
+		t.Helper()
+		request := &pluginjobv1.LeasePluginJobsRequest{
+			AgentId: node, StreamChallenge: append(make([]byte, 31), challenge),
+			Availability: pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		}
+		if ready {
+			request.Availability = pluginjobv1.Availability_AVAILABILITY_READY
+		}
+		if approved {
+			request.Grants = []*pluginjobv1.PluginGrant{{
+				PluginId: short, PackageSha256: digest, Task: task.ID, GrantId: strings.Repeat("b", 32),
+			}}
+		}
+		agent, err := queue.Attach(request)
+		require.NoError(t, err)
+		return agent
+	}
+	status := func() *pluginjobv1.PluginJobTaskStatus {
+		t.Helper()
+		statuses := queue.TargetStatuses(node, short, digest, tasks, nil)
+		require.Len(t, statuses, 1)
+		return statuses[0]
+	}
+
+	queue.Detach(attach(1, false, false))
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, status().GetAvailability())
+	queue.Detach(attach(2, true, false))
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_READY, status().GetAvailability())
+	require.False(t, status().GetLocallyApproved())
+	require.False(t, queue.CanEnable(node, short, digest, tasks, nil))
+	queue.reconnecting[node] = pluginJobReconnect{}
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, status().GetAvailability())
+
+	ready := attach(3, true, true)
+	require.True(t, status().GetLocallyApproved())
+	queue.Detach(ready)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, status().GetAvailability())
+	require.False(t, queue.CanEnable(node, short, digest, tasks, nil))
+}
+
 func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
 	withTempDataDir(t)
 	Init(gin.New())
@@ -258,6 +306,38 @@ func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
 	require.ErrorIs(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return decline }), decline)
 	require.NoError(t, SetPluginJobTargets(next.Short, digest, []string{"node-a"}, revision, func() error { return nil }))
 	require.Empty(t, PluginJobTargetDraft(next.Short, digest))
+}
+
+func TestPluginJobCatalogUpdateKeepsSelectionButRequiresCurrentAgentGrant(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	stage := func(version string) PackageInstallResult {
+		t.Helper()
+		pkg, err := InstallOrStageZip(writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"Selection","short":"job-selection","version":"` + version + `","apiVersion":2,"agentTasks":["cpuSteal.sample"]}`,
+			defaultEntry: `function load() {}`,
+		}), "https://catalog.example/plugins.json\nhttps://download.example/"+version+".zip", "", "", "admin")
+		require.NoError(t, err)
+		return pkg
+	}
+	first := stage("1")
+	require.NoError(t, DecidePackage(first.Short, first.Digest, "", "activate", "admin", func(PackageReview) error { return nil }))
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "node-a", StreamChallenge: make([]byte, 32), Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		Grants: []*pluginjobv1.PluginGrant{{PluginId: first.Short, PackageSha256: first.Digest, Task: task.ID, GrantId: strings.Repeat("7", 32)}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agent) })
+	require.NoError(t, SetPluginJobTargets(first.Short, first.Digest, []string{"node-a"}, 0, func() error { return nil }))
+
+	next := stage("2")
+	require.False(t, next.RequiresApproval)
+	digest, selected, _, err := PluginJobTargets(next.Short)
+	require.NoError(t, err)
+	require.Equal(t, next.Digest, digest)
+	require.Equal(t, []string{"node-a"}, selected)
+	require.False(t, PluginJobs.CanEnable("node-a", next.Short, digest, []pluginjob.Task{task}, nil))
 }
 
 func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
