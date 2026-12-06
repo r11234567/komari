@@ -71,7 +71,19 @@ func TestRPC2CompatibilitySurface(t *testing.T) {
 		if rpc2TransportAllowed(method) {
 			t.Errorf("plugin method must not be reachable through /api/rpc2: %s", method)
 		}
+		denied := rpc2DeniedResponse(&rpc.JsonRpcRequest{ID: 1, Method: method})
+		if denied.Error == nil || denied.Error.Code != rpc.PermissionDenied {
+			t.Errorf("registered plugin method %s must deny with PermissionDenied, got %#v", method, denied.Error)
+		}
 		rpc.Unregister(method)
+	}
+	missing := rpc2DeniedResponse(&rpc.JsonRpcRequest{ID: 2, Method: "plugin:ipqaGetOverview"})
+	if missing.Error == nil || missing.Error.Code != rpc.MethodNotFound {
+		t.Fatalf("unregistered plugin:* method must return MethodNotFound (-32601), got %#v", missing.Error)
+	}
+	adminDenied := rpc2DeniedResponse(&rpc.JsonRpcRequest{ID: 3, Method: "admin:getSettings"})
+	if adminDenied.Error == nil || adminDenied.Error.Code != rpc.PermissionDenied {
+		t.Fatalf("admin:* method must return PermissionDenied (-32041), got %#v", adminDenied.Error)
 	}
 }
 

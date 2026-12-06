@@ -18,6 +18,8 @@ type trafficPruneRow struct {
 	due     int64
 }
 
+const TelemetryHourlyRetentionDays = 35
+
 // PruneTelemetrySlices expires hour/minute/edge rows in one bounded, fair
 // transaction. Watermarks and deletion commit together. Lifetime counters,
 // daily ledgers, billing cycles and calibration history are independent.
@@ -38,7 +40,7 @@ func PruneTelemetrySlices(ctx context.Context, now time.Time, limit int) (int, e
 			watermark            string
 			order                string
 		}{
-			{&models.TelemetryTrafficSlice{}, "start", "end", "end < ?", now.AddDate(0, 0, -35).UnixNano(), int64(35 * 24 * time.Hour), "hourly_pruned_through", "end, client, start"},
+			{&models.TelemetryTrafficSlice{}, "start", "end", "end < ?", now.AddDate(0, 0, -TelemetryHourlyRetentionDays).UnixNano(), int64(TelemetryHourlyRetentionDays * 24 * time.Hour), "hourly_pruned_through", "end, client, start"},
 			{&models.TelemetryTrafficMinute{}, "start", "start + 60000000000", "start < ?", now.Add(-telemetryMinuteRetention).Truncate(time.Minute).UnixNano(), int64(telemetryMinuteRetention), "minute_pruned_through", "start, client"},
 			{&models.TelemetryTrafficTail{}, "observed", "observed + 1", "observed < ?", now.Add(-telemetryTailRetention).UnixNano(), int64(telemetryTailRetention), "tail_pruned_through", "observed, client"},
 			{&models.TelemetryTrafficGap{}, "end", "end", "end < ? AND kind <> 'unallocated'", now.AddDate(0, 0, -35).UnixNano(), int64(35 * 24 * time.Hour), "", "end, client"},

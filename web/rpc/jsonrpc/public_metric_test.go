@@ -13,8 +13,11 @@ import (
 
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestPublicMetricsBatchesByMetricAndPreservesEntityScope(t *testing.T) {
@@ -522,5 +525,77 @@ func TestMetricQueryErrorMapsContextTermination(t *testing.T) {
 				t.Fatalf("error code = %d, want %d", got.Code, test.code)
 			}
 		})
+	}
+}
+
+func TestPublicMetricsProjectsTrafficLedgerSeries(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := metric.Open(ctx, metric.SQLite(filepath.Join(dir, "metrics.db"), metric.WithRetiredLegacyStorage(), metric.WithSQLiteProfile(metric.SQLiteProfileDurable)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.EnableTelemetry(ctx, metric.TelemetryConfig{ArchiveDirectory: filepath.Join(dir, "archive")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{metricstore.MetricTrafficUp, metricstore.MetricTrafficDown} {
+		if err = s.CreateMetric(ctx, metric.Definition{Name: key, Type: metric.TypeGauge, Unit: "bytes", RetentionDays: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.AutoMigrate(append([]any{&models.Client{}, &models.TrafficDailyLedger{}}, trafficledger.TelemetryModels()...)...); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Create(&models.Client{UUID: "node-a", Token: "tok-a", Name: "node-a"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	trafficledger.ConfigureTelemetry(db)
+	t.Cleanup(func() { trafficledger.ConfigureTelemetry(nil) })
+
+	start := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+	if err = trafficledger.ApplyTelemetry(ctx, db, metric.TelemetryTrafficEvent{
+		StoreID:  "public-metric",
+		Source:   "node-a",
+		IngestID: 1,
+		Observed: start.Add(15 * time.Minute),
+		Received: start.Add(15 * time.Minute),
+		Traffic:  metric.TelemetryTraffic{TotalUp: 1024, TotalDown: 2048, HasDelta: true, DeltaUp: 1024, DeltaDown: 2048},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	downsample := true
+	params := publicMetricQueryParams{
+		Downsample:  &downsample,
+		Aggregation: "sum",
+		MaxPoints:   48,
+	}
+	series, rpcErr := queryPublicMetricSeries(ctx, s, params, []string{metricstore.MetricTrafficUp, metricstore.MetricTrafficDown}, []string{"node-a"}, start, start.Add(2*time.Hour), start.Add(2*time.Hour))
+	if rpcErr != nil {
+		t.Fatalf("queryPublicMetricSeries failed: %v", rpcErr)
+	}
+	if len(series) != 2 {
+		t.Fatalf("series len = %d, want 2", len(series))
+	}
+	for _, item := range series {
+		if item.RetentionDays < trafficledger.TelemetryHourlyRetentionDays {
+			t.Fatalf("%s retention_days = %d, want >= %d", item.MetricKey, item.RetentionDays, trafficledger.TelemetryHourlyRetentionDays)
+		}
+		if len(item.Points) != 1 || item.Points[0].Value == nil {
+			t.Fatalf("%s points = %#v, want 1 non-nil point", item.MetricKey, item.Points)
+		}
+		want := 1024.0
+		if item.MetricKey == metricstore.MetricTrafficDown {
+			want = 2048.0
+		}
+		if *item.Points[0].Value != want {
+			t.Fatalf("%s point value = %v, want %v", item.MetricKey, *item.Points[0].Value, want)
+		}
 	}
 }
