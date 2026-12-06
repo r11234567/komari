@@ -99,6 +99,7 @@ const (
 	JSSenderPrivateTargetsKey = "js_sender_private_targets"
 	AgentHTTPSOriginKey       = "agent_https_origin"
 	TrustedProxyPeersKey      = "trusted_proxy_peers"
+	DashboardIsolationKey     = "dashboard_isolation"
 	AgentLegacyTransportKey   = "agent_legacy_transport"
 	PasskeyAllowSyncedKey     = "passkey_allow_synced"
 	PasskeySetupKey           = "passkey_setup"

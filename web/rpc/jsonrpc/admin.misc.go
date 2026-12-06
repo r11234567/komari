@@ -155,6 +155,12 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	}
 	cst["public_origin"] = flags.EffectivePublicOrigin()
 	cst["panel_origin"] = flags.EffectivePanelOrigin()
+	startup := flags.StartupDashboardIsolation()
+	cst["dashboard_isolation_locked"] = startup.PanelListen != ""
+	cst["dashboard_panel_origin_locked"] = startup.PanelOrigin != ""
+	cst["dashboard_public_origin_locked"] = startup.PublicOrigin != ""
+	cst["dashboard_panel_listen"] = flags.EffectivePanelListen()
+	cst["dashboard_public_listen"] = flags.Listen
 	cst[config.AgentLegacyTransportKey] = agentsetup.AllowsLegacy()
 	cst[config.AgentHTTPSOriginKey] = agentsetup.HTTPSOrigin()
 	cst["agent_https_origin_locked"] = agentsetup.ConfiguredHTTPSOrigin() != ""
@@ -216,7 +222,7 @@ var sensitiveSettingKeys = []string{
 	config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey,
 	config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey,
 	config.PluginPrivateTargetsKey, config.JSSenderPrivateTargetsKey,
-	config.SharedOriginThemesKey,
+	config.SharedOriginThemesKey, config.DashboardIsolationKey,
 }
 
 func sensitiveSettingTargets(cfg map[string]any) ([]string, error) {
@@ -229,6 +235,14 @@ func sensitiveSettingTargets(cfg map[string]any) ([]string, error) {
 	sort.Strings(keys)
 	targets := make([]string, 0, 2*len(keys))
 	for _, key := range keys {
+		if key == config.DashboardIsolationKey {
+			isolation, err := parseDashboardIsolation(cfg[key])
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, key, isolation.PanelListen, isolation.PanelOrigin, isolation.PublicOrigin)
+			continue
+		}
 		switch value := cfg[key].(type) {
 		case string:
 			targets = append(targets, key, "string:"+value)
@@ -266,6 +280,12 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		if err := credentialaction.RequireAction(ctx, "settings:edit", targets...); err != nil {
 			return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
 		}
+	}
+	if value, found := cfg[config.DashboardIsolationKey]; found {
+		if len(cfg) != 1 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "save dashboard isolation separately", nil)
+		}
+		return saveDashboardIsolation(ctx, value)
 	}
 	for _, key := range []string{config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey} {
 		if value, found := cfg[key]; found {
@@ -385,6 +405,11 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	delete(cfg, metricstore.MetricDownsamplingEnabledKey)
 	delete(cfg, "panel_isolation_mode")
 	delete(cfg, "panel_listen_enabled")
+	delete(cfg, "dashboard_isolation_locked")
+	delete(cfg, "dashboard_panel_origin_locked")
+	delete(cfg, "dashboard_public_origin_locked")
+	delete(cfg, "dashboard_panel_listen")
+	delete(cfg, "dashboard_public_listen")
 	delete(cfg, "public_origin")
 	delete(cfg, "panel_origin")
 	delete(cfg, "agent_legacy_count")

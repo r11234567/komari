@@ -42,9 +42,9 @@ func firstNonEmptyTrimmed(values ...string) string {
 }
 
 // EffectivePanelListen returns the configured dedicated panel listener address,
-// reading KOMARI_PANEL_LISTEN when the CLI flag was not set explicitly.
+// using startup settings first, then the saved dashboard settings.
 func EffectivePanelListen() string {
-	return firstNonEmptyTrimmed(PanelListen, os.Getenv("KOMARI_PANEL_LISTEN"))
+	return effectiveDashboardIsolation().PanelListen
 }
 
 // SplitPanelEnabled reports whether dual-listener physical route isolation is enabled.
@@ -97,7 +97,7 @@ func NormalizeOriginConfig(raw string) (string, error) {
 
 // EffectivePublicOrigin returns the normalized KOMARI_PUBLIC_ORIGIN if configured.
 func EffectivePublicOrigin() string {
-	normalized, err := NormalizeOriginConfig(firstNonEmptyTrimmed(PublicOrigin, os.Getenv("KOMARI_PUBLIC_ORIGIN")))
+	normalized, err := NormalizeOriginConfig(effectiveDashboardIsolation().PublicOrigin)
 	if err != nil {
 		return ""
 	}
@@ -107,7 +107,7 @@ func EffectivePublicOrigin() string {
 // EffectivePanelOrigin returns the normalized KOMARI_PANEL_ORIGIN, falling back
 // to KOMARI_PUBLIC_ORIGIN only in single-port combined mode.
 func EffectivePanelOrigin() string {
-	rawPanel := firstNonEmptyTrimmed(PanelOrigin, os.Getenv("KOMARI_PANEL_ORIGIN"))
+	rawPanel := effectiveDashboardIsolation().PanelOrigin
 	if rawPanel != "" {
 		normalized, err := NormalizeOriginConfig(rawPanel)
 		if err != nil {
@@ -123,45 +123,42 @@ func EffectivePanelOrigin() string {
 
 // ValidateListenerConfig checks listener addresses and external origins before startup.
 func ValidateListenerConfig() error {
-	if rawPublic := firstNonEmptyTrimmed(PublicOrigin, os.Getenv("KOMARI_PUBLIC_ORIGIN")); rawPublic != "" {
-		if _, err := NormalizeOriginConfig(rawPublic); err != nil {
-			return fmt.Errorf("KOMARI_PUBLIC_ORIGIN: %w", err)
-		}
+	settings := effectiveDashboardIsolation()
+	public, err := NormalizeOriginConfig(settings.PublicOrigin)
+	if err != nil {
+		return fmt.Errorf("public origin: %w", err)
 	}
-	if rawPanel := firstNonEmptyTrimmed(PanelOrigin, os.Getenv("KOMARI_PANEL_ORIGIN")); rawPanel != "" {
-		if _, err := NormalizeOriginConfig(rawPanel); err != nil {
-			return fmt.Errorf("KOMARI_PANEL_ORIGIN: %w", err)
-		}
+	panel, err := NormalizeOriginConfig(settings.PanelOrigin)
+	if err != nil {
+		return fmt.Errorf("management origin: %w", err)
 	}
-	panelAddr := EffectivePanelListen()
-	if panelAddr == "" {
+	settings.PublicOrigin, settings.PanelOrigin = public, panel
+	return validateSplitListeners(settings)
+}
+
+func validateSplitListeners(settings DashboardIsolation) error {
+	if settings.PanelListen == "" {
 		return nil
 	}
-	publicOrigin, panelOrigin := EffectivePublicOrigin(), EffectivePanelOrigin()
-	if publicOrigin == "" || panelOrigin == "" {
-		return fmt.Errorf("split listeners require both KOMARI_PUBLIC_ORIGIN and KOMARI_PANEL_ORIGIN")
+	if settings.PublicOrigin == "" || settings.PanelOrigin == "" {
+		return fmt.Errorf("separate listeners require both public dashboard and management origins")
 	}
-	publicHost, err := originHostname(publicOrigin)
+	publicHost, err := originHostname(settings.PublicOrigin)
 	if err != nil {
-		return fmt.Errorf("KOMARI_PUBLIC_ORIGIN: %w", err)
+		return fmt.Errorf("public origin: %w", err)
 	}
-	panelOriginHost, err := originHostname(panelOrigin)
+	panelHost, err := originHostname(settings.PanelOrigin)
 	if err != nil {
-		return fmt.Errorf("KOMARI_PANEL_ORIGIN: %w", err)
+		return fmt.Errorf("management origin: %w", err)
 	}
-	if publicHost == panelOriginHost {
-		return fmt.Errorf("KOMARI_PUBLIC_ORIGIN and KOMARI_PANEL_ORIGIN must use distinct hostnames for cookie isolation")
+	if publicHost == panelHost {
+		return fmt.Errorf("the public dashboard and management origins must use distinct hostnames for cookie isolation")
 	}
-	panelHost, panelPort, err := net.SplitHostPort(panelAddr)
-	if err != nil {
-		return fmt.Errorf("KOMARI_PANEL_LISTEN %q: %w", panelAddr, err)
+	if _, _, err := net.SplitHostPort(settings.PanelListen); err != nil {
+		return fmt.Errorf("invalid management listener %q: %w", settings.PanelListen, err)
 	}
-	publicAddr := strings.TrimSpace(Listen)
-	if publicAddr != "" {
-		pubHost, pubPort, pubErr := net.SplitHostPort(publicAddr)
-		if pubErr == nil && panelPort != "0" && panelPort == pubPort && canonicalListenHost(panelHost) == canonicalListenHost(pubHost) {
-			return fmt.Errorf("KOMARI_PANEL_LISTEN (%s) collides with KOMARI_LISTEN (%s)", panelAddr, publicAddr)
-		}
+	if ListenerAddressesOverlap(settings.PanelListen, strings.TrimSpace(Listen)) {
+		return fmt.Errorf("management listener (%s) conflicts with the public listener (%s)", settings.PanelListen, Listen)
 	}
 	return nil
 }
@@ -188,6 +185,12 @@ func canonicalListenHost(host string) string {
 	case "", "0.0.0.0", "::":
 		return "*"
 	default:
+		if ip := net.ParseIP(trimmed); ip != nil {
+			if ip.IsUnspecified() {
+				return "*"
+			}
+			return ip.String()
+		}
 		return trimmed
 	}
 }

@@ -390,9 +390,55 @@ func EnsureBundledThemes() error {
 
 func publicThemeFileContent(themeID, relativePath string) ([]byte, string, bool) {
 	if IsLocalThemeUsable(themeID) {
-		return localThemeFileContent(themeID, relativePath)
+		return installedThemeFileContent(themeID, relativePath)
 	}
 	return embeddedFileContent(defaultThemeBundle, relativePath)
+}
+
+func installedThemeFileContent(themeID, relativePath string) ([]byte, string, bool) {
+	if content, mimeType, exists := localThemeFileContent(themeID, relativePath); exists {
+		return content, mimeType, true
+	}
+	if fallback := legacyThemeImagePath(relativePath); fallback != "" {
+		return embeddedFileContent(defaultThemeBundle, fallback)
+	}
+	return nil, "", false
+}
+
+// Some older themes reference Komari's stock images without bundling them.
+// Only use built-in images here, leaving the active theme in control of HTML,
+// scripts, styles and all other assets.
+func legacyThemeImagePath(relativePath string) string {
+	dir, name := path.Split(relativePath)
+	switch dir {
+	case "dist/assets/flags/":
+		if len(name) != len("AA.svg") || !strings.HasSuffix(name, ".svg") {
+			return ""
+		}
+		return relativePath
+	case "dist/assets/", "dist/assets/logo/":
+		switch filepath.Ext(name) {
+		case ".svg", ".png", ".webp", ".ico":
+		default:
+			return ""
+		}
+		switch name {
+		case "os-armbian.png":
+			name = "os-armbian.svg"
+		case "os-alibaba.svg":
+			name = "alibabacloud-color.svg"
+		case "os-opencloud.svg":
+			name = "os-OpenCloudOS.png"
+		case "TablerHelp.svg", "linux.svg":
+		default:
+			if !strings.HasPrefix(name, "os-") {
+				return ""
+			}
+		}
+		return path.Join(DistDir, "assets/logo", name)
+	default:
+		return ""
+	}
 }
 
 // EffectiveThemeID reports the theme a deployed public site can actually serve.
@@ -436,7 +482,7 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 		if c.GetHeader("Service-Worker") != "script" && sharedThemes() {
 			themeID, _ := config.GetAs[string](config.ThemeKey, DefaultTheme)
 			if themeID != DefaultTheme && IsLocalThemeUsable(themeID) {
-				return localThemeFileContent(themeID, relativePath)
+				return installedThemeFileContent(themeID, relativePath)
 			}
 		}
 		return embeddedFileContent(defaultThemeBundle, relativePath)
@@ -713,7 +759,12 @@ func StaticPublic(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc),
 		}
 		themeName, _ := cfg[config.ThemeKey].(string)
 		if content, mimeType, exists := publicThemeFileContent(themeName, path.Join(DistDir, reqPath)); exists {
-			setStaticCacheHeaders(c, reqPath)
+			// Built-in image fallbacks can be replaced by a theme update.
+			if legacyThemeImagePath(path.Join(DistDir, reqPath)) != "" {
+				setNoStoreHeaders(c)
+			} else {
+				setStaticCacheHeaders(c, reqPath)
+			}
 			c.Data(http.StatusOK, mimeType, content)
 			return
 		}

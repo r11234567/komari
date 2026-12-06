@@ -307,6 +307,29 @@ func TestInstalledThemeServingModes(t *testing.T) {
 	check(public, "/", http.StatusOK, true)
 	check(public, "/themes/third-party/dist/index.html", http.StatusOK, true)
 
+	panel := gin.New()
+	StaticPanel(panel.Group("/"), panel.NoRoute)
+	for _, server := range []*gin.Engine{trusted, public} {
+		for _, image := range []string{"/assets/flags/US.svg", "/assets/os-debian.svg", "/assets/os-armbian.png"} {
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, image, nil))
+			if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "image/") {
+				t.Fatalf("%s: status=%d, Content-Type=%q", image, response.Code, response.Header().Get("Content-Type"))
+			}
+			check(panel, image, http.StatusNotFound, false)
+		}
+		check(server, "/assets/missing.js", http.StatusNotFound, false)
+	}
+	themeIcon := filepath.Join(dir, "assets", "os-debian.svg")
+	if err := os.MkdirAll(filepath.Dir(themeIcon), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(themeIcon, []byte("<svg><!-- "+marker+" --></svg>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(trusted, "/assets/os-debian.svg", http.StatusOK, true)
+	check(public, "/assets/os-debian.svg", http.StatusOK, true)
+
 	asset := filepath.Join(dir, "switch-theme.js")
 	if err := os.WriteFile(asset, []byte("// "+marker), 0o644); err != nil {
 		t.Fatal(err)

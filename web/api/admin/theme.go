@@ -294,7 +294,7 @@ func SetTheme(c *gin.Context) {
 		return
 	}
 	if themeName != public.DefaultTheme && !flags.SplitPanelEnabled() && !public.SharedOriginThemesEnabled() {
-		api.RespondError(c, http.StatusConflict, "To use installed themes on this address, enable shared-origin themes in Settings → Theme.")
+		api.RespondError(c, http.StatusConflict, "Open Settings → Theme to separate the public dashboard or allow shared-origin themes.")
 		return
 	}
 	themeMutationMu.Lock()
