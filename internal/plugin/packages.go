@@ -864,6 +864,10 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	if e = writeReceipt(prepared, digest); e != nil {
 		return e
 	}
+	prev, previousErr := readPackage(old.ApprovedPackageDigest)
+	reuseGrants := !p.Revoked && packageApproved(short, old) && previousErr == nil && !prev.Revoked &&
+		prev.ApprovedAt != nil && !legacyReviewRequired(prev) &&
+		(prev.Digest == digest || samePackageScope(prev, p))
 	p.ApprovedAt = &now
 	p.ApprovedBy = actor
 	p.Revoked = false
@@ -874,7 +878,7 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	if activation != nil {
 		enabled = activation.Enable
 	}
-	return activatePrepared(p, prepared, old, enabled)
+	return activatePrepared(p, prepared, old, enabled, reuseGrants)
 }
 
 type packageJournal struct {
@@ -884,12 +888,8 @@ type packageJournal struct {
 }
 
 func journalPath(short string) string { return filepath.Join(packageDir(), "journal-"+short+".json") }
-func activatePrepared(review PackageReview, prepared string, old PluginState, enabled bool) error {
+func activatePrepared(review PackageReview, prepared string, old PluginState, enabled, reuseGrants bool) error {
 	short, digest := review.Plugin.Short, review.Digest
-	prev, err := readPackage(old.ApprovedPackageDigest)
-	reuse := packageApproved(short, old) && err == nil && !prev.Revoked &&
-		prev.ApprovedAt != nil && !legacyReviewRequired(prev) &&
-		(prev.Digest == digest || samePackageScope(prev, review))
 	active := filepath.Join(datadir.Resolve(DataDir), short)
 	backup, e := os.MkdirTemp(datadir.Resolve(DataDir), ".rollback-")
 	if e != nil {
@@ -957,7 +957,7 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 	}
-	if reuse {
+	if reuseGrants {
 		st.LegacyDataAccess = old.LegacyDataAccess
 		st.WorkerEgressGrants = old.WorkerEgressGrants
 		st.WorkerEgressDraft = old.WorkerEgressDraft

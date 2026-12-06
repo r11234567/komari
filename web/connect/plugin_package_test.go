@@ -155,6 +155,49 @@ func TestPluginPackageApprovalRejectsTokenAgentAndPluginPrincipals(t *testing.T)
 	}
 }
 
+func TestPluginPackageCombinedApprovalBindsDataAndStart(t *testing.T) {
+	for _, scenario := range []string{"enable", "approve-only", "changed-start", "changed-access"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, _, _ := actionFixture(t)
+			row := pluginApprovalFixture(t, `{"allowSystemRPC":true}`)
+			service := &pluginService{}
+			response, err := service.ListPluginPackages(ctx, connect.NewRequest(&pluginv1.ListPluginPackagesRequest{}))
+			require.NoError(t, err)
+			require.NotNil(t, response.Msg.Packages[0].GetActivationDataAccess())
+			enabled := scenario != "approve-only"
+			row.Activation = &pluginapp.PackageActivation{
+				Enable: enabled, DataAccess: &pluginapp.LegacyDataAccess{PrivateMonitoring: true},
+			}
+			token := actionAuthorization(t, ctx, credential.SensitiveOperation, credentialaction.ScopedResource("plugin-package:activate", row.Targets()...))
+			request := &pluginv1.DecidePluginPackageRequest{
+				ShortName: "proof", Digest: row.Digest, Action: "activate",
+				TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: token},
+				Activation: &pluginv1.PluginPackageActivation{
+					Enable: enabled, LegacyDataAccess: &pluginv1.LegacyPluginDataAccess{PrivateMonitoring: true},
+				},
+			}
+			if scenario == "changed-start" {
+				request.Activation.Enable = !enabled
+			}
+			if scenario == "changed-access" {
+				request.Activation.LegacyDataAccess.PublicAddresses = true
+			}
+			_, err = service.DecidePluginPackage(ctx, connect.NewRequest(request))
+			if scenario == "changed-start" || scenario == "changed-access" {
+				require.Error(t, err)
+				require.Empty(t, pluginapp.List())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, enabled, pluginapp.List()[0].Running)
+			access, ok := pluginapp.LegacyPluginDataAccess("proof", row.Digest)
+			require.True(t, ok)
+			require.True(t, access.PrivateMonitoring)
+			require.False(t, access.PublicAddresses)
+		})
+	}
+}
+
 func TestPluginPackageReductionsDoNotNeedConfigured2FA(t *testing.T) {
 	for _, action := range []string{"revoke", "discard"} {
 		t.Run(action, func(t *testing.T) {
