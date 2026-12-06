@@ -37,8 +37,9 @@ other identities cannot authorize an update. Explicitly supplied proofs are
 still consumed for activation and must be valid even if the current grant could cover it. Legacy
 `approved=true` / `permissions_approved=true` cannot grant execution. Tokens,
 Agents and role-only plugin identities cannot approve or manage plugins.
-Switching an already approved plugin off/on reuses its current grant without
-2FA; caller-controlled approval flags cannot grant missing permissions.
+An interactive administrator can turn a plugin off without another 2FA prompt.
+Turning it back on requires scoped 2FA and reuses the current package grant.
+Caller-controlled approval flags cannot grant missing permissions.
 Revocation clears the grant, so enabling afterward requires approval again.
 Revocation and inactive-package discard reduce authority: an interactive human
 administrator can perform them without 2FA, including when no second factor is
