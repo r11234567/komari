@@ -289,8 +289,39 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		c.Status(http.StatusBadGateway)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"status": status, "bodyBase64": base64.StdEncoding.EncodeToString(response.body.Bytes()),
+	safeHeaders := legacyPageSafeResponseHeaders(response.header)
+	payload := gin.H{
+		"status":      status,
+		"bodyBase64":  base64.StdEncoding.EncodeToString(response.body.Bytes()),
 		"contentType": response.header.Get("Content-Type"),
-	})
+	}
+	if len(safeHeaders) > 0 {
+		payload["headers"] = safeHeaders
+	}
+	c.JSON(http.StatusOK, payload)
+}
+
+var legacyPageAllowedResponseHeaders = []string{
+	"Content-Type",
+	"Content-Disposition",
+	"Cache-Control",
+	"ETag",
+	"Last-Modified",
+	"X-Total-Count",
+}
+
+func legacyPageSafeResponseHeaders(src http.Header) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, name := range legacyPageAllowedResponseHeaders {
+		if val := strings.TrimSpace(src.Get(name)); val != "" {
+			out[name] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

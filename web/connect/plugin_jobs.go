@@ -247,6 +247,7 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 			Selected:                slices.Contains(selected, node.UUID),
 			SandboxDiagnostic:       plugin.PluginJobs.SandboxDiagnostic(node.UUID),
 			SandboxDiagnosticDetail: plugin.PluginJobs.SandboxDiagnosticDetail(node.UUID),
+			SupportsPreparePlugin:   plugin.PluginJobs.SupportsPreparePlugin(node.UUID),
 		}
 		statuses := plugin.PluginJobs.TargetStatuses(node.UUID, short, digest, tasks, exports)
 		if isNonLinuxClientOS(node.OS) {

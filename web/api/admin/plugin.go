@@ -82,8 +82,9 @@ func requirePluginAdministrator(c *gin.Context) bool {
 
 var pluginSandboxCheck = struct {
 	sync.Mutex
-	checkedAt time.Time
-	detail    string
+	checkedAt  time.Time
+	detail     string
+	diagnostic string
 }{}
 
 // CheckPluginSandbox probes the same Worker used to start installed plugins.
@@ -98,17 +99,20 @@ func CheckPluginSandbox(c *gin.Context) {
 	}
 	if time.Since(pluginSandboxCheck.checkedAt) >= maxAge {
 		pluginSandboxCheck.detail = ""
+		pluginSandboxCheck.diagnostic = ""
 		if err := plugin.CheckWorkerSandbox(); err != nil {
 			detail := []rune(err.Error())
 			pluginSandboxCheck.detail = string(detail[:min(len(detail), 768)])
+			pluginSandboxCheck.diagnostic = plugin.ClassifyWorkerSandboxError(err)
 		}
 		pluginSandboxCheck.checkedAt = time.Now()
 	}
 	detail := pluginSandboxCheck.detail
+	diagnostic := pluginSandboxCheck.diagnostic
 	checkedAt := pluginSandboxCheck.checkedAt
 	pluginSandboxCheck.Unlock()
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail, "checkedAt": checkedAt,
+	c.JSON(http.StatusOK, gin.H{"ready": detail == "", "detail": detail, "diagnostic": diagnostic, "checkedAt": checkedAt,
 		"docker": strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_DEPLOYMENT")), "docker")})
 }
 

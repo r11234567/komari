@@ -93,12 +93,21 @@
         pending.delete(id);
         try {
           if (!rpc) {
-            const { status, bodyBase64, contentType } = response;
+            const { status, bodyBase64, contentType, headers: bridgedHeaders } = response;
             const body = status === 204 || status === 205 ? null :
               Uint8Array.from(atob(bodyBase64 || ""), (byte) => byte.charCodeAt(0));
+            const resHeaders = new Headers();
+            if (bridgedHeaders && typeof bridgedHeaders === "object") {
+              for (const [k, v] of Object.entries(bridgedHeaders)) {
+                if (typeof v === "string" && v !== "") resHeaders.set(k, v);
+              }
+            }
+            if (!resHeaders.has("Content-Type")) {
+              resHeaders.set("Content-Type", contentType || "application/octet-stream");
+            }
             resolve(new Response(body, {
               status,
-              headers: { "Content-Type": contentType || "application/octet-stream" },
+              headers: resHeaders,
             }));
           } else {
             resolve(new Response(JSON.stringify(response), { headers: { "Content-Type": "application/json" } }));
@@ -113,5 +122,209 @@
       });
     });
   };
+
+  const NativeXMLHttpRequest = window.XMLHttpRequest;
+  if (typeof NativeXMLHttpRequest === "function") {
+    function BridgedXMLHttpRequest() {
+      const listeners = new Map();
+      let requestHeaders = new Headers();
+      let native = null;
+      let bridged = false;
+      let method = "GET";
+      let targetUrl = "";
+      let abortController = null;
+      let responseHeaders = new Headers();
+
+      this.UNSENT = 0;
+      this.OPENED = 1;
+      this.HEADERS_RECEIVED = 2;
+      this.LOADING = 3;
+      this.DONE = 4;
+
+      this.readyState = 0;
+      this.status = 0;
+      this.statusText = "";
+      this.responseURL = "";
+      this.responseType = "";
+      this.responseText = "";
+      this.response = "";
+      this.timeout = 0;
+      this.withCredentials = false;
+      this.onreadystatechange = null;
+      this.onload = null;
+      this.onerror = null;
+      this.onabort = null;
+      this.onloadend = null;
+      this.upload = {};
+
+      const emit = (type) => {
+        const event = typeof Event === "function" ? new Event(type) : { type };
+        const handler = this["on" + type];
+        if (typeof handler === "function") handler.call(this, event);
+        const set = listeners.get(type);
+        if (set) {
+          for (const fn of [...set]) {
+            if (typeof fn === "function") fn.call(this, event);
+            else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(event);
+          }
+        }
+      };
+
+      this.addEventListener = (type, fn) => {
+        if (!fn) return;
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      };
+
+      this.removeEventListener = (type, fn) => {
+        listeners.get(type)?.delete(fn);
+      };
+
+      this.open = (m, url, asyncFlag = true, user, password) => {
+        if (abortController) {
+          abortController.abort();
+          abortController = null;
+        }
+        requestHeaders = new Headers();
+        responseHeaders = new Headers();
+        this.status = 0;
+        this.statusText = "";
+        this.responseText = "";
+        this.response = "";
+        this.responseURL = "";
+        method = String(m || "GET").toUpperCase();
+        targetUrl = String(url ?? "");
+        let parsed;
+        try {
+          parsed = new URL(targetUrl, location.href);
+        } catch {
+          parsed = null;
+        }
+        const local = Boolean(parsed && parsed.origin === parentOrigin && !parsed.username && !parsed.password);
+        const rpc = local && parsed.pathname === "/api/rpc2" && !parsed.search && method === "POST";
+        const http = local && matchesRoute(method, parsed.pathname);
+        if (asyncFlag !== false && !user && !password && (rpc || http)) {
+          bridged = true;
+          native = null;
+          this.readyState = 1;
+          this.responseURL = parsed.href;
+          emit("readystatechange");
+          return;
+        }
+        bridged = false;
+        native = new NativeXMLHttpRequest();
+        native.responseType = this.responseType;
+        native.timeout = this.timeout;
+        native.withCredentials = this.withCredentials;
+        for (const ev of ["readystatechange", "load", "error", "abort", "loadend"]) {
+          native["on" + ev] = () => {
+            this.readyState = native.readyState;
+            this.status = native.status;
+            this.statusText = native.statusText;
+            this.responseURL = native.responseURL;
+            if (native.readyState === 4) {
+              try { this.responseText = native.responseText; } catch {}
+              try { this.response = native.response; } catch {}
+            }
+            emit(ev);
+          };
+        }
+        native.open(m, url, asyncFlag, user, password);
+      };
+
+      this.setRequestHeader = (name, value) => {
+        if (native) return native.setRequestHeader(name, value);
+        requestHeaders.append(name, value);
+      };
+
+      this.getResponseHeader = (name) => {
+        if (native) return native.getResponseHeader(name);
+        return responseHeaders.get(name);
+      };
+
+      this.getAllResponseHeaders = () => {
+        if (native) return native.getAllResponseHeaders();
+        const lines = [];
+        responseHeaders.forEach((value, key) => { lines.push(`${key}: ${value}`); });
+        return lines.length ? lines.join("\r\n") + "\r\n" : "";
+      };
+
+      this.overrideMimeType = (mime) => {
+        if (native) return native.overrideMimeType(mime);
+      };
+
+      this.abort = () => {
+        if (native) return native.abort();
+        if (abortController) abortController.abort();
+      };
+
+      this.send = (body) => {
+        if (native) return native.send(body);
+        if (!bridged) throw new DOMException("XMLHttpRequest is not opened", "InvalidStateError");
+        const controller = new AbortController();
+        abortController = controller;
+        let aborted = false;
+        controller.signal.addEventListener("abort", () => { aborted = true; });
+        void (async () => {
+          try {
+            const payload = body instanceof Blob ? await body.arrayBuffer() : body;
+            const res = await window.fetch(targetUrl, {
+              method,
+              headers: requestHeaders,
+              body: method === "GET" || method === "HEAD" ? undefined : payload ?? undefined,
+            });
+            if (aborted) {
+              this.readyState = 4;
+              emit("readystatechange");
+              emit("abort");
+              emit("loadend");
+              return;
+            }
+            responseHeaders = res.headers;
+            this.status = res.status;
+            this.statusText = res.statusText || "";
+            this.readyState = 2;
+            emit("readystatechange");
+            const buf = await res.arrayBuffer();
+            const text = new TextDecoder().decode(buf);
+            this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
+            switch (this.responseType) {
+              case "arraybuffer":
+                this.response = buf;
+                break;
+              case "blob":
+                this.response = new Blob([buf], { type: res.headers.get("Content-Type") || "application/octet-stream" });
+                break;
+              case "json":
+                try { this.response = JSON.parse(text); } catch { this.response = null; }
+                break;
+              default:
+                this.response = text;
+            }
+            this.readyState = 4;
+            emit("readystatechange");
+            emit("load");
+            emit("loadend");
+          } catch {
+            this.readyState = 4;
+            this.status = 0;
+            emit("readystatechange");
+            emit(aborted ? "abort" : "error");
+            emit("loadend");
+          }
+        })();
+      };
+    }
+    BridgedXMLHttpRequest.UNSENT = 0;
+    BridgedXMLHttpRequest.OPENED = 1;
+    BridgedXMLHttpRequest.HEADERS_RECEIVED = 2;
+    BridgedXMLHttpRequest.LOADING = 3;
+    BridgedXMLHttpRequest.DONE = 4;
+    window.XMLHttpRequest = BridgedXMLHttpRequest;
+  }
 
 })();

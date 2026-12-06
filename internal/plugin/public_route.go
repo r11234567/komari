@@ -22,8 +22,14 @@ func ServePublicRoute(c *gin.Context) bool {
 	short := c.Param("short")
 	target := c.Request.URL.Path
 	method := c.Request.Method
-	if !validShort(short) || !isPublicPluginRoute(method, target) ||
-		!strings.HasPrefix(target, publicPluginRoutePrefix+short+"/") || !bridgeRoutePath(target) {
+	prefix := publicPluginRoutePrefix + short + "/"
+	if !validShort(short) || !isPublicPluginRoute(method, target) || !strings.HasPrefix(target, prefix) {
+		return false
+	}
+	if len(target) > len(prefix) && strings.HasSuffix(target, "/") && !strings.HasSuffix(target, "//") {
+		target = strings.TrimSuffix(target, "/")
+	}
+	if !bridgeRoutePath(target) {
 		return false
 	}
 	inst := global.instanceFor(short)
