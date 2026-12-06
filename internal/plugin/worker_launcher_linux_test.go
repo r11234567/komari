@@ -34,4 +34,14 @@ func TestEnsureAndCheckExtractedWorkerLauncher(t *testing.T) {
 	require.Error(t, checkExtractedWorkerLauncher(target, sum))
 	require.NoError(t, ensureExtractedWorkerLauncher(target, payload, sum))
 	require.NoError(t, checkExtractedWorkerLauncher(target, sum))
+
+	// Symlink binary must be rejected by os.Lstat check.
+	linkTarget := filepath.Join(dir, "link-bwrap")
+	require.NoError(t, os.Symlink(target, linkTarget))
+	require.Error(t, checkExtractedWorkerLauncher(linkTarget, sum))
+
+	// Group/world-writable parent directory must be rejected.
+	require.NoError(t, os.Chmod(dir, 0o777))
+	require.Error(t, checkExtractedWorkerLauncher(target, sum))
+	require.NoError(t, os.Chmod(dir, 0o700))
 }

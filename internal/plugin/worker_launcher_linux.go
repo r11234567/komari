@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/komari-monitor/komari/internal/datadir"
 )
@@ -35,12 +38,32 @@ func openWorkerLauncher() (string, *os.File, error) {
 		return systemWorkerLauncher, nil, err
 	}
 	if extracted, extractErr := extractBundledBubblewrap(); extractErr == nil {
-		if runErr := exec.Command(extracted, "--version").Run(); runErr == nil {
+		probeErr := probeWorkerLauncherUserns(extracted)
+		if probeErr == nil {
 			return extracted, nil, nil
+		}
+		if diag := ClassifyWorkerSandboxError(probeErr); diag == "USERNS_RESTRICTED" || diag == "USERNS_APPARMOR_RESTRICTED" {
+			return "", nil, probeErr
 		}
 	}
 	file, err := openBundledBubblewrap()
 	return "/proc/self/fd/4", file, err
+}
+
+func probeWorkerLauncherUserns(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--unshare-user", "--die-with-parent", "--ro-bind", "/", "/", "--", "/bin/true")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return formatWorkerSandboxError(fmt.Errorf("plugin sandbox bwrap userns probe failed: %s", msg), apparmorUsernsRestricted())
+		}
+		return formatWorkerSandboxError(fmt.Errorf("plugin sandbox bwrap userns probe failed: %w", err), apparmorUsernsRestricted())
+	}
+	return nil
 }
 
 func extractBundledBubblewrap() (string, error) {
@@ -58,6 +81,9 @@ func ensureExtractedWorkerLauncher(target string, payload []byte, sum [32]byte) 
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkExtractedLauncherDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".komari-bwrap-*")
@@ -88,14 +114,31 @@ func ensureExtractedWorkerLauncher(target string, payload []byte, sum [32]byte) 
 	return checkExtractedWorkerLauncher(target, sum)
 }
 
-func checkExtractedWorkerLauncher(path string, expectedSum [32]byte) error {
-	info, err := os.Stat(path)
+func checkExtractedLauncherDir(dir string) error {
+	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	owner, ok := info.Sys().(*syscall.Stat_t)
 	euid := uint32(os.Geteuid())
-	if !ok || (owner.Uid != 0 && owner.Uid != euid) || !info.Mode().IsRegular() ||
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
+		(owner.Uid != 0 && owner.Uid != euid) || info.Mode().Perm()&0o022 != 0 {
+		return errors.New("extracted bubblewrap directory failed permission check")
+	}
+	return nil
+}
+
+func checkExtractedWorkerLauncher(path string, expectedSum [32]byte) error {
+	if err := checkExtractedLauncherDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	euid := uint32(os.Geteuid())
+	if !ok || info.Mode()&os.ModeSymlink != 0 || (owner.Uid != 0 && owner.Uid != euid) || !info.Mode().IsRegular() ||
 		info.Mode().Perm()&0o022 != 0 || info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
 		return errors.New("extracted bubblewrap failed permission check")
 	}

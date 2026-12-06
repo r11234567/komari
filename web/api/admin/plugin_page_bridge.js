@@ -127,7 +127,7 @@
   if (typeof NativeXMLHttpRequest === "function") {
     function BridgedXMLHttpRequest() {
       const listeners = new Map();
-      const requestHeaders = new Headers();
+      let requestHeaders = new Headers();
       let native = null;
       let bridged = false;
       let method = "GET";
@@ -170,8 +170,7 @@
         }
       };
 
-      this.addEventListener = (type, fn, opts) => {
-        if (native) return native.addEventListener(type, fn, opts);
+      this.addEventListener = (type, fn) => {
         if (!fn) return;
         let set = listeners.get(type);
         if (!set) {
@@ -181,12 +180,22 @@
         set.add(fn);
       };
 
-      this.removeEventListener = (type, fn, opts) => {
-        if (native) return native.removeEventListener(type, fn, opts);
+      this.removeEventListener = (type, fn) => {
         listeners.get(type)?.delete(fn);
       };
 
       this.open = (m, url, asyncFlag = true, user, password) => {
+        if (abortController) {
+          abortController.abort();
+          abortController = null;
+        }
+        requestHeaders = new Headers();
+        responseHeaders = new Headers();
+        this.status = 0;
+        this.statusText = "";
+        this.responseText = "";
+        this.response = "";
+        this.responseURL = "";
         method = String(m || "GET").toUpperCase();
         targetUrl = String(url ?? "");
         let parsed;
@@ -211,9 +220,6 @@
         native.responseType = this.responseType;
         native.timeout = this.timeout;
         native.withCredentials = this.withCredentials;
-        for (const [type, set] of listeners.entries()) {
-          for (const fn of set) native.addEventListener(type, fn);
-        }
         for (const ev of ["readystatechange", "load", "error", "abort", "loadend"]) {
           native["on" + ev] = () => {
             this.readyState = native.readyState;
@@ -232,7 +238,7 @@
 
       this.setRequestHeader = (name, value) => {
         if (native) return native.setRequestHeader(name, value);
-        requestHeaders.set(name, value);
+        requestHeaders.append(name, value);
       };
 
       this.getResponseHeader = (name) => {
@@ -256,58 +262,61 @@
         if (abortController) abortController.abort();
       };
 
-      this.send = async (body) => {
+      this.send = (body) => {
         if (native) return native.send(body);
         if (!bridged) throw new DOMException("XMLHttpRequest is not opened", "InvalidStateError");
-        abortController = new AbortController();
+        const controller = new AbortController();
+        abortController = controller;
         let aborted = false;
-        abortController.signal.addEventListener("abort", () => { aborted = true; });
-        try {
-          const payload = body instanceof Blob ? await body.arrayBuffer() : body;
-          const res = await window.fetch(targetUrl, {
-            method,
-            headers: requestHeaders,
-            body: method === "GET" || method === "HEAD" ? undefined : payload ?? undefined,
-          });
-          if (aborted) {
+        controller.signal.addEventListener("abort", () => { aborted = true; });
+        void (async () => {
+          try {
+            const payload = body instanceof Blob ? await body.arrayBuffer() : body;
+            const res = await window.fetch(targetUrl, {
+              method,
+              headers: requestHeaders,
+              body: method === "GET" || method === "HEAD" ? undefined : payload ?? undefined,
+            });
+            if (aborted) {
+              this.readyState = 4;
+              emit("readystatechange");
+              emit("abort");
+              emit("loadend");
+              return;
+            }
+            responseHeaders = res.headers;
+            this.status = res.status;
+            this.statusText = res.statusText || "";
+            this.readyState = 2;
+            emit("readystatechange");
+            const buf = await res.arrayBuffer();
+            const text = new TextDecoder().decode(buf);
+            this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
+            switch (this.responseType) {
+              case "arraybuffer":
+                this.response = buf;
+                break;
+              case "blob":
+                this.response = new Blob([buf], { type: res.headers.get("Content-Type") || "application/octet-stream" });
+                break;
+              case "json":
+                try { this.response = JSON.parse(text); } catch { this.response = null; }
+                break;
+              default:
+                this.response = text;
+            }
             this.readyState = 4;
             emit("readystatechange");
-            emit("abort");
+            emit("load");
             emit("loadend");
-            return;
+          } catch {
+            this.readyState = 4;
+            this.status = 0;
+            emit("readystatechange");
+            emit(aborted ? "abort" : "error");
+            emit("loadend");
           }
-          responseHeaders = res.headers;
-          this.status = res.status;
-          this.statusText = res.statusText || "";
-          this.readyState = 2;
-          emit("readystatechange");
-          const buf = await res.arrayBuffer();
-          const text = new TextDecoder().decode(buf);
-          this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
-          switch (this.responseType) {
-            case "arraybuffer":
-              this.response = buf;
-              break;
-            case "blob":
-              this.response = new Blob([buf], { type: res.headers.get("Content-Type") || "application/octet-stream" });
-              break;
-            case "json":
-              try { this.response = JSON.parse(text); } catch { this.response = null; }
-              break;
-            default:
-              this.response = text;
-          }
-          this.readyState = 4;
-          emit("readystatechange");
-          emit("load");
-          emit("loadend");
-        } catch {
-          this.readyState = 4;
-          this.status = 0;
-          emit("readystatechange");
-          emit(aborted ? "abort" : "error");
-          emit("loadend");
-        }
+        })();
       };
     }
     BridgedXMLHttpRequest.UNSENT = 0;

@@ -81,14 +81,14 @@ func CheckWorkerSandbox() error {
 	logs := newLogBuffer(defaultLogBufferSize)
 	process, err := startPluginProcess(ctx, executable, dir, storage, "", "", []string{WorkerProcessArg}, logs)
 	if err != nil {
-		return err
+		return formatWorkerSandboxError(err, apparmorUsernsRestricted())
 	}
 	defer process.Close()
 	peer := startWorkerControl(ctx, process.output, process.input, nil)
 	var ready bool
 	if err := peer.call(ctx, "worker.ready", nil, &ready); err != nil || !ready {
 		process.Close()
-		return fmt.Errorf("plugin Worker sandbox is unavailable: %v (%s)", err, strings.TrimSpace(logs.String()))
+		return formatWorkerSandboxError(fmt.Errorf("plugin Worker sandbox is unavailable: %v (%s)", err, strings.TrimSpace(logs.String())), apparmorUsernsRestricted())
 	}
 	return nil
 }
