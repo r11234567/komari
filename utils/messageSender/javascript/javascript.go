@@ -11,12 +11,9 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/internal/datadir"
-	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/internal/outboundpolicy"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
-	netmodule "github.com/komari-monitor/komari/pkg/jsruntime/net"
 	"github.com/komari-monitor/komari/utils/messageSender"
-	"github.com/komari-monitor/komari/utils/messageSender/outboundhttp"
-	"gorm.io/gorm"
 )
 
 // DataDir confines notification scripts' filesystem and local module access.
@@ -28,11 +25,9 @@ const ChannelID = "Javascript"
 const executionTimeout = 30 * time.Second
 
 type JavaScriptSender struct {
-	mu                sync.Mutex
-	script            string
-	targets           string
-	targetsConfigured bool
-	runtime           *jsruntime.Runtime
+	mu      sync.Mutex
+	script  string
+	runtime *jsruntime.Runtime
 }
 
 func (j *JavaScriptSender) Send(ctx context.Context, notification messageSender.Notification, config map[string]any) error {
@@ -65,12 +60,7 @@ func (j *JavaScriptSender) Send(ctx context.Context, notification messageSender.
 }
 
 func (j *JavaScriptSender) ensureRuntime(script string) error {
-	entries, err := config.GetAs[map[string]string](config.JSSenderPrivateTargetsKey)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
-	}
-	raw, configured := entries["javascript"]
-	if j.runtime != nil && j.script == script && j.targets == raw && j.targetsConfigured == configured {
+	if j.runtime != nil && j.script == script {
 		return nil
 	}
 	j.closeRuntime()
@@ -80,20 +70,11 @@ func (j *JavaScriptSender) ensureRuntime(script string) error {
 	if err := os.MkdirAll(datadir.Resolve(DataDir), 0755); err != nil {
 		return fmt.Errorf("create JavaScript notification directory: %w", err)
 	}
-	var targets netmodule.PrivateTargets
-	if configured {
-		targets, err = netmodule.ParsePrivateTargets(raw)
-		if err != nil {
-			return err
-		}
-	}
 	runtime, err := jsruntime.New(script, jsruntime.Options{
-		BaseDir:         datadir.Resolve(DataDir),
-		NodeJS:          true,
-		Timeout:         executionTimeout,
-		HTTPClient:      outboundhttp.NewClient(executionTimeout),
-		AllowPrivateNet: strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_JS_SENDER_ALLOW_PRIVATE_NET")), "true"),
-		PrivateTargets:  targets,
+		BaseDir:      datadir.Resolve(DataDir),
+		NodeJS:       true,
+		Timeout:      executionTimeout,
+		OutboundDial: outboundpolicy.DialIntegration,
 	})
 	if err != nil {
 		return err
@@ -103,7 +84,6 @@ func (j *JavaScriptSender) ensureRuntime(script string) error {
 		return errors.New("sendMessage function not defined or not callable in script")
 	}
 	j.script = script
-	j.targets, j.targetsConfigured = raw, configured
 	j.runtime = runtime
 	return nil
 }

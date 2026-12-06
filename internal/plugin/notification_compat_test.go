@@ -35,7 +35,6 @@ func TestOriginalNotificationPackagesDeliverToLocalFixtures(t *testing.T) {
 	withTempDataDir(t)
 	Init(gin.New())
 	// Only the test instances may contact the synthetic local providers.
-	t.Setenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET", "true")
 	notification := messageSender.Notification{Title: "Compatibility title", Message: "Compatibility body"}
 
 	for _, fixture := range []struct {
@@ -103,7 +102,6 @@ func TestOriginalEmailNotificationPackageUsesSTARTTLS(t *testing.T) {
 	}
 	withTempDataDir(t)
 	Init(gin.New())
-	t.Setenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET", "true")
 	certificate := httptest.NewTLSServer(http.NotFoundHandler())
 	defer certificate.Close()
 	pool := x509.NewCertPool()

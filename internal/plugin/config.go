@@ -49,6 +49,10 @@ func savedConfiguration(short string) (map[string]any, error) {
 	return data, nil
 }
 
+func deleteConfiguration(short string) error {
+	return dbcore.GetDBInstance().Delete(&models.PluginConfiguration{Short: short}).Error
+}
+
 // mergeConfigurationDefaults fills manifest-declared defaults for keys that
 // are missing from the saved values, following the theme merge rules.
 func mergeConfigurationDefaults(values map[string]any, items []models.ManagedThemeConfigurationItem) {

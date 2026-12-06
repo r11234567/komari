@@ -31,9 +31,12 @@ type pluginProcess struct {
 }
 
 func startPluginProcess(ctx context.Context, executable, packageDir, storageDir, egress, streams string, args []string, logs io.Writer) (*pluginProcess, error) {
-	const launcher = "/usr/bin/bwrap"
-	if err := checkWorkerLauncher(launcher); err != nil {
+	launcher, bundled, err := openWorkerLauncher()
+	if err != nil {
 		return nil, fmt.Errorf("plugin sandbox: %w", err)
+	}
+	if bundled != nil {
+		defer bundled.Close()
 	}
 	libraries, err := workerLibraries(executable)
 	if err != nil {
@@ -71,6 +74,10 @@ func startPluginProcess(ctx context.Context, executable, packageDir, storageDir,
 	options = append(options, args...)
 	cmd := exec.CommandContext(ctx, launcher, options...)
 	cmd.ExtraFiles = []*os.File{filter}
+	if bundled != nil {
+		// Keep the seccomp filter at fd 3 and the launcher at fd 4.
+		cmd.ExtraFiles = append(cmd.ExtraFiles, bundled)
+	}
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stderr = logs
 	cmd.WaitDelay = time.Second

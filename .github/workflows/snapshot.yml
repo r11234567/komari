@@ -191,7 +191,12 @@ jobs:
         run: |
           set -euo pipefail
           version_hash="${GITHUB_SHA::7}"
-          go build -trimpath \
+          tags=()
+          if [[ "$GOOS" == linux ]]; then
+            bash scripts/release/bundle-bubblewrap.sh "$GOARCH"
+            tags=(-tags bundled_bubblewrap)
+          fi
+          go build "${tags[@]}" -trimpath \
             -ldflags="-s -w -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${version_hash}" \
             -o "komari-${GOOS}-${GOARCH}${{ matrix.extension }}"
 

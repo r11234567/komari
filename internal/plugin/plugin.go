@@ -34,14 +34,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/datadir"
-	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/internal/outboundpolicy"
 	"github.com/komari-monitor/komari/pkg/corn"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
-	netmodule "github.com/komari-monitor/komari/pkg/jsruntime/net"
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/connection"
-	"gorm.io/gorm"
 )
 
 // DataDir is the on-disk root for installed plugins, mirroring the theme
@@ -187,10 +185,14 @@ var global = &Manager{
 	logs:      make(map[string]*LogBuffer),
 }
 
-// Init wires the manager to the HTTP engine and into every WebSocket
-// connection. It must be called before any plugin is loaded.
+// Init wires the manager into WebSocket connections and optionally mounts
+// custom routes on a dedicated public engine. The public plugin namespace and
+// admin page bridge dispatch their own requests in either mode.
 func Init(engine *gin.Engine) {
 	global.mu.Lock()
+	if global.engine != engine {
+		clear(global.routes)
+	}
 	global.engine = engine
 	global.mu.Unlock()
 	connection.SetFrameInterceptor(global)
@@ -216,6 +218,31 @@ func SetEnabled(short string, enabled, approved bool) error {
 	return global.setEnabled(short, enabled, approved)
 }
 
+func SetEnabledWithAuthorization(short string, authorize func() error) error {
+	packageMu.Lock()
+	defer packageMu.Unlock()
+	if !validShort(short) {
+		return ErrNotInstalled
+	}
+	info, err := readManifest(short)
+	if err != nil {
+		return err
+	}
+	state := global.stateStore().get(short)
+	if !packageApproved(short, state) ||
+		permissionsRequireApproval(info.Permissions) && state.ApprovedPermissionsHash != approvalPermissionsHash(info.Permissions) {
+		return ErrPermissionApprovalRequired
+	}
+	review, err := readPackage(state.ApprovedPackageDigest)
+	if err != nil || review.Revoked || legacyReviewRequired(review) {
+		return ErrPermissionApprovalRequired
+	}
+	if err := authorize(); err != nil {
+		return err
+	}
+	return global.setEnabled(short, true, false)
+}
+
 // Reload unloads and loads an enabled plugin. The load hook completes before
 // this function returns; a failed load is persisted as the plugin's last
 // error and disables the plugin, matching the normal enable/startup path.
@@ -237,35 +264,32 @@ func List() []Info {
 	return global.list()
 }
 
-// WithDisabled holds the package lifecycle lock through the settings write.
-func WithDisabled(short string, save func() error) error {
-	if global.worker {
-		return errors.New("manage private network grants in the plugin's settings")
-	}
-	packageMu.Lock()
-	defer packageMu.Unlock()
-	if _, err := readManifest(short); err != nil {
-		return fmt.Errorf("select an installed plugin: %w", err)
-	}
-	if global.stateStore().get(short).Enabled || global.instanceFor(short) != nil {
-		return errors.New("disable the plugin before changing its network permissions")
-	}
-	return save()
-}
-
 // GetLogs returns the bounded log buffer of one plugin.
 func GetLogs(short string) string {
 	return global.getLogs(short)
 }
 
+func ClearLogs(short string) error {
+	if !validShort(short) {
+		return ErrNotInstalled
+	}
+	global.logsMu.Lock()
+	defer global.logsMu.Unlock()
+	if logs := global.logs[short]; logs != nil {
+		logs.Reset()
+	}
+	return nil
+}
+
 // Delete removes an installed plugin and its persisted state.
 func Delete(short string) error {
+	return Uninstall(short, false)
+}
+
+func Uninstall(short string, keepConfigurationAndStorage bool) error {
 	packageMu.Lock()
 	defer packageMu.Unlock()
-	if err := global.delete(short); err != nil {
-		return err
-	}
-	return deleteRetainedPackages(short)
+	return global.delete(short, keepConfigurationAndStorage)
 }
 
 // WrapHandler installs the plugin HTTP hook chain around the application
@@ -423,26 +447,11 @@ func (m *Manager) load(short string) error {
 		return nil
 	}
 
-	privateTargetsByPlugin, err := config.GetAs[map[string]string](config.PluginPrivateTargetsKey)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		m.dropInstance(short, inst)
-		return err
-	}
-	var privateTargets netmodule.PrivateTargets
-	if raw, ok := privateTargetsByPlugin[short]; ok {
-		parsed, err := netmodule.ParsePrivateTargets(raw)
-		if err != nil {
-			m.dropInstance(short, inst)
-			return err
-		}
-		privateTargets = parsed
-	}
 	opts := jsruntime.Options{
 		BaseDir:             dir,
 		StorageDir:          storageDir,
 		NodeJS:              info.Permissions.Node,
-		AllowPrivateNet:     strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_PLUGIN_ALLOW_PRIVATE_NET")), "true"),
-		PrivateTargets:      privateTargets,
+		OutboundDial:        outboundpolicy.DialIntegration,
 		MaxHTTPBodyBytes:    info.Permissions.MaxHTTPBodyBytes,
 		MaxChildOutputBytes: info.Permissions.MaxChildOutputBytes,
 		Timeout:             time.Duration(info.Permissions.TimeoutSeconds) * time.Second,
@@ -830,7 +839,7 @@ func LegacyReviewRequiredPlugins() []string {
 // Delete removes an installed plugin: it unloads the runtime, deletes the
 // plugin directory and clears its persisted state. Registered gin route
 // slots stay inert (404) until the server restarts.
-func (m *Manager) delete(short string) error {
+func (m *Manager) delete(short string, keepConfigurationAndStorage bool) error {
 	if err := m.unload(short); err != nil && !errors.Is(err, errNotLoaded) {
 		return err
 	}
@@ -838,19 +847,38 @@ func (m *Manager) delete(short string) error {
 		return fmt.Errorf("invalid plugin short %q", short)
 	}
 	dir := filepath.Join(datadir.Resolve(DataDir), short)
+	if _, err := os.Stat(journalPath(short)); !os.IsNotExist(err) {
+		return errors.New("plugin activation recovery is pending")
+	}
 	if _, err := os.Stat(dir); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("%w: %q", ErrNotInstalled, short)
 		}
 		return err
 	}
+	// Persist the disable before removing files so failures keep the
+	// installation stopped and can be retried from the same screen.
+	if err := m.stateStore().set(short, PluginState{}); err != nil {
+		return err
+	}
+	if !keepConfigurationAndStorage {
+		if err := deleteConfiguration(short); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(filepath.Join(datadir.Resolve(StorageDir), short)); err != nil {
+			return err
+		}
+	}
+	if err := deleteRetainedPackages(short); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(datadir.Resolve(StorageDir), short)); err != nil {
-		return err
-	}
 	m.stateStore().delete(short)
+	m.logsMu.Lock()
+	delete(m.logs, short)
+	m.logsMu.Unlock()
 	return nil
 }
 

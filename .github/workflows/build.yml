@@ -201,7 +201,10 @@ jobs:
       - name: Restore the generated frontend
         uses: ./.github/actions/restore-frontend
       - name: Compile the complete server with the newly generated embedded UI
-        run: bash scripts/ci/run-audit-check.sh integrated-build go build -trimpath -o "${RUNNER_TEMP}/komari-audit"
+        run: |
+          bash scripts/release/bundle-bubblewrap.sh "$(go env GOARCH)"
+          bash scripts/ci/run-audit-check.sh integrated-build go build -tags bundled_bubblewrap -trimpath -o "${RUNNER_TEMP}/komari-audit"
+          bash scripts/ci/run-audit-check.sh bundled-launcher go test -tags bundled_bubblewrap -run '^TestBundledBubblewrapLaunches$' ./internal/plugin
         env:
           GOMAXPROCS: '2'
           GOMEMLIMIT: 3GiB

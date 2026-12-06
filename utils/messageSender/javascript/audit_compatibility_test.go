@@ -4,11 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/utils/messageSender"
 )
 
@@ -61,8 +62,11 @@ func TestAuditJavaScriptEventCallbackPreservesJSONFields(t *testing.T) {
 	}
 }
 
-func TestJavaScriptSenderBlocksPrivateNetByDefault(t *testing.T) {
-	t.Setenv("KOMARI_JS_SENDER_ALLOW_PRIVATE_NET", "")
+func TestJavaScriptSenderReachesLocalServiceWithMarketProtectionEnabled(t *testing.T) {
+	dbcore.GetDBInstance()
+	if err := config.Set(config.SSRFProtectionEnabledKey, true); err != nil {
+		t.Fatal(err)
+	}
 	oldDataDir := DataDir
 	DataDir = t.TempDir()
 	t.Cleanup(func() { DataDir = oldDataDir })
@@ -85,10 +89,10 @@ func TestJavaScriptSenderBlocksPrivateNetByDefault(t *testing.T) {
 	err := sender.Send(context.Background(), messageSender.Notification{
 		Message: srv.URL,
 	}, map[string]any{"script": script})
-	if err == nil || !strings.Contains(err.Error(), "forbidden") {
-		t.Fatalf("expected private-net SSRF block by default, got err=%v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if hit.Load() {
-		t.Fatal("loopback server was reached despite default private-net block")
+	if !hit.Load() {
+		t.Fatal("local notification service was not reached")
 	}
 }

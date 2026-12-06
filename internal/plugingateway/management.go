@@ -57,12 +57,14 @@ func SetEnabled(ctx context.Context, short string, enabled bool) error {
 		return ErrPermissionDenied
 	}
 	if enabled {
-		if err := credentialaction.RequireAction(ctx, "plugin:set-enabled", short, "true"); err != nil {
-			return errors.Join(ErrPermissionDenied, err)
-		}
+		return plugin.SetEnabledWithAuthorization(short, func() error {
+			if err := credentialaction.RequireAction(ctx, "plugin:set-enabled", short, "true"); err != nil {
+				return errors.Join(ErrPermissionDenied, err)
+			}
+			return nil
+		})
 	}
-	// Package approval remains a separate authorization.
-	return plugin.SetEnabled(short, enabled, false)
+	return plugin.SetEnabled(short, false, false)
 }
 
 func Logs(ctx context.Context, short string) (string, error) {
@@ -74,6 +76,10 @@ func Logs(ctx context.Context, short string) (string, error) {
 }
 
 func Delete(ctx context.Context, short string) error {
+	return Uninstall(ctx, short, false)
+}
+
+func Uninstall(ctx context.Context, short string, keepConfigurationAndStorage bool) error {
 	short, err := authorize(ctx, short, true)
 	if err != nil {
 		return err
@@ -82,7 +88,7 @@ func Delete(ctx context.Context, short string) error {
 	if meta.Principal.Type != rpc.PrincipalUser || meta.Principal.UserUUID == "" || meta.Principal.IsAPIKey {
 		return ErrPermissionDenied
 	}
-	return plugin.Delete(short)
+	return plugin.Uninstall(short, keepConfigurationAndStorage)
 }
 
 func Configuration(ctx context.Context, short string) (models.Configuration, map[string]any, error) {

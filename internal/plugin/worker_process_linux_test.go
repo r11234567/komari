@@ -14,11 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -90,12 +88,7 @@ func TestSandboxWorkerProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Remove(dir) })
-		broker, err := startWorkerEgress(ctx, dir, func(endpoint string, ip netip.Addr) (EgressGrant, bool, bool) {
-			grant := EgressGrant{Endpoint: endpoint, IP: "127.0.0.1"}
-			known := endpoint == strings.TrimPrefix(provider.URL, "http://") ||
-				smtpConfig != nil && endpoint == fmt.Sprintf("127.0.0.1:%d", smtpConfig["port"])
-			return grant, allow && known && grant.matchesIP(ip), allow && known
-		})
+		broker, err := startWorkerEgress(ctx, dir, func() bool { return allow })
 		if err != nil {
 			t.Fatal(err)
 		}

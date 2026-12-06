@@ -22,16 +22,13 @@ import (
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/internal/passkeycredential"
-	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/config"
-	netmodule "github.com/komari-monitor/komari/pkg/jsruntime/net"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	publicweb "github.com/komari-monitor/komari/web/public"
 	"github.com/komari-monitor/komari/web/security"
 	"github.com/komari-monitor/komari/web/signonauth"
-	"gorm.io/gorm"
 )
 
 const passkeyHTTPSOriginSetting = "passkey_https_origin"
@@ -221,7 +218,6 @@ var sensitiveSettingKeys = []string{
 	config.HTTPSRedirectHTTPKey, config.HTTPSCertificatePathKey, config.HTTPSPrivateKeyPathKey,
 	config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey,
 	config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey,
-	config.PluginPrivateTargetsKey, config.JSSenderPrivateTargetsKey,
 	config.SharedOriginThemesKey, config.DashboardIsolationKey,
 }
 
@@ -294,26 +290,6 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				return nil, rpc.MakeError(rpc.InvalidParams, "save each network setting separately", nil)
 			}
 			return saveNetworkSetting(ctx, key, strings.TrimSpace(text))
-		}
-	}
-	var pluginID, pluginTargets string
-	for _, setting := range []string{config.PluginPrivateTargetsKey, config.JSSenderPrivateTargetsKey} {
-		if value, ok := cfg[setting]; ok {
-			// Bind verification to the exact submitted string. Store a map so
-			// each plugin can be changed without broadening any other grant.
-			value, _ := value.(string)
-			id, raw, ok := strings.Cut(value, "\n")
-			if !ok || id == "" || (setting == config.JSSenderPrivateTargetsKey && id != "javascript") {
-				return nil, rpc.MakeError(rpc.InvalidParams, "select a script and enter its permitted private destinations", nil)
-			}
-			if _, err := netmodule.ParsePrivateTargets(raw); err != nil {
-				return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
-			}
-			if setting == config.PluginPrivateTargetsKey {
-				pluginID, pluginTargets = id, strings.TrimSpace(raw)
-				continue
-			}
-			cfg[setting] = map[string]string{id: strings.TrimSpace(raw)}
 		}
 	}
 	if _, found := cfg[config.RetiredAdminKey]; found {
@@ -402,6 +378,8 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	// Ignore retired controls submitted by an older cached frontend. The
 	// startup normalizer keeps their persisted compatibility values fixed.
 	delete(cfg, config.LowResourceModeKey)
+	delete(cfg, "plugin_private_targets")
+	delete(cfg, "js_sender_private_targets")
 	delete(cfg, metricstore.MetricDownsamplingEnabledKey)
 	delete(cfg, "panel_isolation_mode")
 	delete(cfg, "panel_listen_enabled")
@@ -460,24 +438,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		cancel()
 	}
 
-	save := func() error { return messageSender.SaveSettings(cfg) }
-	if pluginID != "" {
-		save = func() error {
-			return plugin.WithDisabled(pluginID, func() error {
-				entries, err := config.GetAs[map[string]string](config.PluginPrivateTargetsKey)
-				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
-				}
-				if entries == nil {
-					entries = make(map[string]string)
-				}
-				entries[pluginID] = pluginTargets
-				cfg[config.PluginPrivateTargetsKey] = entries
-				return messageSender.SaveSettings(cfg)
-			})
-		}
-	}
-	if err := save(); err != nil {
+	if err := messageSender.SaveSettings(cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to update settings: "+err.Error(), nil)
 	}
 	if _, ok := cfg[config.AgentLegacyTransportKey]; ok {

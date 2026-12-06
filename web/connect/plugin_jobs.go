@@ -229,7 +229,7 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 	seen := make(map[string]bool, len(selected))
 	for _, node := range nodes {
 		target := &pluginjobv1.PluginJobTarget{AgentId: node.UUID, Name: node.Name, Selected: slices.Contains(selected, node.UUID)}
-		_, statuses := plugin.PluginJobs.LiveStatus(node.UUID, short, digest, tasks, exports)
+		statuses := plugin.PluginJobs.TargetStatuses(node.UUID, short, digest, tasks, exports)
 		seen[node.UUID] = true
 		target.Tasks = statuses
 		if len(target.Tasks) > 0 {

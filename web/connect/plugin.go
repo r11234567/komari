@@ -7,10 +7,12 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	pluginapp "github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/internal/plugingateway"
+	"github.com/komari-monitor/komari/pkg/rpc"
 	pluginv1 "github.com/r11234567/komari-proto/gen/go/komari/plugin/v1"
 	pluginv1connect "github.com/r11234567/komari-proto/gen/go/komari/plugin/v1/pluginv1connect"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -58,7 +60,21 @@ func (s *pluginService) GetPluginLogs(ctx context.Context, req *connect.Request[
 	if err != nil {
 		return nil, pluginGatewayConnectError(err)
 	}
-	return connect.NewResponse(&pluginv1.GetPluginLogsResponse{Logs: logs}), nil
+	response := connect.NewResponse(&pluginv1.GetPluginLogsResponse{Logs: logs})
+	response.Header().Set("Cache-Control", "no-store")
+	return response, nil
+}
+
+func (s *pluginService) ClearPluginLogs(ctx context.Context, req *connect.Request[pluginv1.ClearPluginLogsRequest]) (*connect.Response[pluginv1.ClearPluginLogsResponse], error) {
+	owner, err := pluginHuman(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := pluginapp.ClearLogs(req.Msg.ShortName); err != nil {
+		return nil, pluginGatewayConnectError(err)
+	}
+	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "clear plugin logs:"+req.Msg.ShortName, "info")
+	return connect.NewResponse(&pluginv1.ClearPluginLogsResponse{}), nil
 }
 
 func (s *pluginService) DeletePlugin(ctx context.Context, req *connect.Request[pluginv1.DeletePluginRequest]) (*connect.Response[pluginv1.DeletePluginResponse], error) {
@@ -66,7 +82,7 @@ func (s *pluginService) DeletePlugin(ctx context.Context, req *connect.Request[p
 	if err != nil {
 		return nil, err
 	}
-	if err := plugingateway.Delete(ctx, short); err != nil {
+	if err := plugingateway.Uninstall(ctx, short, req.Msg.KeepConfigurationAndStorage); err != nil {
 		if errors.Is(err, pluginapp.ErrNotInstalled) {
 			return nil, connectError(connect.CodeNotFound, err)
 		}

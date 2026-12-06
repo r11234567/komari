@@ -14,8 +14,7 @@ type LegacyDataAccess struct {
 }
 
 func legacyDataEligible(review PackageReview) bool {
-	return review.Plugin.APIVersion < 2 && review.Plugin.Permissions.AllowSystemRPC &&
-		review.ApprovedAt != nil && !review.Revoked && !legacyReviewRequired(review)
+	return canReviewLegacyData(review) && review.ApprovedAt != nil && !review.Revoked
 }
 
 func (access LegacyDataAccess) Targets(short, digest string) []string {

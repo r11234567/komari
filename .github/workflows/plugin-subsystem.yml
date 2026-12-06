@@ -39,11 +39,12 @@ jobs:
           export KOMARI_TEST_MARKET_DIR="$RUNNER_TEMP/komari-v1-market"
           export KOMARI_TEST_LEGACY_CPU_ZIP="$KOMARI_TEST_MARKET_DIR/cpu-steal-monitor.zip"
           export KOMARI_TEST_V1_BROWSER="$GITHUB_WORKSPACE/scripts/ci/v1-plugin-pages.mjs"
-          scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
-      - name: Worker control, network grants and cancellation
+          scripts/ci/run-go-tests.sh ./internal/outboundpolicy ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./utils/messageSender/javascript ./web/rpc/jsonrpc
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-public-routes scripts/ci/run-go-tests.sh -run '^TestProductionRouterServesPublicPluginReadsInCombinedMode$' ./cmd
+      - name: Worker control, outbound connections and cancellation
         if: ${{ inputs.package_security_only != true }}
         run: |
-          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress|PluginEgress)' ./internal/plugin
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress)' ./internal/plugin
       - name: Install Zig for the Docker image
         if: ${{ inputs.package_security_only != true }}
         uses: ./.github/actions/setup-zig
@@ -52,11 +53,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" go build -trimpath -o komari-linux-amd64
+          bash scripts/release/bundle-bubblewrap.sh amd64
+          CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" go build -tags bundled_bubblewrap -trimpath -o komari-linux-amd64
           docker build --build-arg TARGETOS=linux --build-arg TARGETARCH=amd64 -t komari-plugin-ci:local .
-          profiles="$GITHUB_WORKSPACE/deploy/plugin-sandbox"
+          profiles="$RUNNER_TEMP/komari-plugin-sandbox"
+          container="$(docker create komari-plugin-ci:local)"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/share/komari-plugin-sandbox" "$profiles"
+          diff -r --exclude=files.go deploy/plugin-sandbox "$profiles"
           sudo apparmor_parser -r "$profiles/komari-plugin-docker.apparmor"
-          trap 'sudo apparmor_parser -R "$profiles/komari-plugin-docker.apparmor"' EXIT
+          trap 'sudo apparmor_parser -R "$profiles/komari-plugin-docker.apparmor"; docker rm -f "$container" >/dev/null' EXIT
           export KOMARI_IMAGE=komari-plugin-ci:local
           export KOMARI_DATA="$(mktemp -d "$RUNNER_TEMP/komari-plugin-data.XXXXXXXX")"
           export KOMARI_UID="$(id -u)" KOMARI_GID="$(id -g)"

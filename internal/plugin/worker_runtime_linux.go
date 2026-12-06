@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -133,21 +132,8 @@ func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest str
 		}
 	}()
 	approvedDigest := receiptDigest(inst.info.Short)
-	worker.egress, err = startWorkerEgress(ctx, socketDir, func(endpoint string, ip netip.Addr) (EgressGrant, bool, bool) {
-		state := m.stateStore().get(inst.info.Short)
-		if inst.ctx.Err() != nil || approvedDigest == "" || state.ApprovedPackageDigest != approvedDigest {
-			return EgressGrant{}, false, true
-		}
-		hasPolicy := false
-		for _, grant := range state.WorkerEgressGrants {
-			if grant.Endpoint == endpoint {
-				hasPolicy = true
-				if grant.matchesIP(ip) {
-					return grant, true, true
-				}
-			}
-		}
-		return EgressGrant{}, false, hasPolicy
+	worker.egress, err = startWorkerEgress(ctx, socketDir, func() bool {
+		return inst.ctx.Err() == nil && approvedDigest != "" && m.stateStore().get(info.Short).ApprovedPackageDigest == approvedDigest
 	})
 	if err != nil {
 		return nil, err
@@ -204,18 +190,6 @@ func startManagedPluginWorker(m *Manager, inst *Instance, storageDir, digest str
 	inst.mu.Unlock()
 	go worker.watch(m, inst, logs)
 	return worker, nil
-}
-
-func closeWorkerEgressGrant(short string, grant EgressGrant) {
-	inst := global.instanceFor(short)
-	if inst == nil {
-		return
-	}
-	inst.mu.RLock()
-	defer inst.mu.RUnlock()
-	if worker, ok := inst.runtime.(*managedPluginWorker); ok {
-		worker.egress.revoke(grant)
-	}
 }
 
 func (w *managedPluginWorker) watch(m *Manager, inst *Instance, logs *LogBuffer) {

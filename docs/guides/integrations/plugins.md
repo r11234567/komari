@@ -78,10 +78,11 @@ still run in the public site's browser origin.
 
 ## Worker requirements
 
-Server-side plugins require Linux with user and network namespaces and a
-root-owned, non-setuid Bubblewrap at `/usr/bin/bwrap`. The panel account must
-be able to start that sandbox and bind the plugin's package and storage
-directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
+Server-side plugins require Linux with user and network namespaces. Native Linux
+release and snapshot binaries bundle Bubblewrap. A root-owned, non-setuid
+`/usr/bin/bwrap` takes precedence and is required for ordinary source builds.
+The panel account must be able to start the sandbox and bind the plugin's package
+and storage directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
 including non-Linux systems, plugin startup fails and Plugin Management
 shows the error. The rest of the panel can still start.
 
@@ -90,36 +91,33 @@ writable data mappings, a Go memory target of 192 MiB, and a Go thread
 limit of 32. The Worker exits when its measured Go memory exceeds
 320 MiB. The data segment limit does not bound total RSS or disk use.
 
-Containers need a sandbox configuration that permits the nested namespaces
-and mounts. Docker's default seccomp profile blocks the namespace creation
-required by Bubblewrap. On Linux Docker Engine with AppArmor, use the
-[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md).
+The Docker image ships Bubblewrap and the
+[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md)
+under `/usr/share/komari-plugin-sandbox`. Apply those profiles on a Linux Docker
+Engine with AppArmor to allow the nested namespaces and mounts.
 The example runs the panel as a non-root user with all Docker capabilities
 dropped. For managed containers, use a host-approved profile or run plugins
 on a native Linux panel.
 Open Plugin Management for the sandbox status, or run
 `/app/komari plugin-sandbox-check` as the panel user in the container.
-To allow a plugin to reach a private service, open **Private network** on
-that plugin and approve the exact TCP host and port. Use a fixed destination IP
-for services with stable addresses, including shared IPv4 addresses on Tailscale.
-For a container whose address changes, enter its DNS name and the CIDR of its
-private network. Every connection is checked against the approved destination.
-Grants apply to the installed package digest. After a package update, select
-the previous destinations you still trust and approve them together.
-Deployments that set `KOMARI_PLUGIN_ALLOW_PRIVATE_NET` must migrate the
-required destinations to individual plugin grants.
+The Worker can connect to internal services using their normal hostnames or
+addresses. No separate plugin allowlist is required. The Worker still checks
+resolved addresses and blocks Komari's listeners and cloud metadata endpoints.
+This policy is independent of the SSRF setting for market downloads.
 
 ## V1 packages
 
-Upload the upstream ZIP or select it in the market. Review the package and its
-requested permissions before enabling it. Updates that change permissions or
-the content of a package with selected Agent targets need fresh approval.
+Upload the upstream ZIP or select it in the market. Choose whether to start
+the plugin in its package review. The same verification covers that choice and
+any optional access to private monitoring data or complete public node addresses.
+Updates that expand permissions or come from a different market source need
+fresh review. Older Agent tasks that require local approval of a package
+digest still use that digest after an update.
 Previously approved packages with system RPC also need review when moving to
 the new V1 operation table.
 
 Notification channels use the existing channel IDs. Approved system RPC calls
-can read ordinary site metadata and visible monitoring and node data. Private
-site data and public node addresses each require their own package approval.
+can read ordinary site metadata and visible monitoring and node data.
 The panel mediates ordinary notifications and translates recognized CPU,
 unlock and IPQA requests. See the [V1 development guide](../../development/plugin-v1-compatibility.md)
 for the current operation list.
