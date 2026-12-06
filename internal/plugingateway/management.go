@@ -6,7 +6,6 @@ package plugingateway
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 
 	"github.com/komari-monitor/komari/database/models"
@@ -54,11 +53,13 @@ func SetEnabled(ctx context.Context, short string, enabled bool) error {
 		return err
 	}
 	meta := rpc.MetaFromContext(ctx)
-	if meta.Principal.Type != rpc.PrincipalUser || meta.Principal.UserUUID == "" || meta.Principal.IsAPIKey {
+	if meta.Principal.Type != rpc.PrincipalUser || meta.Principal.UserUUID == "" || meta.Principal.IsAPIKey || meta.SessionToken == "" {
 		return ErrPermissionDenied
 	}
-	if err := credentialaction.RequireAction(ctx, "plugin:set-enabled", short, strconv.FormatBool(enabled)); err != nil {
-		return errors.Join(ErrPermissionDenied, err)
+	if enabled {
+		if err := credentialaction.RequireAction(ctx, "plugin:set-enabled", short, "true"); err != nil {
+			return errors.Join(ErrPermissionDenied, err)
+		}
 	}
 	// Package approval remains a separate authorization.
 	return plugin.SetEnabled(short, enabled, false)

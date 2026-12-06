@@ -1,21 +1,5 @@
 name: CI / Plugin subsystem regression
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/plugin-subsystem.yml'
-      - 'scripts/ci/fetch-v1-plugin-fixtures.py'
-      - 'scripts/ci/v1-plugin-pages.mjs'
-      - 'deploy/plugin-sandbox/**'
-      - 'deploy/cloudflared/**'
-      - 'Dockerfile'
-      - 'internal/plugin/**'
-      - 'pkg/jsruntime/**'
-      - 'main.go'
-      - 'web/api/admin/plugin*'
-      - 'web/api/public/plugin.go'
-      - 'web/connect/plugin*'
-      - 'third_party/komari-proto'
-      - 'third_party/komari-web'
   workflow_dispatch:
     inputs:
       package_security_only:

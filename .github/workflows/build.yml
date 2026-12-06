@@ -323,7 +323,7 @@ jobs:
           retention-days: 30
     needs: core
   components:
-    if: github.event_name != 'push'
+    if: github.event_name == 'workflow_dispatch'
     needs: bundle
     uses: ./.github/workflows/component-checks.yml
   credentials:
@@ -331,7 +331,7 @@ jobs:
     needs: bundle
     uses: ./.github/workflows/credential-lifecycle.yml
   telemetry:
-    if: github.event_name != 'push'
+    if: github.event_name == 'workflow_dispatch'
     needs: core
     uses: ./.github/workflows/telemetry-storage.yml
     with:

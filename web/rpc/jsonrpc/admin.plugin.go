@@ -57,8 +57,11 @@ func adminSetPluginEnabled(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 	if !ok || strings.TrimSpace(short) == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "short is required", nil)
 	}
-	enabled, _ := rpc.GetParamAs[bool](req, "enabled")
-	if err := plugingateway.SetEnabled(ctx, short, enabled); err != nil {
+	enabled, ok := rpc.GetParamAs[*bool](req, "enabled")
+	if !ok || enabled == nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "enabled must be a boolean", nil)
+	}
+	if err := plugingateway.SetEnabled(ctx, short, *enabled); err != nil {
 		if errors.Is(err, plugin.ErrPermissionApprovalRequired) {
 			return map[string]any{"requires_approval": true}, nil
 		}
