@@ -101,10 +101,24 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 	versioned := req.GetVersioned()
 	if versioned != nil {
 		if len(versioned.SupportedTasks) > MaxPluginJobTargets || len(versioned.Grants) > MaxPluginJobTargets ||
-			len(versioned.PolicyTasks) > MaxPluginJobTargets || len(versioned.ExportNames) > 32 ||
+			len(versioned.PolicyTasks) > MaxPluginJobTargets || len(versioned.TaskDiagnostics) > MaxPluginJobTargets ||
+			len(versioned.ExportNames) > 32 ||
 			len(versioned.ProtoReflect().GetUnknown()) != 0 ||
+			pluginjobv1.SandboxDiagnostic_name[int32(versioned.SandboxDiagnostic)] == "" ||
 			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
 			return nil, errors.New("invalid versioned plugin capability report")
+		}
+		seenDiagnostics := make(map[pluginjob.TaskKey]bool, len(versioned.TaskDiagnostics))
+		for _, entry := range versioned.TaskDiagnostics {
+			if entry == nil || len(entry.ProtoReflect().GetUnknown()) != 0 ||
+				pluginjobv1.TaskDiagnostic_name[int32(entry.Diagnostic)] == "" {
+				return nil, errors.New("invalid versioned plugin capability report")
+			}
+			key, ok := pluginjob.KeyFromRef(entry.Task)
+			if !ok || seenDiagnostics[key] {
+				return nil, errors.New("invalid versioned plugin capability report")
+			}
+			seenDiagnostics[key] = true
 		}
 		switch versioned.ProbePolicyState {
 		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_UNSPECIFIED, pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED:
@@ -354,6 +368,36 @@ func (q *PluginJobQueue) TargetStatuses(agentID, short, digest string, tasks []p
 	return statuses
 }
 
+func (q *PluginJobQueue) SandboxDiagnostic(agentID string) pluginjobv1.SandboxDiagnostic {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if agent := q.agents[agentID]; agent != nil {
+		return pluginSandboxDiagnostic(agent.Request)
+	}
+	if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
+		return pluginSandboxDiagnostic(reconnect.request)
+	}
+	return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+}
+
+func pluginTaskDiagnostic(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) pluginjobv1.TaskDiagnostic {
+	for _, entry := range request.GetVersioned().GetTaskDiagnostics() {
+		if entryKey, ok := pluginjob.KeyFromRef(entry.GetTask()); ok && entryKey == key {
+			return entry.GetDiagnostic()
+		}
+	}
+	return pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED
+}
+
+func pluginSandboxDiagnostic(request *pluginjobv1.LeasePluginJobsRequest) pluginjobv1.SandboxDiagnostic {
+	switch request.GetAvailability() {
+	case pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED:
+		return request.GetVersioned().GetSandboxDiagnostic()
+	default:
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+	}
+}
+
 func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, digest string, tasks []pluginjob.Task, exports []string) (bool, []*pluginjobv1.PluginJobTaskStatus) {
 	ready := len(tasks) > 0
 	statuses := make([]*pluginjobv1.PluginJobTaskStatus, 0, len(tasks))
@@ -371,9 +415,15 @@ func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, dige
 				availability, approved = pluginjobv1.Availability_AVAILABILITY_EXPORT_REQUIRED, false
 			}
 		}
+		var sandboxDiag pluginjobv1.SandboxDiagnostic
+		if availability == pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE ||
+			availability == pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED {
+			sandboxDiag = pluginSandboxDiagnostic(request)
+		}
 		ready = ready && availability == pluginjobv1.Availability_AVAILABILITY_READY && approved
 		statuses = append(statuses, &pluginjobv1.PluginJobTaskStatus{
 			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved, MissingExports: missingExports,
+			Diagnostic: pluginTaskDiagnostic(request, task.Key()), SandboxDiagnostic: sandboxDiag,
 		})
 	}
 	return ready, statuses
