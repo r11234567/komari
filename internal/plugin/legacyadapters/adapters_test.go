@@ -8,6 +8,10 @@ import (
 
 func TestSupportedPluginsAndReviewedTasks(t *testing.T) {
 	require.Equal(t, []string{"cpu-steal-monitor", "ipqa-alert-report", "unlock-test"}, SupportedPlugins())
+	for _, adapter := range All() {
+		require.NotEmpty(t, adapter.TestedVersions)
+	}
+	require.Contains(t, ErrUnsupportedLegacyScript.Error(), "migrate to API v2 agentTasks")
 	require.Equal(t, []string{"cpuSteal.sample", "ipqa.readArchive", "mediaUnlock.probe"}, ReviewedTasks(
 		CPUCommand+"\n -show-active=false\n__IPQA_MANIFEST_BEGIN__",
 	))

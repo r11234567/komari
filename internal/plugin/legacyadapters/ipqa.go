@@ -15,13 +15,14 @@ import (
 
 // IPQAAdapter translates the audited ipqa-alert-report archive shell contract to ipqa.readArchive.
 var IPQAAdapter = Adapter{
-	ID:          "ipqa-alert-report-v1",
-	PluginShort: "ipqa-alert-report",
-	Task:        pluginjob.TaskKey{Name: "ipqa.readArchive", Version: 1},
-	Detailed:    true,
-	Markers:     []string{"__IPQA_MANIFEST_BEGIN__", "__IPQA_STATUS__|OK", "__IPQA_BATCH_BEGIN__"},
-	Decode:      decodeIPQATask,
-	Project:     projectIPQATask,
+	ID:             "ipqa-alert-report-v1",
+	PluginShort:    "ipqa-alert-report",
+	TestedVersions: "1.x",
+	Task:           pluginjob.TaskKey{Name: "ipqa.readArchive", Version: 1},
+	Detailed:       true,
+	Markers:        []string{"__IPQA_MANIFEST_BEGIN__", "__IPQA_STATUS__|OK", "__IPQA_BATCH_BEGIN__"},
+	Decode:         decodeIPQATask,
+	Project:        projectIPQATask,
 }
 
 var legacyIPQAAlertHeader = regexp.MustCompile(`^set -u\nSTART_EPOCH="([0-9]{1,12})"\nEND_EPOCH="([0-9]{1,12})"\n\nIPQA_HOME="\$\{IPQA_DIR:-\$HOME/\.ipqa\}"\nALERT_LOG="\$IPQA_HOME/data/alerts\.log"\n`)

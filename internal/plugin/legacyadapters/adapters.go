@@ -16,7 +16,7 @@ const CPUCommand = `LC_ALL=C awk 'NR==1 && $1=="cpu" {total=0;for(i=2;i<=9;i++)t
 
 // ErrUnsupportedLegacyScript indicates a legacy shell command does not match any
 // explicitly audited legacy task adapter.
-var ErrUnsupportedLegacyScript = errors.New("unsupported legacy shell script: no matching versioned adapter")
+var ErrUnsupportedLegacyScript = errors.New("unsupported legacy shell script: no matching versioned adapter (upgrade the plugin or migrate to API v2 agentTasks)")
 
 // Action classifies whether a legacy command starts, recovers, or cancels a run.
 type Action uint8
@@ -37,21 +37,23 @@ type Input struct {
 // Adapter translates a specific legacy plugin's fixed shell command contract
 // into a typed, sandboxed komari.pluginjob.v1 task and projects the result back.
 type Adapter struct {
-	ID          string
-	PluginShort string
-	Task        pluginjob.TaskKey
-	Detailed    bool
-	Markers     []string
-	Decode      func(string) (Input, bool)
-	Project     func(proto.Message) (string, bool)
+	ID             string
+	PluginShort    string
+	TestedVersions string
+	Task           pluginjob.TaskKey
+	Detailed       bool
+	Markers        []string
+	Decode         func(string) (Input, bool)
+	Project        func(proto.Message) (string, bool)
 }
 
 // CPUAdapter maps the fixed /proc/stat CPU steal snippet used by cpu-steal-monitor.
 var CPUAdapter = Adapter{
-	ID:          "cpu-steal-v1",
-	PluginShort: "cpu-steal-monitor",
-	Task:        pluginjob.TaskKey{Name: "cpuSteal.sample", Version: 1},
-	Markers:     []string{CPUCommand},
+	ID:             "cpu-steal-v1",
+	PluginShort:    "cpu-steal-monitor",
+	TestedVersions: "1.x",
+	Task:           pluginjob.TaskKey{Name: "cpuSteal.sample", Version: 1},
+	Markers:        []string{CPUCommand},
 	Decode: func(command string) (Input, bool) {
 		return Input{Parameters: []byte("{}"), Action: ActionRun}, command == CPUCommand
 	},

@@ -429,6 +429,12 @@ func (q *PluginJobQueue) SandboxDiagnosticDetail(agentID string) string {
 	return pluginSandboxDiagnosticDetail(q.diagnosticRequestLocked(agentID))
 }
 
+func (q *PluginJobQueue) SupportsPreparePlugin(agentID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.diagnosticRequestLocked(agentID).GetVersioned().GetSupportsPreparePlugin()
+}
+
 func pluginTaskReadiness(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) (pluginjobv1.TaskDiagnostic, string) {
 	for _, entry := range request.GetVersioned().GetTaskDiagnostics() {
 		if entryKey, ok := pluginjob.KeyFromRef(entry.GetTask()); ok && entryKey == key {

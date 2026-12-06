@@ -14,13 +14,14 @@ import (
 
 // MediaAdapter translates the audited unlock-test shell probe contract to mediaUnlock.probe.
 var MediaAdapter = Adapter{
-	ID:          "unlock-test-v1",
-	PluginShort: "unlock-test",
-	Task:        pluginjob.TaskKey{Name: "mediaUnlock.probe", Version: 1},
-	Detailed:    true,
-	Markers:     []string{` -show-active=false`},
-	Decode:      decodeMediaTask,
-	Project:     projectMediaTask,
+	ID:             "unlock-test-v1",
+	PluginShort:    "unlock-test",
+	TestedVersions: "1.x",
+	Task:           pluginjob.TaskKey{Name: "mediaUnlock.probe", Version: 1},
+	Detailed:       true,
+	Markers:        []string{` -show-active=false`},
+	Decode:         decodeMediaTask,
+	Project:        projectMediaTask,
 }
 
 var legacyMediaRunLine = regexp.MustCompile(`(?m)^RUN_DIR="/tmp/km-unlock-([a-zA-Z0-9-]{1,100})"$`)
