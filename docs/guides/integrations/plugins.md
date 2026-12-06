@@ -78,10 +78,11 @@ still run in the public site's browser origin.
 
 ## Worker requirements
 
-Server-side plugins require Linux with user and network namespaces and a
-root-owned, non-setuid Bubblewrap at `/usr/bin/bwrap`. The panel account must
-be able to start that sandbox and bind the plugin's package and storage
-directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
+Server-side plugins require Linux with user and network namespaces. Native Linux
+release and snapshot binaries bundle Bubblewrap. A root-owned, non-setuid
+`/usr/bin/bwrap` takes precedence and is required for ordinary source builds.
+The panel account must be able to start the sandbox and bind the plugin's package
+and storage directories. Both V1 and V2 use the Worker. Where the sandbox cannot start,
 including non-Linux systems, plugin startup fails and Plugin Management
 shows the error. The rest of the panel can still start.
 
@@ -90,10 +91,10 @@ writable data mappings, a Go memory target of 192 MiB, and a Go thread
 limit of 32. The Worker exits when its measured Go memory exceeds
 320 MiB. The data segment limit does not bound total RSS or disk use.
 
-Containers need a sandbox configuration that permits the nested namespaces
-and mounts. Docker's default seccomp profile blocks the namespace creation
-required by Bubblewrap. On Linux Docker Engine with AppArmor, use the
-[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md).
+The Docker image ships Bubblewrap and the
+[Compose example and sandbox profiles](../../../deploy/plugin-sandbox/README.md)
+under `/usr/share/komari-plugin-sandbox`. Apply those profiles on a Linux Docker
+Engine with AppArmor to allow the nested namespaces and mounts.
 The example runs the panel as a non-root user with all Docker capabilities
 dropped. For managed containers, use a host-approved profile or run plugins
 on a native Linux panel.

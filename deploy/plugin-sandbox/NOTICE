@@ -9,3 +9,21 @@ Komari adds a child profile for /usr/bin/bwrap and grants the child the
 namespace and mount operations used to start the Worker.
 
 See LICENSE.moby for the license terms.
+
+Native Linux release binaries embed the unmodified Bubblewrap launcher
+from Alpine 3.24's bubblewrap-static 0.12.0-r0 (LGPL-2.1-or-later).
+Komari launches it as a separate process. The system's non-setuid
+/usr/bin/bwrap takes precedence and can be used to run a replacement.
+
+Bubblewrap and its statically linked libraries:
+  Bubblewrap 0.12.0 (LICENSE.bubblewrap)
+  https://github.com/containers/bubblewrap/archive/refs/tags/v0.12.0.tar.gz
+  libcap 2.78, BSD-3-Clause option (LICENSE.libcap)
+  https://cdn.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.78.tar.xz
+  musl 1.2.6 (LICENSE.musl)
+  https://musl.libc.org/releases/musl-1.2.6.tar.gz
+
+Alpine's build recipes, patches and upstream source checksums:
+  https://github.com/alpinelinux/aports/tree/21ce0edacfd8b359eeb3abc29fbd0b49b023ca1b/main/bubblewrap
+  https://github.com/alpinelinux/aports/tree/21ce0edacfd8b359eeb3abc29fbd0b49b023ca1b/main/libcap
+  https://github.com/alpinelinux/aports/tree/21ce0edacfd8b359eeb3abc29fbd0b49b023ca1b/main/musl

@@ -199,7 +199,12 @@ jobs:
         run: |
           set -euo pipefail
           BINARY_NAME="komari-${GOOS}-${GOARCH}${{ matrix.binary_extension }}"
-          go build -trimpath \
+          tags=()
+          if [[ "$GOOS" == linux ]]; then
+            bash scripts/release/bundle-bubblewrap.sh "$GOARCH"
+            tags=(-tags bundled_bubblewrap)
+          fi
+          go build "${tags[@]}" -trimpath \
             -ldflags="-s -w -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${VERSION_HASH}" \
             -o "$BINARY_NAME"
 

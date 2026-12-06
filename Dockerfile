@@ -24,7 +24,9 @@ RUN set -eux; \
 
 COPY komari-${TARGETOS}-${TARGETARCH} /app/komari
 
-RUN chmod +x /app/komari
+RUN chmod +x /app/komari && \
+    /usr/bin/bwrap --version && \
+    /app/komari plugin-sandbox-files /usr/share/komari-plugin-sandbox
 
 ENV GIN_MODE=release
 ENV KOMARI_LISTEN=0.0.0.0:25774

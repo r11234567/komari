@@ -53,11 +53,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" go build -trimpath -o komari-linux-amd64
+          bash scripts/release/bundle-bubblewrap.sh amd64
+          CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" go build -tags bundled_bubblewrap -trimpath -o komari-linux-amd64
           docker build --build-arg TARGETOS=linux --build-arg TARGETARCH=amd64 -t komari-plugin-ci:local .
-          profiles="$GITHUB_WORKSPACE/deploy/plugin-sandbox"
+          profiles="$RUNNER_TEMP/komari-plugin-sandbox"
+          container="$(docker create komari-plugin-ci:local)"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/share/komari-plugin-sandbox" "$profiles"
+          diff -r --exclude=files.go deploy/plugin-sandbox "$profiles"
           sudo apparmor_parser -r "$profiles/komari-plugin-docker.apparmor"
-          trap 'sudo apparmor_parser -R "$profiles/komari-plugin-docker.apparmor"' EXIT
+          trap 'sudo apparmor_parser -R "$profiles/komari-plugin-docker.apparmor"; docker rm -f "$container" >/dev/null' EXIT
           export KOMARI_IMAGE=komari-plugin-ci:local
           export KOMARI_DATA="$(mktemp -d "$RUNNER_TEMP/komari-plugin-data.XXXXXXXX")"
           export KOMARI_UID="$(id -u)" KOMARI_GID="$(id -g)"
