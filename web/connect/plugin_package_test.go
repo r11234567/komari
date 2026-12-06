@@ -191,21 +191,31 @@ func TestPluginPackageExistingGrantAllowsSwitchAndUpdateButNotExpansion(t *testi
 	// protection by reusing the same code twice within a 30-second window.
 	err := pluginapp.DecidePackage("proof", row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil })
 	require.NoError(t, err)
-	for _, toggle := range []struct {
-		enabled bool
-		target  string
-	}{{false, "false"}, {true, "true"}} {
-		actor, _, _ := actionFixture(t)
-		request := connect.NewRequest(&pluginv1.SetPluginEnabledRequest{ShortName: "proof", Enabled: toggle.enabled, PermissionsApproved: true})
-		_, err := service.SetPluginEnabled(actor, request)
-		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
-		request.Header().Set(credentialaction.Header, actionAuthorization(t, actor, credential.SensitiveOperation,
-			credentialaction.ScopedResource("plugin:set-enabled", "proof", toggle.target)))
-		_, err = service.SetPluginEnabled(actor, request)
-		require.NoError(t, err)
-		_, err = service.SetPluginEnabled(actor, request)
-		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
-	}
+	stop := connect.NewRequest(&pluginv1.SetPluginEnabledRequest{ShortName: "proof", Enabled: false})
+	roleOnly := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: rpc.PrincipalFromRole(rpc.RoleAdmin)})
+	_, err = service.SetPluginEnabled(roleOnly, stop)
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	noSession := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: rpc.NewUserPrincipal("no-session")})
+	_, err = service.SetPluginEnabled(noSession, stop)
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	_, err = service.SetPluginEnabled(ctx, stop)
+	require.NoError(t, err)
+	require.False(t, pluginapp.List()[0].Enabled)
+	require.False(t, pluginapp.List()[0].Running)
+	_, err = service.SetPluginEnabled(ctx, stop)
+	require.NoError(t, err)
+
+	actor, _, _ := actionFixture(t)
+	start := connect.NewRequest(&pluginv1.SetPluginEnabledRequest{ShortName: "proof", Enabled: true, PermissionsApproved: true})
+	_, err = service.SetPluginEnabled(actor, start)
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	start.Header().Set(credentialaction.Header, actionAuthorization(t, actor, credential.SensitiveOperation,
+		credentialaction.ScopedResource("plugin:set-enabled", "proof", "true")))
+	_, err = service.SetPluginEnabled(actor, start)
+	require.NoError(t, err)
+	require.True(t, pluginapp.List()[0].Running)
+	_, err = service.SetPluginEnabled(actor, start)
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	stage := func(version, permissions string) pluginapp.PackageReview {
 		path := filepath.Join(t.TempDir(), "update.zip")
 		f, err := os.Create(path)
