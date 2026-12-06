@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"log"
 	"slices"
 	"sync"
 	"time"
@@ -105,13 +106,15 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 			len(versioned.ExportNames) > 32 ||
 			len(versioned.ProtoReflect().GetUnknown()) != 0 ||
 			pluginjobv1.SandboxDiagnostic_name[int32(versioned.SandboxDiagnostic)] == "" ||
+			!validDiagnosticDetail(versioned.SandboxDiagnosticDetail) ||
 			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
 			return nil, errors.New("invalid versioned plugin capability report")
 		}
 		seenDiagnostics := make(map[pluginjob.TaskKey]bool, len(versioned.TaskDiagnostics))
 		for _, entry := range versioned.TaskDiagnostics {
 			if entry == nil || len(entry.ProtoReflect().GetUnknown()) != 0 ||
-				pluginjobv1.TaskDiagnostic_name[int32(entry.Diagnostic)] == "" {
+				pluginjobv1.TaskDiagnostic_name[int32(entry.Diagnostic)] == "" ||
+				!validDiagnosticDetail(entry.Detail) {
 				return nil, errors.New("invalid versioned plugin capability report")
 			}
 			key, ok := pluginjob.KeyFromRef(entry.Task)
@@ -178,6 +181,9 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 		q.detachLocked(previous)
 	}
 	agent := &PluginJobAgent{Request: proto.CloneOf(req), Jobs: make(chan *PluginJob, 1), Closed: make(chan struct{})}
+	if versioned != nil {
+		logPluginAgentDiagnostics(req.AgentId, versioned)
+	}
 	q.agents[req.AgentId] = agent
 	delete(q.reconnecting, req.AgentId)
 	q.notifyLocked()
@@ -368,25 +374,68 @@ func (q *PluginJobQueue) TargetStatuses(agentID, short, digest string, tasks []p
 	return statuses
 }
 
+func validDiagnosticDetail(detail string) bool {
+	if len(detail) > 160 {
+		return false
+	}
+	for i := 0; i < len(detail); i++ {
+		if detail[i] < 0x20 || detail[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func logPluginAgentDiagnostics(agentID string, versioned *pluginjobv1.VersionedTaskCapabilities) {
+	if versioned.SandboxDiagnostic != pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED {
+		if versioned.SandboxDiagnosticDetail != "" {
+			log.Printf("Plugin job stream %s sandbox diagnostic=%s detail=%q", agentID, versioned.SandboxDiagnostic.String(), versioned.SandboxDiagnosticDetail)
+		} else {
+			log.Printf("Plugin job stream %s sandbox diagnostic=%s", agentID, versioned.SandboxDiagnostic.String())
+		}
+	}
+	for _, entry := range versioned.TaskDiagnostics {
+		if entry.Diagnostic == pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED ||
+			entry.Diagnostic == pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY {
+			continue
+		}
+		if entry.Detail != "" {
+			log.Printf("Plugin job stream %s task=%s@%d diagnostic=%s detail=%q", agentID, entry.GetTask().GetName(), entry.GetTask().GetVersion(), entry.Diagnostic.String(), entry.Detail)
+		} else {
+			log.Printf("Plugin job stream %s task=%s@%d diagnostic=%s", agentID, entry.GetTask().GetName(), entry.GetTask().GetVersion(), entry.Diagnostic.String())
+		}
+	}
+}
+
+func (q *PluginJobQueue) diagnosticRequestLocked(agentID string) *pluginjobv1.LeasePluginJobsRequest {
+	if agent := q.agents[agentID]; agent != nil {
+		return agent.Request
+	}
+	if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
+		return reconnect.request
+	}
+	return nil
+}
+
 func (q *PluginJobQueue) SandboxDiagnostic(agentID string) pluginjobv1.SandboxDiagnostic {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if agent := q.agents[agentID]; agent != nil {
-		return pluginSandboxDiagnostic(agent.Request)
-	}
-	if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
-		return pluginSandboxDiagnostic(reconnect.request)
-	}
-	return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+	return pluginSandboxDiagnostic(q.diagnosticRequestLocked(agentID))
 }
 
-func pluginTaskDiagnostic(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) pluginjobv1.TaskDiagnostic {
+func (q *PluginJobQueue) SandboxDiagnosticDetail(agentID string) string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return pluginSandboxDiagnosticDetail(q.diagnosticRequestLocked(agentID))
+}
+
+func pluginTaskReadiness(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) (pluginjobv1.TaskDiagnostic, string) {
 	for _, entry := range request.GetVersioned().GetTaskDiagnostics() {
 		if entryKey, ok := pluginjob.KeyFromRef(entry.GetTask()); ok && entryKey == key {
-			return entry.GetDiagnostic()
+			return entry.GetDiagnostic(), entry.GetDetail()
 		}
 	}
-	return pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED
+	return pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED, ""
 }
 
 func pluginSandboxDiagnostic(request *pluginjobv1.LeasePluginJobsRequest) pluginjobv1.SandboxDiagnostic {
@@ -395,6 +444,15 @@ func pluginSandboxDiagnostic(request *pluginjobv1.LeasePluginJobsRequest) plugin
 		return request.GetVersioned().GetSandboxDiagnostic()
 	default:
 		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+	}
+}
+
+func pluginSandboxDiagnosticDetail(request *pluginjobv1.LeasePluginJobsRequest) string {
+	switch request.GetAvailability() {
+	case pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED:
+		return request.GetVersioned().GetSandboxDiagnosticDetail()
+	default:
+		return ""
 	}
 }
 
@@ -416,14 +474,17 @@ func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, dige
 			}
 		}
 		var sandboxDiag pluginjobv1.SandboxDiagnostic
+		var sandboxDetail string
 		if availability == pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE ||
 			availability == pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED {
 			sandboxDiag = pluginSandboxDiagnostic(request)
+			sandboxDetail = pluginSandboxDiagnosticDetail(request)
 		}
+		taskDiag, taskDetail := pluginTaskReadiness(request, task.Key())
 		ready = ready && availability == pluginjobv1.Availability_AVAILABILITY_READY && approved
 		statuses = append(statuses, &pluginjobv1.PluginJobTaskStatus{
 			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved, MissingExports: missingExports,
-			Diagnostic: pluginTaskDiagnostic(request, task.Key()), SandboxDiagnostic: sandboxDiag,
+			Diagnostic: taskDiag, SandboxDiagnostic: sandboxDiag, DiagnosticDetail: taskDetail, SandboxDiagnosticDetail: sandboxDetail,
 		})
 	}
 	return ready, statuses

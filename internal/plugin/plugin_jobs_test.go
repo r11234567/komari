@@ -471,16 +471,17 @@ func TestPluginJobDiagnosticsValidationAndProjection(t *testing.T) {
 	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, queue.SandboxDiagnostic("legacy-node"))
 	queue.Detach(legacyAgent)
 
-	// New Agent reports SandboxDiagnostic and per-task TaskDiagnostics.
+	// New Agent reports SandboxDiagnostic, SandboxDiagnosticDetail, and per-task TaskDiagnostics + Detail.
 	diagAgent, err := queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
 		AgentId:         "diag-node",
 		StreamChallenge: make([]byte, 32),
 		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
 		Versioned: &pluginjobv1.VersionedTaskCapabilities{
-			SandboxDiagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED,
+			SandboxDiagnostic:       pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED,
+			SandboxDiagnosticDetail: "bwrap: setting up uid map: Permission denied",
 			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
-				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY},
-				{Task: ipqaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT},
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY, Detail: "local media unlock destination policy is unavailable"},
+				{Task: ipqaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT, Detail: "missing export dir"},
 			},
 		},
 	})
@@ -490,9 +491,37 @@ func TestPluginJobDiagnosticsValidationAndProjection(t *testing.T) {
 	statuses := queue.TargetStatuses("diag-node", "unlock-test", strings.Repeat("a", 64), tasks, nil)
 	require.Len(t, statuses, 2)
 	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY, statuses[0].GetDiagnostic())
+	require.Equal(t, "local media unlock destination policy is unavailable", statuses[0].GetDiagnosticDetail())
 	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED, statuses[0].GetSandboxDiagnostic())
+	require.Equal(t, "bwrap: setting up uid map: Permission denied", statuses[0].GetSandboxDiagnosticDetail())
 	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT, statuses[1].GetDiagnostic())
+	require.Equal(t, "missing export dir", statuses[1].GetDiagnosticDetail())
 	require.Equal(t, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED, queue.SandboxDiagnostic("diag-node"))
+	require.Equal(t, "bwrap: setting up uid map: Permission denied", queue.SandboxDiagnosticDetail("diag-node"))
+
+	// Reject oversized or control-character diagnostic details.
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "bad-sandbox-detail",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SandboxDiagnostic:       pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED,
+			SandboxDiagnosticDetail: "line1\nline2",
+		},
+	})
+	require.Error(t, err)
+
+	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "oversized-task-detail",
+		StreamChallenge: make([]byte, 32),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			TaskDiagnostics: []*pluginjobv1.TaskReadiness{
+				{Task: mediaTask.Key().Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_CHECK_FAILED, Detail: strings.Repeat("x", 161)},
+			},
+		},
+	})
+	require.Error(t, err)
 
 	// Reject invalid SandboxDiagnostic enum value.
 	_, err = queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
