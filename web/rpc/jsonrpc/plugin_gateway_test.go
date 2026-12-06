@@ -100,3 +100,16 @@ func TestPluginConfigurationPreservesNotFound(t *testing.T) {
 		t.Fatalf("manifest lookup mapping changed: %v", err)
 	}
 }
+
+func TestPluginSwitchRequiresExplicitBoolean(t *testing.T) {
+	for _, params := range []map[string]any{
+		{"short": "fixture"},
+		{"short": "fixture", "enabled": nil},
+		{"short": "fixture", "enabled": "false"},
+	} {
+		_, err := adminSetPluginEnabled(context.Background(), &rpc.JsonRpcRequest{Params: params})
+		if err == nil || err.Code != rpc.InvalidParams {
+			t.Fatalf("expected invalid switch parameter for %v, got %v", params, err)
+		}
+	}
+}
