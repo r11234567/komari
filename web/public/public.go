@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
@@ -405,37 +406,113 @@ func installedThemeFileContent(themeID, relativePath string) ([]byte, string, bo
 	return nil, "", false
 }
 
+var (
+	legacyImageIndexOnce sync.Once
+	legacyFlagImages     map[string]string
+	legacyLogoImages     map[string]string
+	legacyRootImages     map[string]string
+	legacyDistRootImages map[string]string
+)
+
+var legacyLogoAliases = map[string]string{
+	"os-armbian.png":   "os-armbian.svg",
+	"os-alibaba.svg":   "alibabacloud-color.svg",
+	"os-opencloud.svg": "os-opencloudos.png",
+	"os-kali.svg":      "os-kail.svg",
+	"os-astra.svg":     "os-astar.png",
+	"os-manjaro.svg":   "os-manjaro-.svg",
+}
+
+func isAllowedLegacyImageExt(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".svg", ".png", ".webp", ".ico":
+		return true
+	default:
+		return false
+	}
+}
+
+func initLegacyThemeImageIndex() {
+	legacyImageIndexOnce.Do(func() {
+		legacyFlagImages = make(map[string]string)
+		legacyLogoImages = make(map[string]string)
+		legacyRootImages = make(map[string]string)
+		legacyDistRootImages = make(map[string]string)
+		distRoot := path.Join(defaultThemeBundle, DistDir)
+		if entries, err := fs.ReadDir(PublicFS, distRoot); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !isAllowedLegacyImageExt(entry.Name()) {
+					continue
+				}
+				legacyDistRootImages[strings.ToLower(entry.Name())] = path.Join(DistDir, entry.Name())
+			}
+		}
+		assetsRoot := path.Join(distRoot, "assets")
+		_ = fs.WalkDir(PublicFS, assetsRoot, func(entryPath string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() {
+				return nil
+			}
+			rel := strings.TrimPrefix(entryPath, defaultThemeBundle+"/")
+			dir, name := path.Split(rel)
+			if !isAllowedLegacyImageExt(name) {
+				return nil
+			}
+			switch dir {
+			case "dist/assets/flags/":
+				if strings.EqualFold(path.Ext(name), ".svg") {
+					legacyFlagImages[strings.ToUpper(name)] = rel
+				}
+			case "dist/assets/logo/":
+				legacyLogoImages[strings.ToLower(name)] = rel
+			case "dist/assets/":
+				legacyRootImages[strings.ToLower(name)] = rel
+			}
+			return nil
+		})
+	})
+}
+
 // Some older themes reference Komari's stock images without bundling them.
 // Only use built-in images here, leaving the active theme in control of HTML,
 // scripts, styles and all other assets.
 func legacyThemeImagePath(relativePath string) string {
-	dir, name := path.Split(relativePath)
+	initLegacyThemeImageIndex()
+	cleanPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(relativePath), "/"))
+	dir, name := path.Split(cleanPath)
+	if !isAllowedLegacyImageExt(name) {
+		return ""
+	}
+	lowerName := strings.ToLower(name)
+	if canonical, ok := legacyLogoAliases[lowerName]; ok {
+		lowerName = canonical
+	}
 	switch dir {
 	case "dist/assets/flags/":
-		if len(name) != len("AA.svg") || !strings.HasSuffix(name, ".svg") {
+		if !strings.EqualFold(path.Ext(name), ".svg") {
 			return ""
 		}
-		return relativePath
+		return legacyFlagImages[strings.ToUpper(name)]
 	case "dist/assets/", "dist/assets/logo/":
-		switch filepath.Ext(name) {
-		case ".svg", ".png", ".webp", ".ico":
-		default:
-			return ""
+		if resolved, ok := legacyLogoImages[lowerName]; ok {
+			return resolved
 		}
-		switch name {
-		case "os-armbian.png":
-			name = "os-armbian.svg"
-		case "os-alibaba.svg":
-			name = "alibabacloud-color.svg"
-		case "os-opencloud.svg":
-			name = "os-OpenCloudOS.png"
-		case "TablerHelp.svg", "linux.svg":
-		default:
-			if !strings.HasPrefix(name, "os-") {
-				return ""
+		if dir == "dist/assets/" {
+			if resolved, ok := legacyRootImages[lowerName]; ok {
+				return resolved
 			}
 		}
-		return path.Join(DistDir, "assets/logo", name)
+		return ""
+	case "dist/":
+		if resolved, ok := legacyDistRootImages[strings.ToLower(name)]; ok {
+			return resolved
+		}
+		if resolved, ok := legacyLogoImages[lowerName]; ok {
+			return resolved
+		}
+		if resolved, ok := legacyRootImages[lowerName]; ok {
+			return resolved
+		}
+		return ""
 	default:
 		return ""
 	}
@@ -731,10 +808,14 @@ func StaticPublic(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc),
 	})
 
 	r.GET("/themes/:id/*path", func(c *gin.Context) {
-		content, mimeType, exists := localThemeFileContent(c.Param("id"), c.Param("path"))
+		relPath := c.Param("path")
+		content, mimeType, exists := installedThemeFileContent(c.Param("id"), relPath)
 		if !exists {
 			c.Status(http.StatusNotFound)
 			return
+		}
+		if legacyThemeImagePath(relPath) != "" {
+			setNoStoreHeaders(c)
 		}
 		c.Data(http.StatusOK, mimeType, content)
 	})

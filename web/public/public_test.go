@@ -310,7 +310,18 @@ func TestInstalledThemeServingModes(t *testing.T) {
 	panel := gin.New()
 	StaticPanel(panel.Group("/"), panel.NoRoute)
 	for _, server := range []*gin.Engine{trusted, public} {
-		for _, image := range []string{"/assets/flags/US.svg", "/assets/os-debian.svg", "/assets/os-armbian.png"} {
+		for _, image := range []string{
+			"/logo.png",
+			"/assets/flags/US.svg",
+			"/assets/flags/us.svg",
+			"/assets/os-debian.svg",
+			"/assets/os-armbian.png",
+			"/assets/logo/alibabacloud-color.svg",
+			"/assets/logo/os-kali.svg",
+			"/assets/logo/os-astra.svg",
+			"/assets/logo/os-manjaro.svg",
+			"/assets/logo.png",
+		} {
 			response := httptest.NewRecorder()
 			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, image, nil))
 			if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "image/") {
@@ -319,6 +330,18 @@ func TestInstalledThemeServingModes(t *testing.T) {
 			check(panel, image, http.StatusNotFound, false)
 		}
 		check(server, "/assets/missing.js", http.StatusNotFound, false)
+	}
+	for _, rootFavicon := range []string{"/themes/third-party/dist/favicon.ico"} {
+		faviconResp := httptest.NewRecorder()
+		public.ServeHTTP(faviconResp, httptest.NewRequest(http.MethodGet, rootFavicon, nil))
+		if faviconResp.Code != http.StatusOK || !strings.HasPrefix(faviconResp.Header().Get("Content-Type"), "image/") {
+			t.Fatalf("%s: status=%d, Content-Type=%q", rootFavicon, faviconResp.Code, faviconResp.Header().Get("Content-Type"))
+		}
+	}
+	themeFallbackResponse := httptest.NewRecorder()
+	public.ServeHTTP(themeFallbackResponse, httptest.NewRequest(http.MethodGet, "/themes/third-party/dist/assets/flags/US.svg", nil))
+	if themeFallbackResponse.Code != http.StatusOK || !strings.HasPrefix(themeFallbackResponse.Header().Get("Content-Type"), "image/") {
+		t.Fatalf("/themes/third-party/dist/assets/flags/US.svg: status=%d, Content-Type=%q", themeFallbackResponse.Code, themeFallbackResponse.Header().Get("Content-Type"))
 	}
 	themeIcon := filepath.Join(dir, "assets", "os-debian.svg")
 	if err := os.MkdirAll(filepath.Dir(themeIcon), 0o755); err != nil {

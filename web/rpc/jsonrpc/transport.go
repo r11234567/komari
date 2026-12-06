@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -54,6 +55,10 @@ func rpc2TransportAllowed(method string) bool {
 }
 
 func rpc2DeniedResponse(req *rpc.JsonRpcRequest) *rpc.JsonRpcResponse {
+	if strings.HasPrefix(req.Method, "plugin:") && !rpc.IsPluginMethod(req.Method) {
+		return rpc.ErrorResponse(req.ID, rpc.MethodNotFound,
+			"method is not available on the compatibility transport", map[string]string{"method": req.Method})
+	}
 	return rpc.ErrorResponse(req.ID, rpc.PermissionDenied,
 		"method is not available on the compatibility transport", map[string]string{"method": req.Method})
 }

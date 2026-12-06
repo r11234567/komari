@@ -14,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/tasks"
+	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
@@ -157,14 +158,19 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to list metric definitions: "+err.Error(), nil)
 	}
+	telemetryEnabled := metricstore.TelemetryEnabled()
 	out := make([]metricDefinitionResponse, 0, len(defs))
 	for _, def := range defs {
+		retentionDays := def.RetentionDays
+		if telemetryEnabled && (def.Name == metricstore.MetricTrafficUp || def.Name == metricstore.MetricTrafficDown) {
+			retentionDays = maxInt(retentionDays, trafficledger.TelemetryDailyRetentionDays)
+		}
 		out = append(out, metricDefinitionResponse{
 			Name:          def.Name,
 			Description:   metricDescriptionValue(def.Description),
 			Type:          string(def.Type),
 			Unit:          def.Unit,
-			RetentionDays: def.RetentionDays,
+			RetentionDays: retentionDays,
 			Metadata:      def.Metadata,
 			CreatedAt:     def.CreatedAt,
 			UpdatedAt:     def.UpdatedAt,
@@ -241,11 +247,17 @@ func queryPublicMetricSeries(ctx context.Context, store *metric.Store, params pu
 		downsampled   bool
 		aggregateSlot int
 		rawSlot       int
+		ledgerSeries  []publicMetricSeries
+	}
+	type trafficLedgerResult struct {
+		buckets  map[string][]trafficledger.HourlyUsage
+		interval time.Duration
 	}
 	shared := store.Telemetry() != nil
 	if shared {
 		ctx = metric.WithTelemetryEntities(ctx, entityIDs)
 	}
+	ledgerCache := make(map[time.Duration]trafficLedgerResult)
 	plans := make([]publicMetricBatchPlan, 0)
 	aggregateQueries := make([]metric.AggregateQuery, 0, len(plans))
 	rawQueries := make([]metric.Query, 0, len(plans))
@@ -267,6 +279,80 @@ func queryPublicMetricSeries(ctx context.Context, store *metric.Store, params pu
 			return nil, rpc.MakeError(rpc.InvalidParams, "rate metric queries are limited to 1 hour", nil)
 		}
 		metricFillEmpty := resolveMetricFillEmpty(params)
+
+		if shared && metricDownsample && algorithm == metric.AggSum &&
+			(metricKey == metricstore.MetricTrafficUp || metricKey == metricstore.MetricTrafficDown) &&
+			len(params.Tags) == 0 && len(entityIDs) > 0 {
+			reqInterval := metricDownsampleInterval(end.Sub(start), maxPoints)
+			if reqInterval < time.Minute {
+				reqInterval = time.Minute
+			}
+			if reqInterval < time.Hour && end.Sub(start) > 48*time.Hour {
+				reqInterval = time.Hour
+			}
+			cached, ok := ledgerCache[reqInterval]
+			var ledgerErr error
+			if !ok {
+				var buckets map[string][]trafficledger.HourlyUsage
+				var effectiveInterval time.Duration
+				buckets, effectiveInterval, ledgerErr = trafficledger.TelemetryPublicSeries(ctx, entityIDs, start, end, reqInterval)
+				if ledgerErr == nil {
+					cached = trafficLedgerResult{buckets: buckets, interval: effectiveInterval}
+					ledgerCache[reqInterval] = cached
+				} else if !errors.Is(ledgerErr, trafficledger.ErrTelemetryMetadataUnavailable) {
+					return nil, metricQueryError(ledgerErr, "Failed to query traffic metrics")
+				}
+			}
+			if ledgerErr == nil {
+				retentionDays := maxInt(def.RetentionDays, trafficledger.TelemetryDailyRetentionDays)
+				for _, entityID := range entityIDs {
+					rows := cached.buckets[entityID]
+					points := make([]publicMetricPoint, 0, len(rows))
+					for _, row := range rows {
+						var v float64
+						if metricKey == metricstore.MetricTrafficUp {
+							v = float64(row.Usage.Up)
+						} else {
+							v = float64(row.Usage.Down)
+						}
+						points = append(points, publicMetricPoint{
+							Coverage:              "complete",
+							SourceIntervalSeconds: cached.interval.Seconds(),
+							Time:                  row.Hour.UTC(),
+							Value:                 &v,
+							Count:                 1,
+						})
+					}
+					covStart, covEnd := start, end
+					entry := publicMetricSeries{
+						Coverage:                 "complete",
+						RequestedIntervalSeconds: cached.interval.Seconds(),
+						MetricKey:                metricKey,
+						EntityID:                 entityID,
+						Type:                     string(def.Type),
+						Unit:                     def.Unit,
+						RetentionDays:            retentionDays,
+						Downsampled:              true,
+						DownsampleAlgorithm:      string(metric.AggSum),
+						FillEmpty:                metricFillEmpty,
+						MaxPoints:                maxPoints,
+						IntervalSeconds:          cached.interval.Seconds(),
+						CoverageStart:            &covStart,
+						CoverageEnd:              &covEnd,
+						Count:                    len(points),
+						Points:                   points,
+					}
+					if metricFillEmpty {
+						entry = adaptiveFillPublicMetricSeries(entry, covStart, covEnd)
+					}
+					plans = append(plans, publicMetricBatchPlan{
+						metricKey:    metricKey,
+						ledgerSeries: []publicMetricSeries{entry},
+					})
+				}
+				continue
+			}
+		}
 
 		interval := time.Duration(0)
 		if metricDownsample {
@@ -364,6 +450,10 @@ func queryPublicMetricSeries(ctx context.Context, store *metric.Store, params pu
 	coverageEntities := make(map[int]map[string]metric.TelemetryQueryResult)
 	rawEntities := make(map[int]map[string][]publicMetricPoint)
 	for _, plan := range plans {
+		if len(plan.ledgerSeries) > 0 {
+			series = append(series, plan.ledgerSeries...)
+			continue
+		}
 		item := plan.item
 		if plan.downsampled {
 			byEntity, ok := aggregateEntities[plan.aggregateSlot]
