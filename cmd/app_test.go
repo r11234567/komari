@@ -148,14 +148,18 @@ func TestMetricCompactCycleStateConcurrentAddAndReset(t *testing.T) {
 }
 
 func TestSplitListenersStartServeAndShutdownWithoutPortLeak(t *testing.T) {
-	testListeners(t, false)
+	testListeners(t, false, false)
 }
 
 func TestPostQuantumListenerStartsIsolatedAndShutsDown(t *testing.T) {
-	testListeners(t, true)
+	testListeners(t, true, false)
 }
 
-func testListeners(t *testing.T, postQuantum bool) {
+func TestSavedDashboardIsolationStartsSeparateListeners(t *testing.T) {
+	testListeners(t, false, true)
+}
+
+func testListeners(t *testing.T, postQuantum, useSavedConfig bool) {
 	if os.Getenv("KOMARI_TEST_SPLIT_LISTENERS") != "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -179,9 +183,30 @@ func testListeners(t *testing.T, postQuantum bool) {
 	flags.DatabaseType = "sqlite"
 	flags.DatabaseFile = "./data/komari.db"
 	flags.Listen = "127.0.0.1:0"
-	flags.PanelListen = "127.0.0.1:0"
-	flags.PublicOrigin = "https://status.example.com"
-	flags.PanelOrigin = "https://panel.example.com"
+	publicOrigin, panelOrigin := "https://status.example.com", "https://panel.example.com"
+	if useSavedConfig {
+		for _, key := range []string{"KOMARI_PANEL_LISTEN", "KOMARI_PANEL_ORIGIN", "KOMARI_PUBLIC_ORIGIN"} {
+			t.Setenv(key, "")
+		}
+		flags.PublicOrigin, flags.PanelOrigin, flags.PanelListen = "", "", ""
+		reservation, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		panelAddr := reservation.Addr().String()
+		require.NoError(t, reservation.Close())
+		require.NoError(t, os.MkdirAll("data", 0o700))
+		db, err := gorm.Open(sqlite.Open(flags.DatabaseFile), &gorm.Config{})
+		require.NoError(t, err)
+		config.SetDb(db)
+		require.NoError(t, config.Set(config.DashboardIsolationKey, flags.DashboardIsolation{
+			PanelListen: panelAddr, PanelOrigin: panelOrigin, PublicOrigin: publicOrigin,
+		}))
+		pool, err := db.DB()
+		require.NoError(t, err)
+		require.NoError(t, pool.Close())
+	} else {
+		flags.PanelListen = "127.0.0.1:0"
+		flags.PublicOrigin, flags.PanelOrigin = publicOrigin, panelOrigin
+	}
 	var agentAddr, caFile string
 	if postQuantum {
 		reservation, err := net.Listen("tcp", "127.0.0.1:0")
@@ -201,7 +226,9 @@ func testListeners(t *testing.T, postQuantum bool) {
 		t.Fatalf("Bootstrap: %v", err)
 	}
 	app.settings.CorsOriginCheckEnabled = false
-	app.settings.CorsAllowedOrigins = flags.PublicOrigin
+	require.Equal(t, publicOrigin, flags.EffectivePublicOrigin())
+	require.Equal(t, panelOrigin, flags.EffectivePanelOrigin())
+	app.settings.CorsAllowedOrigins = publicOrigin
 	if err := app.BuildRouter(); err != nil {
 		_ = app.Shutdown()
 		t.Fatalf("BuildRouter: %v", err)
@@ -212,10 +239,10 @@ func testListeners(t *testing.T, postQuantum bool) {
 		origin string
 		status int
 	}{
-		{flags.PublicOrigin, http.StatusForbidden},
-		{flags.PanelOrigin, http.StatusNoContent},
+		{publicOrigin, http.StatusForbidden},
+		{panelOrigin, http.StatusNoContent},
 	} {
-		request := httptest.NewRequest(http.MethodOptions, flags.PanelOrigin+"/api/login", nil)
+		request := httptest.NewRequest(http.MethodOptions, panelOrigin+"/api/login", nil)
 		request.Header.Set("Origin", check.origin)
 		request.Header.Set("Access-Control-Request-Method", http.MethodPost)
 		request.Header.Set("Access-Control-Request-Headers", "Content-Type")
@@ -325,7 +352,7 @@ func testListeners(t *testing.T, postQuantum bool) {
 	// Establish live upgraded WebSocket connections on /api/rpc2 and /api/clients
 	// to prove Shutdown actively closes hijacked WebSocket connections too.
 	wsHeaders := http.Header{
-		"Origin":            []string{flags.PublicOrigin},
+		"Origin":            []string{publicOrigin},
 		"X-Forwarded-Host":  []string{"status.example.com"},
 		"X-Forwarded-Proto": []string{"https"},
 	}

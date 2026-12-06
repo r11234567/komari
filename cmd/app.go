@@ -59,6 +59,7 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	storageupdateweb "github.com/komari-monitor/komari/web/storageupdate"
 	upgradeweb "github.com/komari-monitor/komari/web/update"
+	"gorm.io/gorm"
 )
 
 // cleanupFunc 是一个关闭阶段执行的清理函数。
@@ -145,6 +146,7 @@ func (a *App) addCleanup(name string, fn func(ctx context.Context) error) {
 
 // Bootstrap 初始化基础设施：数据目录、数据库、配置快照。
 func (a *App) Bootstrap() error {
+	flags.StoredDashboardIsolation = flags.DashboardIsolation{}
 	if err := flags.ValidateListenerConfig(); err != nil {
 		return err
 	}
@@ -165,6 +167,16 @@ func (a *App) Bootstrap() error {
 	}
 	a.dbReady = true
 	a.addCleanup("database", dbcore.CloseContext)
+	if flags.StartupDashboardIsolation().PanelListen == "" {
+		saved, err := config.GetAs[flags.DashboardIsolation](config.DashboardIsolationKey)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("load dashboard isolation settings: %w", err)
+		}
+		flags.StoredDashboardIsolation, err = flags.NormalizeStoredDashboardIsolation(saved)
+		if err != nil {
+			return fmt.Errorf("invalid saved dashboard isolation settings: %w", err)
+		}
+	}
 	if proxies, err := config.GetAs[string](config.TrustedProxyPeersKey, ""); err != nil {
 		return fmt.Errorf("load trusted proxy settings: %w", err)
 	} else {

@@ -21,9 +21,9 @@ are available through the dedicated public origin.
 The dedicated public listener serves installed themes, custom head and body
 HTML, and public plugin HTTP routes and hooks.
 
-Configure both upstreams in the reverse proxy. For example:
+Prepare both upstreams in the reverse proxy. For example:
 
-| External origin | Komari listener | Environment |
+| External origin | Komari listener | Startup override |
 | --- | --- | --- |
 | `https://status.example.com` | `127.0.0.1:25774` | `KOMARI_LISTEN`, `KOMARI_PUBLIC_ORIGIN` |
 | `https://panel.example.com` | `127.0.0.1:25775` | `KOMARI_PANEL_LISTEN`, `KOMARI_PANEL_ORIGIN` |
@@ -32,6 +32,19 @@ The proxy forwards the external hostname and HTTPS scheme using the configured
 trusted proxy settings. Point Agents and management browsers to the panel
 hostname. Keep the Cloudflare Agent gRPC setting when proxying Agent traffic
 through the Cloudflare orange cloud.
+
+In **Settings → Theme → Separate public dashboard and admin panel**, enter
+the two externally reachable origins and the management listener. The public
+listener keeps its existing address. Use a loopback management address for a
+proxy on the same host, or an address the proxy container can reach for Docker.
+After saving and completing verification, restart Komari to apply the change.
+The theme page shows the active listeners and any pending change. To combine
+them again, save the combined mode, point the management hostname at the
+original listener, and restart.
+
+If a dedicated management listener is set at startup, that deployment remains
+managed by startup configuration. Individually configured startup origins are
+reused when enabling separation in the panel.
 
 The equivalent server arguments are `--listen`, `--public-origin`,
 `--panel-listen`, and `--panel-origin`. Include `--trusted-proxies` if
