@@ -1,4 +1,4 @@
-package plugin
+package legacyadapters
 
 import (
 	"encoding/base64"
@@ -13,12 +13,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var legacyIPQAAdapter = legacyTaskAdapter{
-	task:     pluginjob.TaskKey{Name: "ipqa.readArchive", Version: 1},
-	detailed: true,
-	markers:  []string{"__IPQA_MANIFEST_BEGIN__", "__IPQA_STATUS__|OK", "__IPQA_BATCH_BEGIN__"},
-	decode:   decodeLegacyIPQA,
-	project:  projectLegacyIPQA,
+// IPQAAdapter translates the audited ipqa-alert-report archive shell contract to ipqa.readArchive.
+var IPQAAdapter = Adapter{
+	ID:          "ipqa-alert-report-v1",
+	PluginShort: "ipqa-alert-report",
+	Task:        pluginjob.TaskKey{Name: "ipqa.readArchive", Version: 1},
+	Detailed:    true,
+	Markers:     []string{"__IPQA_MANIFEST_BEGIN__", "__IPQA_STATUS__|OK", "__IPQA_BATCH_BEGIN__"},
+	Decode:      decodeIPQATask,
+	Project:     projectIPQATask,
 }
 
 var legacyIPQAAlertHeader = regexp.MustCompile(`^set -u\nSTART_EPOCH="([0-9]{1,12})"\nEND_EPOCH="([0-9]{1,12})"\n\nIPQA_HOME="\$\{IPQA_DIR:-\$HOME/\.ipqa\}"\nALERT_LOG="\$IPQA_HOME/data/alerts\.log"\n`)
@@ -28,7 +31,7 @@ const legacyIPQAPrefix = `IPQA_DIR="${IPQA_DIR:-$HOME/.ipqa}"
 [ ! -d "$IPQA_DIR" ] && IPQA_DIR="/root/.ipqa"
 `
 
-func decodeLegacyIPQA(command string) (legacyTaskInput, bool) {
+func decodeIPQATask(command string) (Input, bool) {
 	// These fields select data from the node's dedicated export. The legacy
 	// command is discarded before the validated request is queued.
 	request := &pluginjobv1.IpqaArchiveRequest{}
@@ -37,25 +40,25 @@ func decodeLegacyIPQA(command string) (legacyTaskInput, bool) {
 		strings.HasSuffix(command, "\n"+`echo "__IPQA_MANIFEST_END__"`):
 		request.Operation = &pluginjobv1.IpqaArchiveRequest_List{List: true}
 	case strings.HasPrefix(command, legacyIPQAPrefix+`echo "__IPQA_BATCH_BEGIN__"`+"\n"):
-		files, ok := decodeLegacyIPQAFiles(strings.TrimPrefix(command, legacyIPQAPrefix+`echo "__IPQA_BATCH_BEGIN__"`+"\n"))
+		files, ok := decodeIPQAFiles(strings.TrimPrefix(command, legacyIPQAPrefix+`echo "__IPQA_BATCH_BEGIN__"`+"\n"))
 		if !ok {
-			return legacyTaskInput{}, false
+			return Input{}, false
 		}
 		request.Operation = &pluginjobv1.IpqaArchiveRequest_Read{Read: &pluginjobv1.IpqaArchiveSelection{Files: files}}
 	default:
 		window := legacyIPQAAlertHeader.FindStringSubmatch(command)
 		if len(window) != 3 || !strings.HasSuffix(strings.TrimRight(command, " \t\n"), `' "$ALERT_LOG"`) {
-			return legacyTaskInput{}, false
+			return Input{}, false
 		}
 		start, _ := strconv.ParseInt(window[1], 10, 64)
 		end, _ := strconv.ParseInt(window[2], 10, 64)
 		request.Operation = &pluginjobv1.IpqaArchiveRequest_Alerts{Alerts: &pluginjobv1.IpqaAlertWindow{StartEpoch: start, EndEpoch: end}}
 	}
 	data, err := protojson.Marshal(request)
-	return legacyTaskInput{parameters: data}, err == nil
+	return Input{Parameters: data, Action: ActionRun}, err == nil
 }
 
-func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
+func decodeIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
 	lines := strings.Split(body, "\n")
 	for i := range lines {
 		lines[i] = strings.TrimSpace(lines[i])
@@ -85,7 +88,7 @@ func decodeLegacyIPQAFiles(body string) ([]*pluginjobv1.IpqaArchiveKey, bool) {
 	return files, true
 }
 
-func projectLegacyIPQA(value proto.Message) (string, bool) {
+func projectIPQATask(value proto.Message) (string, bool) {
 	result, ok := value.(*pluginjobv1.IpqaArchiveResult)
 	if !ok {
 		return "", false

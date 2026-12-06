@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Calcium-Ion/moejs/syntax"
+	"github.com/komari-monitor/komari/internal/plugin/legacyadapters"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
@@ -22,7 +23,7 @@ import (
 
 // The complete legacy protocol literal maps to a fixed installed probe.
 // Input commands never leave the panel, even for a granted package.
-const legacyCPUCommand = `LC_ALL=C awk 'NR==1 && $1=="cpu" {total=0;for(i=2;i<=9;i++)total+=$i;printf("STEALV1 %.0f %.0f\n",total,$9);exit}' /proc/stat`
+const legacyCPUCommand = legacyadapters.CPUCommand
 const legacyCPUProbe = pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE
 
 func scriptSHA256(script []byte) string {
@@ -30,45 +31,16 @@ func scriptSHA256(script []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-type legacyTaskAdapter struct {
-	task     pluginjob.TaskKey
-	markers  []string
-	detailed bool
-	decode   func(string) (legacyTaskInput, bool)
-	project  func(proto.Message) (string, bool)
-}
-
-type legacyTaskInput struct {
-	parameters []byte
-	runID      string
-	action     legacyRunAction
-}
-
-type legacyRunAction uint8
+type legacyTaskAdapter = legacyadapters.Adapter
+type legacyTaskInput = legacyadapters.Input
 
 const (
-	legacyStart legacyRunAction = iota
-	legacyRecover
-	legacyCancel
+	legacyStart   = legacyadapters.ActionRun
+	legacyRecover = legacyadapters.ActionRecover
+	legacyCancel  = legacyadapters.ActionCancel
 )
 
-var legacyTaskAdapters = []legacyTaskAdapter{
-	{
-		task: pluginjob.TaskKey{Name: "cpuSteal.sample", Version: 1}, markers: []string{legacyCPUCommand},
-		decode: func(command string) (legacyTaskInput, bool) {
-			return legacyTaskInput{parameters: []byte("{}")}, command == legacyCPUCommand
-		},
-		project: func(value proto.Message) (string, bool) {
-			sample, _ := value.(*pluginjobv1.CpuStealSampleResult)
-			if sample == nil {
-				return "", false
-			}
-			return fmt.Sprintf("STEALV1 %d %d", sample.TotalTicks, sample.StealTicks), true
-		},
-	},
-	legacyMediaAdapter,
-	legacyIPQAAdapter,
-}
+var legacyTaskAdapters = legacyadapters.All()
 
 // Review follows local code dependencies without evaluating the plugin. A
 // marker only proposes a task for approval; dispatch validates the request.
@@ -85,9 +57,9 @@ func reviewedLegacyTasks(dir, entry string, source []byte) []string {
 	tasks := make(map[string]bool)
 	markCandidate := func(text string) {
 		for _, adapter := range legacyTaskAdapters {
-			for _, marker := range adapter.markers {
+			for _, marker := range adapter.Markers {
 				if strings.Contains(text, marker) {
-					tasks[adapter.task.Name] = true
+					tasks[adapter.Task.Name] = true
 				}
 			}
 		}
@@ -173,9 +145,9 @@ func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
 func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	params, _ := req.Params.(map[string]any)
 	command, _ := params["command"].(string)
-	adapter, operation, known := decodeLegacyTask(command)
+	adapter, operation, known := legacyadapters.Match(command)
 	if len(params) != 2 || !known {
-		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy command has no approved typed probe", nil)
+		return nil, rpc.MakeError(rpc.PermissionDenied, fmt.Errorf("%w: legacy command has no approved typed probe", legacyadapters.ErrUnsupportedLegacyScript).Error(), nil)
 	}
 	var input struct{ Clients []string }
 	if err := req.BindParams(&input); err != nil || len(input.Clients) == 0 || len(input.Clients) > maxLegacyInventory {
@@ -187,7 +159,7 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 	if err != nil {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "plugin package needs Agent authorization", nil)
 	}
-	if !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(approved pluginjob.Task) bool { return approved.Key() == adapter.task }) {
+	if !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(approved pluginjob.Task) bool { return approved.Key() == adapter.Task }) {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy task is outside the package review", nil)
 	}
 	var allowed, denied []string
@@ -202,31 +174,19 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 		}
 	}
 	var id string
-	if operation.action != legacyStart {
+	if operation.Action != legacyStart {
 		if len(denied) != 0 {
 			return nil, rpc.MakeError(rpc.PermissionDenied, "Agent is outside the plugin target selection", nil)
 		}
-		id, err = PluginJobs.legacyRun(inst, digest, adapter.task, operation, allowed)
+		id, err = PluginJobs.legacyRun(inst, digest, adapter.Task, operation, allowed)
 	} else {
-		task, _ := pluginjob.ByKey(adapter.task)
-		id, err = PluginJobs.submitLegacy(inst.ctx, inst.info.Short, digest, inst.generation, task, operation.parameters, allowed, denied, operation.runID)
+		task, _ := pluginjob.ByKey(adapter.Task)
+		id, err = PluginJobs.submitLegacy(inst.ctx, inst.info.Short, digest, inst.generation, task, operation.Parameters, allowed, denied, operation.RunID)
 	}
 	if err != nil {
 		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
 	}
 	return map[string]any{"task_id": id}, nil
-}
-
-func decodeLegacyTask(command string) (legacyTaskAdapter, legacyTaskInput, bool) {
-	if len(command) <= 8<<10 {
-		command = strings.ReplaceAll(command, "\r\n", "\n")
-		for _, adapter := range legacyTaskAdapters {
-			if operation, ok := adapter.decode(command); ok {
-				return adapter, operation, true
-			}
-		}
-	}
-	return legacyTaskAdapter{}, legacyTaskInput{}, false
 }
 
 func (q *PluginJobQueue) legacyRun(inst *Instance, digest string, key pluginjob.TaskKey, operation legacyTaskInput, nodes []string) (string, error) {
@@ -235,7 +195,7 @@ func (q *PluginJobQueue) legacyRun(inst *Instance, digest string, key pluginjob.
 	now := time.Now()
 	q.prunePendingLocked(now)
 	for id, batch := range q.batches {
-		if batch.legacyRun != operation.runID || batch.pluginID != inst.info.Short ||
+		if batch.legacyRun != operation.RunID || batch.pluginID != inst.info.Short ||
 			batch.generation != inst.generation || batch.digest != digest || batch.task.Key() != key ||
 			now.Sub(batch.created) >= pluginJobRetention {
 			continue
@@ -245,7 +205,7 @@ func (q *PluginJobQueue) legacyRun(inst *Instance, digest string, key pluginjob.
 				return "", errors.New("Agent is outside the plugin run")
 			}
 		}
-		if operation.action == legacyCancel {
+		if operation.Action == legacyCancel {
 			for _, node := range nodes {
 				if job := batch.jobs[node]; job != nil {
 					q.cancelLocked(job)
@@ -289,9 +249,9 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 	}
 	var project func(proto.Message) (string, bool)
 	for _, adapter := range legacyTaskAdapters {
-		if adapter.task == batch.task.Key() {
-			project = adapter.project
-			detailed = detailed || adapter.detailed
+		if adapter.Task == batch.task.Key() {
+			project = adapter.Project
+			detailed = detailed || adapter.Detailed
 			break
 		}
 	}

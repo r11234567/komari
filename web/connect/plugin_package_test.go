@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/credentialaction"
@@ -350,4 +351,41 @@ func TestPluginPackageReviewDoesNotExpandUnapprovedConfigurationOrPages(t *testi
 	require.Empty(t, view.Plugin.Configuration.Items)
 	require.Empty(t, view.Plugin.Pages)
 	require.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+}
+
+func TestPluginPackageReviewPopulatesAgentFieldsAndSplitOrigin(t *testing.T) {
+	origPanelListen := flags.PanelListen
+	origStored := flags.StoredDashboardIsolation
+	t.Cleanup(func() {
+		flags.PanelListen = origPanelListen
+		flags.StoredDashboardIsolation = origStored
+	})
+	flags.PanelListen = ""
+	flags.StoredDashboardIsolation = flags.DashboardIsolation{}
+
+	ctx, _, _ := actionFixture(t)
+	pluginManifestFixture(t, `{"short":"proof","name":"Review fixture","version":"1","apiVersion":2,"agentTasks":["http.probe","export.read"],"agentExports":["ipqa-archive"],"permissions":{"allowRoutes":true}}`)
+	response, err := (&pluginService{}).ListPluginPackages(ctx, connect.NewRequest(&pluginv1.ListPluginPackagesRequest{}))
+	require.NoError(t, err)
+	require.Len(t, response.Msg.Packages, 1)
+	pluginMsg := response.Msg.Packages[0].Plugin
+	require.Equal(t, []string{"http.probe", "export.read"}, pluginMsg.AgentTasks)
+	require.Equal(t, []string{"ipqa-archive"}, pluginMsg.AgentExports)
+	require.True(t, pluginMsg.RequiresSplitPublicOrigin)
+	require.Equal(t, []string{"allowRoutes"}, pluginMsg.SplitOriginCapabilities)
+
+	flags.PanelListen = "127.0.0.1:25775"
+	response, err = (&pluginService{}).ListPluginPackages(ctx, connect.NewRequest(&pluginv1.ListPluginPackagesRequest{}))
+	require.NoError(t, err)
+	require.Len(t, response.Msg.Packages, 1)
+	require.False(t, response.Msg.Packages[0].Plugin.RequiresSplitPublicOrigin)
+	require.Equal(t, []string{"allowRoutes"}, response.Msg.Packages[0].Plugin.SplitOriginCapabilities)
+
+	flags.PanelListen = ""
+	pluginManifestFixture(t, `{"short":"proof","name":"Legacy fixture","version":"1","permissions":{"allowSystemRPC":true,"allowRoutes":true,"allowHooks":true,"allowHTMLInject":true}}`)
+	response, err = (&pluginService{}).ListPluginPackages(ctx, connect.NewRequest(&pluginv1.ListPluginPackagesRequest{}))
+	require.NoError(t, err)
+	require.Len(t, response.Msg.Packages, 1)
+	require.True(t, response.Msg.Packages[0].Plugin.RequiresSplitPublicOrigin)
+	require.Equal(t, []string{"allowRoutes", "allowHooks", "allowHTMLInject"}, response.Msg.Packages[0].Plugin.SplitOriginCapabilities)
 }

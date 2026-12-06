@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/credentialaction"
@@ -153,18 +154,24 @@ func pluginInfoToProto(info pluginapp.Info) *pluginv1.Plugin {
 		})
 	}
 	permissions := info.Permissions
+	splitCaps := pluginSplitOriginCapabilities(permissions)
 	return &pluginv1.Plugin{
-		ApiVersion:              info.APIVersion,
-		SupportsAgentJobs:       info.SupportsAgentJobs,
-		ShortName:               info.Short,
-		Name:                    localizedTextToProto(info.Name),
-		Description:             localizedTextToProto(info.Description),
-		Author:                  localizedTextToProto(info.Author),
-		Version:                 info.Version,
-		Url:                     info.URL,
-		Icon:                    info.Icon,
-		KomariVersionConstraint: info.Komari,
-		Entry:                   info.Entry,
+		ApiVersion:                info.APIVersion,
+		SupportsAgentJobs:         info.SupportsAgentJobs,
+		AgentTasks:                append([]string(nil), info.AgentTasks...),
+		AgentExports:              append([]string(nil), info.AgentExports...),
+		LegacyAgentTasks:          append([]string(nil), info.LegacyAgentTasks...),
+		RequiresSplitPublicOrigin: !flags.SplitPanelEnabled() && len(splitCaps) > 0,
+		SplitOriginCapabilities:   splitCaps,
+		ShortName:                 info.Short,
+		Name:                      localizedTextToProto(info.Name),
+		Description:               localizedTextToProto(info.Description),
+		Author:                    localizedTextToProto(info.Author),
+		Version:                   info.Version,
+		Url:                       info.URL,
+		Icon:                      info.Icon,
+		KomariVersionConstraint:   info.Komari,
+		Entry:                     info.Entry,
 		Permissions: &pluginv1.PluginPermissions{
 			Node:                permissions.Node,
 			AllowSystemRpc:      permissions.AllowSystemRPC,
@@ -184,6 +191,20 @@ func pluginInfoToProto(info pluginapp.Info) *pluginv1.Plugin {
 		Running:       info.Running,
 		LastError:     info.LastError,
 	}
+}
+
+func pluginSplitOriginCapabilities(p models.PluginPermissions) []string {
+	var caps []string
+	if p.AllowRoutes {
+		caps = append(caps, "allowRoutes")
+	}
+	if p.AllowHooks {
+		caps = append(caps, "allowHooks")
+	}
+	if p.AllowHTMLInject {
+		caps = append(caps, "allowHTMLInject")
+	}
+	return caps
 }
 
 func localizedTextToProto(value any) *pluginv1.LocalizedText {

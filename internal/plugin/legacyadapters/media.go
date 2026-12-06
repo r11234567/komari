@@ -1,4 +1,4 @@
-package plugin
+package legacyadapters
 
 import (
 	"fmt"
@@ -12,19 +12,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var legacyMediaAdapter = legacyTaskAdapter{
-	task:     pluginjob.TaskKey{Name: "mediaUnlock.probe", Version: 1},
-	detailed: true,
-	markers:  []string{` -show-active=false`},
-	decode:   decodeLegacyMediaTask,
-	project:  projectLegacyMediaTask,
+// MediaAdapter translates the audited unlock-test shell probe contract to mediaUnlock.probe.
+var MediaAdapter = Adapter{
+	ID:          "unlock-test-v1",
+	PluginShort: "unlock-test",
+	Task:        pluginjob.TaskKey{Name: "mediaUnlock.probe", Version: 1},
+	Detailed:    true,
+	Markers:     []string{` -show-active=false`},
+	Decode:      decodeMediaTask,
+	Project:     projectMediaTask,
 }
 
 var legacyMediaRunLine = regexp.MustCompile(`(?m)^RUN_DIR="/tmp/km-unlock-([a-zA-Z0-9-]{1,100})"$`)
 var legacyMediaArgsLine = regexp.MustCompile(`(?m)^set -- -region ([0-9]{1,2}(?:,[0-9]{1,2}){0,11})(?: -m ([46]))? -show-active=false -conc "\$CONC"$`)
 var legacyMediaConcurrency = regexp.MustCompile(`(?m)^CONC="(0|[1-9][0-9]{0,2})"$`)
 
-func decodeLegacyMediaTask(command string) (legacyTaskInput, bool) {
+func decodeMediaTask(command string) (Input, bool) {
 	command = strings.TrimRight(command, " \t\n")
 	lines := strings.Split(command, "\n")
 	// These are compatibility signatures. Trimming indentation and ignoring
@@ -39,7 +42,7 @@ func decodeLegacyMediaTask(command string) (legacyTaskInput, bool) {
 	command = strings.Join(normalized, "\n")
 	runs := legacyMediaRunLine.FindAllStringSubmatch(command, 2)
 	if len(runs) != 1 {
-		return legacyTaskInput{}, false
+		return Input{}, false
 	}
 	runID := runs[0][1]
 	first, tail, _ := strings.Cut(command, "\n")
@@ -47,19 +50,19 @@ func decodeLegacyMediaTask(command string) (legacyTaskInput, bool) {
 		switch tail {
 		case `if [ ! -f "$RUN_DIR/exit" ]; then echo "Probe did not finish; no complete log available"; exit 1; fi
 code=$(cat "$RUN_DIR/exit"); cat "$RUN_DIR/output.log"; exit "$code"`:
-			return legacyTaskInput{runID: runID, action: legacyRecover}, true
+			return Input{RunID: runID, Action: ActionRecover}, true
 		case `[ -d "$RUN_DIR" ] && [ -O "$RUN_DIR" ] && touch "$RUN_DIR/cancel"`:
-			return legacyTaskInput{runID: runID, action: legacyCancel}, true
+			return Input{RunID: runID, Action: ActionCancel}, true
 		}
 	}
 	args := legacyMediaArgsLine.FindAllStringSubmatch(command, 2)
 	concurrency := legacyMediaConcurrency.FindAllStringSubmatch(command, 2)
 	if len(args) != 1 || len(concurrency) != 1 || !strings.HasSuffix(command, "\nexit \"$code\"") {
-		return legacyTaskInput{}, false
+		return Input{}, false
 	}
 	concurrent, _ := strconv.Atoi(concurrency[0][1])
 	if concurrent > 200 || !strings.HasPrefix(command, "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$PATH\"\nexport TERM=dumb NO_COLOR=1\numask 077\n"+runs[0][0]+"\n") {
-		return legacyTaskInput{}, false
+		return Input{}, false
 	}
 	// The body is never evaluated. The only fields crossing the transport are
 	// catalog groups and the IP mode. The installed probe limits concurrency.
@@ -75,10 +78,10 @@ code=$(cat "$RUN_DIR/exit"); cat "$RUN_DIR/output.log"; exit "$code"`:
 		request.Groups = append(request.Groups, uint32(group))
 	}
 	data, err := protojson.Marshal(request)
-	return legacyTaskInput{parameters: data, runID: runID}, err == nil
+	return Input{Parameters: data, RunID: runID, Action: ActionRun}, err == nil
 }
 
-func projectLegacyMediaTask(value proto.Message) (string, bool) {
+func projectMediaTask(value proto.Message) (string, bool) {
 	result, ok := value.(*pluginjobv1.MediaUnlockProbeResult)
 	if !ok {
 		return "", false

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/plugin/legacyadapters"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
@@ -44,7 +45,7 @@ func TestOriginalV1MediaProbeUsesSignedTaskQueue(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
 	inst := global.instanceFor(staged.Short)
-	task, ok := pluginjob.ByKey(legacyMediaAdapter.task)
+	task, ok := pluginjob.ByKey(legacyadapters.MediaAdapter.Task)
 	require.True(t, ok)
 	tasks := PluginJobTasks(staged.Short, staged.Digest)
 	require.Len(t, tasks, 1)
@@ -151,7 +152,7 @@ func TestOriginalV1MediaProbeUsesSignedTaskQueue(t *testing.T) {
 	require.NotNil(t, failure)
 	require.Equal(t, second, submit(cancel, "approved"))
 	other := &Instance{info: inst.info, generation: inst.generation + 1}
-	_, err = PluginJobs.legacyRun(other, staged.Digest, task.Key(), legacyTaskInput{runID: "fixture-run", action: legacyRecover}, []string{"approved"})
+	_, err = PluginJobs.legacyRun(other, staged.Digest, task.Key(), legacyTaskInput{RunID: "fixture-run", Action: legacyRecover}, []string{"approved"})
 	require.Error(t, err)
 	require.NoError(t, inst.ctx.Err())
 }

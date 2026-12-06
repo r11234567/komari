@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/plugin/legacyadapters"
 	"github.com/komari-monitor/komari/pkg/jsruntime"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
@@ -30,7 +31,7 @@ func TestOriginalV1IPQAUsesTypedArchiveOperations(t *testing.T) {
 	require.NoError(t, DecidePackage(staged.Short, staged.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
 	t.Cleanup(func() { require.NoError(t, SetEnabled(staged.Short, false, false)) })
 	inst := global.instanceFor(staged.Short)
-	task, ok := pluginjob.ByKey(legacyIPQAAdapter.task)
+	task, ok := pluginjob.ByKey(legacyadapters.IPQAAdapter.Task)
 	require.True(t, ok)
 	tasks := PluginJobTasks(staged.Short, staged.Digest)
 	require.Len(t, tasks, 1)

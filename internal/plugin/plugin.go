@@ -93,10 +93,11 @@ var ErrNotInstalled = errors.New("plugin is not installed")
 // Info describes one installed plugin for the admin surface.
 type Info struct {
 	models.Plugin
-	SupportsAgentJobs bool   `json:"supports_agent_jobs,omitempty"`
-	Enabled           bool   `json:"enabled"`
-	Running           bool   `json:"running"`
-	LastError         string `json:"last_error"`
+	SupportsAgentJobs bool     `json:"supports_agent_jobs,omitempty"`
+	LegacyAgentTasks  []string `json:"legacy_agent_tasks,omitempty"`
+	Enabled           bool     `json:"enabled"`
+	Running           bool     `json:"running"`
+	LastError         string   `json:"last_error"`
 }
 
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
@@ -810,9 +811,16 @@ func (m *Manager) list() []Info {
 		}
 		st := m.stateStore().get(short)
 		inst := m.instanceFor(short)
+		var legacyAgentTasks []string
+		if st.ApprovedPackageDigest != "" {
+			if review, err := readPackage(st.ApprovedPackageDigest); err == nil && review.Plugin.Short == short {
+				legacyAgentTasks = append([]string(nil), review.LegacyAgentTasks...)
+			}
+		}
 		infos = append(infos, Info{
 			Plugin:            info,
 			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
+			LegacyAgentTasks:  legacyAgentTasks,
 			Enabled:           st.Enabled,
 			Running:           inst != nil && inst.running(),
 			LastError:         st.LastError,

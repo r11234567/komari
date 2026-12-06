@@ -126,6 +126,9 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 						return;
 					}
 					res.setHeader("Content-Type", "text/plain");
+					res.setHeader("Content-Disposition", "attachment; filename=report.txt");
+					res.setHeader("ETag", "\"fixture-etag\"");
+					res.setHeader("X-Total-Count", "7");
 					res.setHeader("Set-Cookie", "plugin-only=value");
 					res.end(req.headers.cookie || req.headers.authorization || req.context.user_uuid || p.user_uuid || p.client_uuid || p.is_api_key
 						? "credential reached the plugin" : "fixture response");
@@ -175,9 +178,10 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, page.Code)
 	start, remainder, found := strings.Cut(page.Body.String(), "<script data-generation=")
 	require.True(t, found)
-	_, remainder, found = strings.Cut(remainder, "</script>")
+	scriptBody, remainder, found := strings.Cut(remainder, "</script>")
 	require.True(t, found)
 	require.Equal(t, document, start+remainder)
+	require.Contains(t, scriptBody, "BridgedXMLHttpRequest")
 
 	generation, token, routes := plugin.LegacyAdminPageSession("route-fixture", "admin.html", session)
 	require.Equal(t, []string{"GET /bridge-files/*path", "GET /bridge-item/:id", "GET /bridge-overlap/:kind/list", "GET /bridge-overlap/nodes/:id", "GET /original-route", "POST /original-route"}, routes)
@@ -222,12 +226,20 @@ func TestV1PageHTTPBridgeUsesOnlyOwnedRoutes(t *testing.T) {
 		require.Contains(t, result.Body.String(), base64.StdEncoding.EncodeToString([]byte(expected)))
 	}
 	binary := base64.StdEncoding.EncodeToString([]byte{0, 255, 254, 128, 65})
+	getResult := call(http.MethodGet, "/original-route", nil)
+	require.Equal(t, http.StatusOK, getResult.Code)
+	require.Contains(t, getResult.Body.String(), `"Content-Disposition":"attachment; filename=report.txt"`)
+	require.Contains(t, getResult.Body.String(), `"ETag":"\"fixture-etag\""`)
+	require.Contains(t, getResult.Body.String(), `"X-Total-Count":"7"`)
+	require.NotContains(t, getResult.Body.String(), "plugin-only")
+	require.NotContains(t, getResult.Body.String(), "Set-Cookie")
+
 	result = call(http.MethodPost, "/original-route", map[string]string{"bodyBase64": binary, "contentType": "application/octet-stream"})
 	require.Equal(t, http.StatusOK, result.Code)
-	require.JSONEq(t, `{"status":200,"bodyBase64":"`+binary+`","contentType":"application/octet-stream"}`, result.Body.String())
+	require.JSONEq(t, `{"status":200,"bodyBase64":"`+binary+`","contentType":"application/octet-stream","headers":{"Content-Type":"application/octet-stream"}}`, result.Body.String())
 	result = call(http.MethodPost, "/original-route", map[string]string{"body": "legacy text"})
 	require.Equal(t, http.StatusOK, result.Code)
-	require.JSONEq(t, `{"status":200,"bodyBase64":"bGVnYWN5IHRleHQ=","contentType":"application/json"}`, result.Body.String())
+	require.JSONEq(t, `{"status":200,"bodyBase64":"bGVnYWN5IHRleHQ=","contentType":"application/json","headers":{"Content-Type":"application/json"}}`, result.Body.String())
 	for _, fields := range []map[string]string{
 		{"bodyBase64": "!"},
 		{"bodyBase64": binary, "body": ""},

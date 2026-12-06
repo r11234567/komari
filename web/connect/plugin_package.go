@@ -45,8 +45,15 @@ func (s *pluginService) ListPluginPackages(ctx context.Context, _ *connect.Reque
 		// Review needs identity and permissions, not arbitrary configuration,
 		// pages or localized metadata from every unapproved package. Keep the
 		// bounded 64-package response small even for 1 MiB manifests.
-		summary := models.Plugin{Short: row.Plugin.Short, Version: row.Plugin.Version, APIVersion: row.Plugin.APIVersion, Permissions: row.Plugin.Permissions}
-		item := &pluginv1.PluginPackage{Plugin: pluginInfoToProto(pluginapp.Info{Plugin: summary}), Digest: row.Digest, Source: row.Source, PermissionsHash: row.PermissionsHash, CreatedAtUnix: row.CreatedAt.Unix(), ApprovedBy: row.ApprovedBy, Revoked: row.Revoked, Status: row.Status, CurrentDigest: row.CurrentDigest}
+		summary := models.Plugin{
+			Short:        row.Plugin.Short,
+			Version:      row.Plugin.Version,
+			APIVersion:   row.Plugin.APIVersion,
+			AgentTasks:   row.Plugin.AgentTasks,
+			AgentExports: row.Plugin.AgentExports,
+			Permissions:  row.Plugin.Permissions,
+		}
+		item := &pluginv1.PluginPackage{Plugin: pluginInfoToProto(pluginapp.Info{Plugin: summary, LegacyAgentTasks: row.LegacyAgentTasks}), Digest: row.Digest, Source: row.Source, PermissionsHash: row.PermissionsHash, CreatedAtUnix: row.CreatedAt.Unix(), ApprovedBy: row.ApprovedBy, Revoked: row.Revoked, Status: row.Status, CurrentDigest: row.CurrentDigest}
 		if row.ApprovedAt != nil {
 			item.ApprovedAtUnix = row.ApprovedAt.Unix()
 		}
