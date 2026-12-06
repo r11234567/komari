@@ -348,9 +348,6 @@ func (m *Manager) registerRoute(inst *Instance, method, path string, handler plu
 	if m.instances[short] != inst {
 		return fmt.Errorf("plugin %q is not loaded", short)
 	}
-	if m.engine == nil {
-		return fmt.Errorf("plugin manager has no HTTP engine")
-	}
 	if m.routes[short] == nil {
 		m.routes[short] = make(map[string]bool)
 	}
@@ -362,8 +359,8 @@ func (m *Manager) registerRoute(inst *Instance, method, path string, handler plu
 	}
 	inst.handlers[key] = handler
 	inst.mu.Unlock()
-	if slotExists {
-		return nil // gin slot from an earlier load stays; the handler slot is refreshed
+	if slotExists || m.engine == nil || isPublicPluginRoute(method, path) {
+		return nil
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -428,7 +425,7 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 			statusCode := state.statusCode
 			responseBody := append([]byte(nil), state.body.Bytes()...)
 			state.mu.Unlock()
-			writeSanitizedRouteHeaders(c, headers)
+			writeRouteHeaders(c, headers)
 			c.Status(statusCode)
 			_, _ = c.Writer.Write(responseBody)
 		}
@@ -446,7 +443,7 @@ func (m *Manager) routeHandler(short, key string, allowed func(*Instance) bool) 
 				headers := state.headers.Clone()
 				statusCode := state.statusCode
 				state.mu.Unlock()
-				writeSanitizedRouteHeaders(c, headers)
+				writeRouteHeaders(c, headers)
 				c.Status(statusCode)
 				committed = true
 			}
@@ -556,9 +553,6 @@ func (m *Manager) registerStatic(inst *Instance, mount, dir string, spa bool) (e
 	if m.instances[short] != inst {
 		return fmt.Errorf("plugin %q is not loaded", short)
 	}
-	if m.engine == nil {
-		return fmt.Errorf("plugin manager has no HTTP engine")
-	}
 	cleanDir := filepath.Clean(strings.TrimSpace(dir))
 	if cleanDir == "" || cleanDir == "." || !filepath.IsLocal(cleanDir) {
 		return fmt.Errorf("static folder %q must be a subdirectory inside the plugin directory", dir)
@@ -589,7 +583,7 @@ func (m *Manager) registerStatic(inst *Instance, mount, dir string, spa bool) (e
 		m.routes[short] = make(map[string]bool)
 	}
 	key := "STATIC " + mount
-	if !m.routes[short][key] {
+	if m.engine != nil && !strings.HasPrefix(mount+"/", publicPluginRoutePrefix) && !m.routes[short][key] {
 		handler := m.staticHandler(short, mount)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			m.engine.Handle(method, mount, handler)
@@ -657,6 +651,18 @@ func writeSanitizedRouteHeaders(c *gin.Context, headers http.Header) {
 		dst.Del(name)
 		for _, value := range values {
 			dst.Add(name, value)
+		}
+	}
+}
+
+func writeRouteHeaders(c *gin.Context, headers http.Header) {
+	if !c.GetBool(publicPluginRouteKey) {
+		writeSanitizedRouteHeaders(c, headers)
+		return
+	}
+	for _, name := range []string{"Content-Type", "Last-Modified", "ETag"} {
+		for _, value := range headers.Values(name) {
+			c.Writer.Header().Add(name, value)
 		}
 	}
 }
@@ -892,7 +898,7 @@ func projectRouteRequest(c *gin.Context, body []byte) pluginRouteRequest {
 	}
 	request := pluginRouteRequest{
 		Values: values, HasBinary: c.GetBool(legacyPageBinaryBodyKey),
-		CanUpgrade: c.Request.Method == http.MethodGet && websocket.IsWebSocketUpgrade(c.Request),
+		CanUpgrade: !c.GetBool(publicPluginRouteKey) && c.Request.Method == http.MethodGet && websocket.IsWebSocketUpgrade(c.Request),
 	}
 	if request.HasBinary {
 		request.BinaryBody = body

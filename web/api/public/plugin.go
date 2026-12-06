@@ -6,9 +6,11 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 )
 
-// ServePluginFile serves a public iframe page declared in a plugin manifest
-// (visibility=public). It is reachable without authentication; the plugin
-// must be enabled and the requested file must be listed as a public page.
+// ServePluginFile handles the public plugin namespace, including registered
+// read APIs and sandboxed files belonging to manifest-declared public pages.
 func ServePluginFile(c *gin.Context) {
+	if plugin.ServePublicRoute(c) {
+		return
+	}
 	security.ServeSandboxedPluginPage(c, plugin.OpenPublicFile, false)
 }

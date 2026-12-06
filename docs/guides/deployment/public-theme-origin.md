@@ -16,12 +16,12 @@ Only activate themes you trust with access to that origin. Keep using separate
 origins for untrusted themes. Site-wide custom HTML and public plugin HTTP hooks
 are available through the dedicated public origin.
 
-Direct plugin API requests from a public theme also use the dedicated public
-origin. For example, the Availability History card in Emerald Insights calls
-`/api/plugin/availability-history/v1/summary`. A 404 on a shared origin can
-make the theme report a missing plugin even after installation and activation.
-Check that the plugin is running in Plugin Management, then check the request
-on the public hostname after configuring the two listeners below.
+Public themes can call an enabled plugin's registered GET and HEAD routes
+under `/api/plugin/<short>/` on either deployment. For example, the Availability
+History card in Emerald Insights calls
+`/api/plugin/availability-history/v1/summary`. Private-site authentication and
+each plugin's access checks still apply. With separate hostnames, use the
+public hostname.
 
 ## Separate public and management hostnames
 

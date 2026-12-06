@@ -39,11 +39,12 @@ jobs:
           export KOMARI_TEST_MARKET_DIR="$RUNNER_TEMP/komari-v1-market"
           export KOMARI_TEST_LEGACY_CPU_ZIP="$KOMARI_TEST_MARKET_DIR/cpu-steal-monitor.zip"
           export KOMARI_TEST_V1_BROWSER="$GITHUB_WORKSPACE/scripts/ci/v1-plugin-pages.mjs"
-          scripts/ci/run-go-tests.sh ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./web/rpc/jsonrpc
-      - name: Worker control, network grants and cancellation
+          scripts/ci/run-go-tests.sh ./internal/outboundpolicy ./internal/plugin ./internal/plugingateway ./web/api/admin ./web/api/public ./web/connect ./pkg/jsruntime ./utils/messageSender ./utils/messageSender/javascript ./web/rpc/jsonrpc
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-public-routes scripts/ci/run-go-tests.sh -run '^TestProductionRouterServesPublicPluginReadsInCombinedMode$' ./cmd
+      - name: Worker control, outbound connections and cancellation
         if: ${{ inputs.package_security_only != true }}
         run: |
-          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress|PluginEgress)' ./internal/plugin
+          KOMARI_TEST_LOG_DIR=ci-artifacts/plugin-worker scripts/ci/run-go-tests.sh -race -run '^Test(WorkerControl|WorkerEgress)' ./internal/plugin
       - name: Install Zig for the Docker image
         if: ${{ inputs.package_security_only != true }}
         uses: ./.github/actions/setup-zig

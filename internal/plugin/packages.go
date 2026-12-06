@@ -567,7 +567,7 @@ func canReusePackageApproval(candidate PackageReview) bool {
 			return false
 		}
 		hasExtraGrants := st.LegacyDataAccess.PrivateMonitoring || st.LegacyDataAccess.PublicAddresses ||
-			len(st.WorkerEgressGrants) != 0 || len(st.PluginJobTargets) != 0
+			len(st.PluginJobTargets) != 0
 		hasAgentTasks := len(candidate.Plugin.AgentTasks) != 0 || len(candidate.LegacyAgentTasks) != 0
 		if (hasExtraGrants || hasAgentTasks) && !samePackageScope(approved, candidate) {
 			return false
@@ -834,8 +834,6 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 			st.PluginJobPackageDigest = ""
 			st.PluginJobTargets = nil
 			st.PluginJobTargetDraft = nil
-			st.WorkerEgressGrants = nil
-			st.WorkerEgressDraft = nil
 			st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 			if e = global.stateStore().set(short, st); e != nil {
 				return e
@@ -950,17 +948,11 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 	}
 	st.PluginJobPackageDigest = ""
 	st.PluginJobTargets = nil
-	if len(old.WorkerEgressGrants) != 0 {
-		st.WorkerEgressDraft = slices.Clone(old.WorkerEgressGrants)
-	}
-	st.WorkerEgressGrants = nil
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 	}
 	if reuseGrants {
 		st.LegacyDataAccess = old.LegacyDataAccess
-		st.WorkerEgressGrants = old.WorkerEgressGrants
-		st.WorkerEgressDraft = old.WorkerEgressDraft
 		if old.PluginJobPackageDigest == old.ApprovedPackageDigest && supportsPluginJobs(short, digest) {
 			// Retain the panel's selection. Lease dispatch still checks the
 			// new package against the live Agent capabilities and local grants.

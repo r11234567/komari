@@ -99,9 +99,10 @@ dropped. For managed containers, use a host-approved profile or run plugins
 on a native Linux panel.
 Open Plugin Management for the sandbox status, or run
 `/app/komari plugin-sandbox-check` as the panel user in the container.
-The Worker checks every connection against its outbound policy. Existing
-private destination grants carry over on updates from the same market source
-when the package keeps the same permission and Agent task declarations.
+The Worker can connect to internal services using their normal hostnames or
+addresses. No separate plugin allowlist is required. The Worker still checks
+resolved addresses and blocks Komari's listeners and cloud metadata endpoints.
+This policy is independent of the SSRF setting for market downloads.
 
 ## V1 packages
 

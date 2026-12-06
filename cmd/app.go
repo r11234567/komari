@@ -802,8 +802,8 @@ func (a *App) BuildRouter() error {
 
 		closeExports := router.Register(r)
 		a.addCleanup("history-export-queue", func(context.Context) error { return closeExports() })
-		// Keep plugin handlers behind the sandboxed page bridge on the shared origin.
-		plugin.Init(gin.New())
+		// The public plugin namespace is dispatched by router.Register.
+		plugin.Init(nil)
 		if err := plugin.LoadAll(); err != nil {
 			logger.ErrorArgs("server", "Failed to load some plugins:", err)
 		}

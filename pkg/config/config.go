@@ -22,7 +22,7 @@ func (ConfigItem) TableName() string {
 	return "configs"
 }
 
-var retiredKeys = []string{RetiredAdminKey, "auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen"}
+var retiredKeys = []string{RetiredAdminKey, "auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen", "plugin_private_targets", "js_sender_private_targets"}
 
 func isRetiredKey(key string) bool {
 	return slices.Contains(retiredKeys, key)

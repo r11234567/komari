@@ -41,7 +41,6 @@ func legacyRemoteCompatEnabled() bool {
 func Register(r *gin.Engine) func() error {
 	registerHealthRoute(r)
 	registerPublicReadRoutes(r)
-	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 	registerPanelAuthAndSystemRoutes(r)
 	registerAgentRoutes(r)
 	closeExports := registerAdminRoutes(r)
@@ -58,7 +57,6 @@ func Register(r *gin.Engine) func() error {
 func MountPublicRoutes(r *gin.Engine, decorateTheme func(*http.Request, []byte) []byte) {
 	registerHealthRoute(r)
 	registerPublicReadRoutes(r)
-	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 	connectapi.RegisterPublic(r)
 	public.StaticPublic(r.Group("/"), func(handlers ...gin.HandlerFunc) {
 		r.NoRoute(handlers...)
@@ -108,6 +106,8 @@ func registerPublicReadRoutes(r *gin.Engine) {
 	r.GET("/api/records/load", jsonRpc.Bind("public:getRecordsByUUID", jsonRpc.WithQuery("uuid", "load_type", "hours")))
 	r.GET("/api/records/ping", jsonRpc.Bind("public:getPingRecords", jsonRpc.WithQuery("uuid", "task_id", "hours")))
 	r.GET("/api/task/ping", jsonRpc.Bind("public:getPublicPingTasks"))
+	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
+	r.HEAD("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 
 	// 只读第三方主题兼容 JSON-RPC 入口。
 	r.GET("/api/rpc2", jsonRpc.OnRpcRequest)
@@ -317,9 +317,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	g.GET("/plugin-icon/:short/*filepath", admin.ServePluginIcon)
 	g.GET("/plugin-sandbox/status", admin.CheckPluginSandbox)
 	g.GET("/plugin-review/pending", admin.ListPluginsAwaitingLegacyReview)
-	g.GET("/plugin-egress/:short", admin.GetPluginEgress)
 	g.GET("/plugin-target-draft/:short", admin.GetPluginJobTargetDraft)
-	g.POST("/plugin-egress/:short", admin.SetPluginEgress)
 	g.POST("/plugin-page/bridge", admin.CallPluginPageBridge)
 	pluginGroup := g.Group("/plugin")
 	{

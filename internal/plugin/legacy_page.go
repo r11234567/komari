@@ -230,24 +230,7 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	key := input.Method + " " + parsed.Path
-	var params gin.Params
-	inst.mu.RLock()
-	_, owned := inst.handlers[key]
-	if !owned {
-		var bestPattern string
-		for candidate := range inst.handlers {
-			method, pattern, _ := strings.Cut(candidate, " ")
-			if method != input.Method || !bridgeRoutePattern(pattern) {
-				continue
-			}
-			if match, ok := matchLegacyPageRoute(pattern, parsed.Path); ok && (!owned || legacyRouteMoreSpecific(pattern, bestPattern)) {
-				key, params, owned = candidate, match, true
-				bestPattern = pattern
-			}
-		}
-	}
-	inst.mu.RUnlock()
+	key, params, owned := matchInstanceRoute(inst, input.Method, parsed.Path)
 	if !owned {
 		c.Status(http.StatusForbidden)
 		return

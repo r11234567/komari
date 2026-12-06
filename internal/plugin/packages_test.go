@@ -245,18 +245,12 @@ func TestPackageCatalogUpdateRetainsSelectedGrants(t *testing.T) {
 			return nil
 		}))
 	require.False(t, global.stateStore().get(short).Enabled)
-	grant := EgressGrant{Endpoint: "gotify.lan:8080", IP: "192.168.1.21"}
-	require.NoError(t, SetPluginEgress(short, first.Digest, 0, []EgressGrant{grant}, false, func() error { return nil }))
 
 	update := install("2", source)
 	require.False(t, update.RequiresApproval)
 	access, ok := LegacyPluginDataAccess(short, update.Digest)
 	require.True(t, ok)
 	require.Equal(t, LegacyDataAccess{PrivateMonitoring: true, PublicAddresses: true, Revision: 1}, access)
-	digest, grants, _, _, err := PluginEgress(short)
-	require.NoError(t, err)
-	require.Equal(t, update.Digest, digest)
-	require.Equal(t, []EgressGrant{grant}, grants)
 	require.False(t, global.stateStore().get(short).Enabled)
 
 	different := install("3", "https://other.example/plugins.json")
@@ -267,10 +261,7 @@ func TestPackageCatalogUpdateRetainsSelectedGrants(t *testing.T) {
 	access, ok = LegacyPluginDataAccess(short, different.Digest)
 	require.True(t, ok)
 	require.False(t, access.PrivateMonitoring || access.PublicAddresses)
-	_, grants, draft, _, err := PluginEgress(short)
-	require.NoError(t, err)
-	require.Empty(t, grants)
-	require.Equal(t, []EgressGrant{grant}, draft)
+
 }
 
 func TestPackageBatchDiscardProtectsInstalledPackage(t *testing.T) {

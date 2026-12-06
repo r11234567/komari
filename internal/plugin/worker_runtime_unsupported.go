@@ -4,8 +4,6 @@ package plugin
 
 import "errors"
 
-func closeWorkerEgressGrant(string, EgressGrant) {}
-
 func CheckWorkerSandbox() error {
 	return errors.New("plugin Worker sandbox requires Linux")
 }
