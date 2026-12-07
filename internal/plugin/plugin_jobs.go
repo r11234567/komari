@@ -528,11 +528,19 @@ func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest
 		if supportsAgentTask(request, task, request.Versioned != nil) {
 			return pluginjobv1.Availability_AVAILABILITY_READY, true
 		}
-		if task.Name == "sandbox.execNet" &&
-			request.GetVersioned().GetSupportsSandboxExec() &&
-			!request.GetVersioned().GetSandboxEgressApproved() &&
-			request.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED {
-			return pluginjobv1.Availability_AVAILABILITY_READY, false
+		if task.Name == "sandbox.execNet" {
+			switch request.GetAvailability() {
+			case pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED,
+				pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED,
+				pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE:
+				return request.GetAvailability(), false
+			case pluginjobv1.Availability_AVAILABILITY_READY:
+				if request.GetVersioned().GetSupportsSandboxExec() &&
+					!request.GetVersioned().GetSandboxEgressApproved() &&
+					request.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED {
+					return pluginjobv1.Availability_AVAILABILITY_READY, false
+				}
+			}
 		}
 		switch request.GetVersioned().GetProbePolicyState() {
 		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED:

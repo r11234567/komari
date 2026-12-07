@@ -298,9 +298,19 @@ ensure_bwrap_apparmor() {
             if [ -f /etc/apparmor.d/komari-bwrap ] && grep -q 'komari' /etc/apparmor.d/komari-bwrap 2>/dev/null; then
                 rm -f -- /etc/apparmor.d/komari-bwrap || true
             fi
-            /usr/sbin/apparmor_parser -r /etc/apparmor.d/bwrap || log_error "⚠️ 加载 /etc/apparmor.d/bwrap 失败"
+            if /usr/sbin/apparmor_parser -r /etc/apparmor.d/bwrap; then
+                log_success "已重载 /etc/apparmor.d/bwrap AppArmor userns 策略，允许 Bubblewrap 插件沙箱运行"
+            else
+                log_error "⚠️ 加载 /etc/apparmor.d/bwrap 失败，插件沙箱可能无法创建 user namespace"
+                return 1
+            fi
         else
-            cat > /etc/apparmor.d/komari-bwrap << 'APPARMOR_EOF'
+            local profile_stage
+            profile_stage=$(mktemp /etc/apparmor.d/.komari-bwrap.XXXXXXXX) || {
+                log_error "⚠️ 创建 AppArmor 临时策略文件失败"
+                return 1
+            }
+            cat > "$profile_stage" << 'APPARMOR_EOF'
 # Managed by Komari installer
 abi <abi/4.0>,
 include <tunables/global>
@@ -309,10 +319,15 @@ profile komari-bwrap /{usr/,}bin/bwrap flags=(unconfined) {
   userns,
 }
 APPARMOR_EOF
-            chmod 644 /etc/apparmor.d/komari-bwrap
-            /usr/sbin/apparmor_parser -r /etc/apparmor.d/komari-bwrap || log_error "⚠️ 加载 /etc/apparmor.d/komari-bwrap 失败"
+            chmod 644 "$profile_stage"
+            mv -fT -- "$profile_stage" /etc/apparmor.d/komari-bwrap
+            if /usr/sbin/apparmor_parser -r /etc/apparmor.d/komari-bwrap; then
+                log_success "已配置 AppArmor userns 策略，允许 Bubblewrap 插件沙箱运行"
+            else
+                log_error "⚠️ 加载 /etc/apparmor.d/komari-bwrap 失败，插件沙箱可能无法创建 user namespace"
+                return 1
+            fi
         fi
-        log_success "已配置 AppArmor userns 策略，允许 Bubblewrap 插件沙箱运行"
     fi
 }
 
@@ -329,19 +344,39 @@ verify_plugin_sandbox() {
 
 configure_docker_sandbox() {
     shift || true
-    local sandbox_dir="/opt/komari-plugin-sandbox"
-    if [ -x "$BINARY_PATH" ]; then
-        if [ -e "$sandbox_dir" ]; then
-            sandbox_dir="/opt/komari-plugin-sandbox-$(date +%Y%m%d_%H%M%S)"
-        fi
-        "$BINARY_PATH" plugin-sandbox-files "$sandbox_dir"
-        if [ -f "$sandbox_dir/setup-docker-sandbox.sh" ]; then
-            bash "$sandbox_dir/setup-docker-sandbox.sh" --dir "$sandbox_dir" "$@"
-            return $?
-        fi
+    local stage_dir container="" image="${KOMARI_IMAGE:-ghcr.io/r11234567/komari:latest}"
+    stage_dir=$(mktemp -d /tmp/komari-sandbox-stage.XXXXXXXX) || return 1
+    cleanup_docker_sandbox_stage() {
+        [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || true
+        rm -rf -- "$stage_dir"
+    }
+    trap cleanup_docker_sandbox_stage RETURN
+
+    if [ -x "$BINARY_PATH" ] && "$BINARY_PATH" plugin-sandbox-files "$stage_dir/bundle" 2>/dev/null; then
+        :
+    else
+        command -v docker >/dev/null 2>&1 || {
+            log_error "未找到 docker 命令，无法从镜像导出 Docker 插件沙箱配置"
+            return 1
+        }
+        log_step "从镜像 $image 导出 Docker 插件沙箱配置..."
+        container=$(docker create "$image") || {
+            log_error "创建临时容器失败：$image"
+            return 1
+        }
+        docker cp "$container:/usr/share/komari-plugin-sandbox" "$stage_dir/bundle" || {
+            log_error "镜像中未找到 /usr/share/komari-plugin-sandbox：$image"
+            return 1
+        }
+        docker rm -f "$container" >/dev/null 2>&1 || true
+        container=""
     fi
-    log_error "请使用 Docker 镜像导出 setup-docker-sandbox.sh 后执行，参见 deploy/plugin-sandbox/README.md"
-    return 1
+
+    if [ ! -f "$stage_dir/bundle/setup-docker-sandbox.sh" ]; then
+        log_error "导出目录缺少 setup-docker-sandbox.sh"
+        return 1
+    fi
+    bash "$stage_dir/bundle/setup-docker-sandbox.sh" "$@"
 }
 
 # Get download URL based on channel

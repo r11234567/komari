@@ -820,6 +820,9 @@ func (m *Manager) list() []Info {
 			if review, err := readPackage(st.ApprovedPackageDigest); err == nil && review.Plugin.Short == short {
 				legacyAgentTasks = append([]string(nil), review.LegacyAgentTasks...)
 				executionTier = review.ApprovedExecutionTier
+				if executionTier == 0 && review.Plugin.APIVersion >= 2 {
+					executionTier = manifestExecutionTier(review.Plugin.AgentTasks)
+				}
 			}
 		}
 		routeScopeChecked, hasSplitOriginRoutes := instanceSplitOriginRouteScope(short, inst)

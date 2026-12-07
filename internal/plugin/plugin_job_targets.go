@@ -55,7 +55,13 @@ func PluginExecutionTier(short, digest string) uint32 {
 	if err != nil || review.Revoked || review.ApprovedAt == nil || review.Plugin.Short != short {
 		return 0
 	}
-	return review.ApprovedExecutionTier
+	if review.ApprovedExecutionTier != 0 {
+		return review.ApprovedExecutionTier
+	}
+	if review.Plugin.APIVersion >= 2 {
+		return manifestExecutionTier(review.Plugin.AgentTasks)
+	}
+	return 0
 }
 
 func PluginJobTargets(short string) (digest string, targets []string, revision uint64, err error) {

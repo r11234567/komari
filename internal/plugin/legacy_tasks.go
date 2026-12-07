@@ -42,11 +42,24 @@ const (
 )
 
 const (
-	ExecutionTierUnspecified    uint32 = 0
-	ExecutionTierSandboxOffline uint32 = 1
-	ExecutionTierSandboxNetwork uint32 = 2
+	ExecutionTierUnspecified     uint32 = 0
+	ExecutionTierSandboxOffline  uint32 = 1
+	ExecutionTierSandboxNetwork  uint32 = 2
 	ExecutionTierHostUnsandboxed uint32 = 3
 )
+
+func manifestExecutionTier(tasks []string) uint32 {
+	if slices.Contains(tasks, "host.exec") {
+		return ExecutionTierHostUnsandboxed
+	}
+	if slices.Contains(tasks, "sandbox.execNet") {
+		return ExecutionTierSandboxNetwork
+	}
+	if slices.Contains(tasks, "sandbox.exec") {
+		return ExecutionTierSandboxOffline
+	}
+	return ExecutionTierUnspecified
+}
 
 var legacyTaskAdapters = legacyadapters.All()
 
@@ -67,12 +80,12 @@ var hostExecIndicators = []string{
 	"systemctl", "iptables", "nft ", "docker ", "podman ", "mount ", "umount ",
 	"crontab", "/etc/shadow", "/etc/systemd", "/root/", "/var/lib/", "/var/log/",
 	"apt-get", "dnf ", "yum ", "ufw ", "reboot", "shutdown",
+	"ping ", "dig ", "nslookup", "traceroute", "mtr ", "nc ", "ncat", "netcat",
+	"ssh ", "scp ", "socat", "openssl s_client",
 }
 
 var networkExecIndicators = []string{
-	"curl", "wget", "http://", "https://", "nc ", "ncat", "netcat",
-	"ping ", "dig ", "nslookup", "traceroute", "mtr ", "ssh ", "scp ",
-	"socat", "openssl s_client",
+	"curl ", "curl\t", "wget ", "wget\t", "fetch(", "urllib", "requests.", "http.get", "https.get",
 }
 
 // Review follows local code dependencies without evaluating the plugin. A
@@ -80,6 +93,24 @@ var networkExecIndicators = []string{
 func reviewedLegacyTasks(dir, entry string, source []byte) []string {
 	tasks, _ := reviewedLegacyExec(dir, entry, source)
 	return tasks
+}
+
+func isStaticAdapterCommandExpr(expr syntax.Expr, adapterBindings map[string]bool) bool {
+	switch v := expr.(type) {
+	case *syntax.StringLit:
+		_, _, matched := legacyadapters.Match(v.Value)
+		return matched
+	case *syntax.TemplateLit:
+		if len(v.Quasis) != 1 {
+			return false
+		}
+		_, _, matched := legacyadapters.Match(v.Quasis[0].Cooked)
+		return matched
+	case *syntax.Ident:
+		return adapterBindings[v.Name]
+	default:
+		return false
+	}
 }
 
 func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
@@ -92,6 +123,7 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 	const maxReviewBytes = 8 << 20
 	const maxReviewModules = 48
 	seenExec := false
+	hasNonAdapterExec := false
 	tasks := make(map[string]bool)
 	recommendedTier := ExecutionTierUnspecified
 	markCandidate := func(text string) {
@@ -151,6 +183,19 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 		if err != nil {
 			continue
 		}
+		adapterBindings := make(map[string]bool)
+		syntax.Inspect(script, func(node syntax.Node) bool {
+			if decl, ok := node.(*syntax.Declarator); ok {
+				if id, ok := decl.Target.(*syntax.Ident); ok {
+					if sl, ok := decl.Init.(*syntax.StringLit); ok {
+						if _, _, matched := legacyadapters.Match(sl.Value); matched {
+							adapterBindings[id.Name] = true
+						}
+					}
+				}
+			}
+			return true
+		})
 		syntax.Inspect(script, func(node syntax.Node) bool {
 			switch node := node.(type) {
 			case *syntax.StringLit:
@@ -162,6 +207,19 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 				}
 				for _, text := range node.Quasis {
 					markCandidate(text.Cooked)
+				}
+			case *syntax.Property:
+				if !node.Computed {
+					key := ""
+					switch k := node.Key.(type) {
+					case *syntax.Ident:
+						key = k.Name
+					case *syntax.StringLit:
+						key = k.Value
+					}
+					if key == "command" && !isStaticAdapterCommandExpr(node.Value, adapterBindings) {
+						hasNonAdapterExec = true
+					}
 				}
 			case *syntax.CallExpr:
 				for _, module := range legacyRequiredModules(file, node) {
@@ -180,7 +238,7 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 			names = append(names, name)
 		}
 		slices.Sort(names)
-		if len(names) == 0 && recommendedTier == ExecutionTierUnspecified {
+		if (len(names) == 0 || hasNonAdapterExec) && recommendedTier == ExecutionTierUnspecified {
 			recommendedTier = ExecutionTierSandboxOffline
 		}
 		return names, recommendedTier
@@ -289,13 +347,13 @@ func marshalGenericExecParams(tier uint32, command string) ([]byte, error) {
 	case ExecutionTierSandboxNetwork:
 		return json.Marshal(map[string]any{
 			"command":        command,
-			"timeoutSeconds": 45,
+			"timeoutSeconds": 60,
 			"networkMode":    "SANDBOX_NETWORK_MODE_EGRESS",
 		})
 	case ExecutionTierHostUnsandboxed:
 		return json.Marshal(map[string]any{
 			"command":        command,
-			"timeoutSeconds": 45,
+			"timeoutSeconds": 60,
 		})
 	default:
 		return nil, errors.New("unsupported execution tier")
@@ -414,6 +472,9 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 						}
 					}
 				} else if exitCode, result, ok := execProject(value); ok {
+					if exitCode != 0 && batch.task.Name == "sandbox.exec" && isOfflineNetworkError(result) {
+						result += "\n[Komari Sandbox] This plugin is running in Tier 0 (offline sandbox). To allow outbound HTTP/HTTPS, upgrade its Execution Tier to Tier 1 in Admin -> Plugins -> Package Approvals."
+					}
 					row["result"] = result
 					if exitCode == 0 {
 						row["status"] = "completed"
@@ -434,6 +495,23 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+func isOfflineNetworkError(output string) bool {
+	lower := strings.ToLower(output)
+	for _, needle := range []string{
+		"network is unreachable",
+		"could not resolve host",
+		"temporary failure in name resolution",
+		"name or service not known",
+		"failed to connect",
+		"connection refused",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func combineExecStreams(stdout, stderr string) string {
