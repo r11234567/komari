@@ -173,7 +173,7 @@ func SetPluginJobTargetsWithMode(short, digest string, mode pluginjobv1.TargetMo
 		if err := checkAdditions(); err != nil {
 			return err
 		}
-		if tier != ExecutionTierSandboxOffline {
+		if tier != ExecutionTierSandboxOffline && prevMode != pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
 			if err := authorize(); err != nil {
 				return err
 			}

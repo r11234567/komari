@@ -692,3 +692,161 @@ func TestTier1UpgradeRequiresFresh2FAAndAllReadyMode(t *testing.T) {
 	err = SetPluginJobTargetsWithMode(hostPkg.Short, hostPkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, nil, 0, func() error { return nil })
 	require.Error(t, err)
 }
+
+func TestV2SandboxIsolationAllReadyExportsAndSingleApprovalUX(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	previous := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = previous })
+
+	// 1. V2 sandbox.exec overwrites spoofed scratchScope, rejects undeclared exportNames, and runs under ALL_READY
+	v2Zip := writePluginZip(t, map[string]string{
+		manifestFile: `{"apiVersion":2,"name":"V2Sandbox","short":"V2_Custom","version":"1.0.0","agentTasks":["sandbox.exec"],"agentExports":["ipqa"]}`,
+		defaultEntry: `function load() {}`,
+	})
+	v2Pkg, err := InstallOrStageZip(v2Zip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(v2Pkg.Short, v2Pkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode(v2Pkg.Short, v2Pkg.Digest))
+
+	agentV2, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-v2",
+		StreamChallenge: append(make([]byte, 31), 41),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			ExportNames:         []string{"ipqa"},
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "export.read", Version: 1},
+				{Name: "sandbox.exec", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agentV2) })
+
+	instV2 := global.instanceFor(v2Pkg.Short)
+	require.NotNil(t, instV2)
+	_, err = PluginJobs.createV2Job(instV2, map[string]any{
+		"nodeId": "node-v2",
+		"type":   "sandbox.exec",
+		"params": map[string]any{
+			"command":     "id",
+			"exportNames": []string{"secret-export"},
+		},
+	})
+	require.Error(t, err)
+
+	created, err := PluginJobs.createV2Job(instV2, map[string]any{
+		"nodeId": "node-v2",
+		"type":   "sandbox.exec",
+		"params": map[string]any{
+			"command":      "cat /exports/ipqa/status.txt",
+			"scratchScope": "victim-tier1-plugin",
+			"exportNames":  []string{"ipqa"},
+		},
+	})
+	require.NoError(t, err)
+	job := <-agentV2.Jobs
+	params, ok := job.task.Parameters(job.Lease)
+	require.True(t, ok)
+	req := params.(*pluginjobv1.SandboxExecRequest)
+	require.Equal(t, pluginjob.NormalizeScratchScope(v2Pkg.Short), req.ScratchScope)
+	require.NotEqual(t, "victim-tier1-plugin", req.ScratchScope)
+	require.Equal(t, []string{"ipqa"}, req.ExportNames)
+	require.True(t, PluginJobs.ConfirmDispatch(agentV2, job))
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: "node-v2", StreamChallenge: agentV2.Request.StreamChallenge,
+		JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId,
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	require.True(t, job.task.SetWireResult(report, &pluginjobv1.SandboxExecResult{
+		ObservedAt: timestamppb.Now(), ExitCode: 0, Stdout: "v2-ok\n",
+	}, true))
+	require.NoError(t, PluginJobs.Report(report))
+	require.True(t, PluginJobs.Advance(agentV2, job))
+
+	taskID := created.(map[string]any)["id"].(string)
+	resMap, err := PluginJobs.v2Result(instV2, taskID, false)
+	require.NoError(t, err)
+	require.Equal(t, "succeeded", resMap.(map[string]any)["status"])
+
+	// 2. Fresh install of V1 IPQA + uppercase/underscore short preserves IPQA export and normalizes ScratchScope
+	ipqaZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"FreshIPQA","short":"IPQA_Report","version":"1.0.0","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function check(c) { return admin.rpc("admin:exec", { command: "ls /tmp/.ipqa", clients: [c] }); }`,
+	})
+	ipqaPkg, err := InstallOrStageZip(ipqaZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(ipqaPkg.Short, ipqaPkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+	require.Equal(t, []string{"ipqa"}, PluginJobExports(ipqaPkg.Digest))
+
+	agentIPQA, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-ipqa-fresh",
+		StreamChallenge: append(make([]byte, 31), 42),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			ExportNames:         []string{"ipqa"},
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "export.read", Version: 1},
+				{Name: "sandbox.exec", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agentIPQA) })
+	_, rpcErr := global.callPluginHost(context.Background(), global.instanceFor(ipqaPkg.Short), "admin:exec", map[string]any{
+		"command": "ls /tmp/.ipqa",
+		"clients": []string{"node-ipqa-fresh"},
+	})
+	require.Nil(t, rpcErr)
+	ipqaJob := <-agentIPQA.Jobs
+	ipqaParams, ok := ipqaJob.task.Parameters(ipqaJob.Lease)
+	require.True(t, ok)
+	ipqaReq := ipqaParams.(*pluginjobv1.SandboxExecRequest)
+	require.Equal(t, pluginjob.NormalizeScratchScope("IPQA_Report"), ipqaReq.ScratchScope)
+	require.Equal(t, []string{"ipqa"}, ipqaReq.ExportNames)
+
+	// 3. Tier 1 single-2FA approval with EnableAllReadyTargets sets TARGET_MODE_ALL_READY directly,
+	//    and narrowing from ALL_READY to EXPLICIT subset requires no extra 2FA; Tier 2 rejects EnableAllReadyTargets.
+	netZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"NetSingle2FA","short":"net-single-2fa","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "curl https://example.com", clients: [c] }); }`,
+	})
+	netPkg, err := InstallOrStageZip(netZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	err = DecidePackageWithActivation(netPkg.Short, netPkg.Digest, "", "activate", "test",
+		&PackageActivation{Enable: true, ExecutionTier: ExecutionTierHostUnsandboxed, EnableAllReadyTargets: true},
+		func(PackageReview) error { return nil })
+	require.Error(t, err)
+
+	require.NoError(t, DecidePackageWithActivation(netPkg.Short, netPkg.Digest, "", "activate", "test",
+		&PackageActivation{Enable: true, ExecutionTier: ExecutionTierSandboxNetwork, EnableAllReadyTargets: true},
+		func(r PackageReview) error {
+			require.True(t, r.RequiresApproval)
+			require.Contains(t, r.Targets(), "all-ready")
+			return nil
+		}))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode(netPkg.Short, netPkg.Digest))
+
+	netAgent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-net-subset",
+		StreamChallenge: append(make([]byte, 31), 43),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "sandbox.exec", Version: 1},
+				{Name: "sandbox.execNet", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(netAgent) })
+
+	denyAuth := func() error { return errors.New("narrowing from ALL_READY to explicit subset must not require 2FA") }
+	require.NoError(t, SetPluginJobTargetsWithMode(netPkg.Short, netPkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, []string{"node-net-subset"}, 0, denyAuth))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, PluginJobTargetMode(netPkg.Short, netPkg.Digest))
+}

@@ -227,4 +227,30 @@ func TestSetPluginJobTargetsTargetMode2FAAndTier0Zero2FA(t *testing.T) {
 	snap1, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
 	require.NoError(t, err)
 	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, snap1.Msg.GetTargetMode())
+
+	// Narrowing Tier 1 from ALL_READY to EXPLICIT subset must succeed without another 2FA prompt
+	node := models.Client{UUID: "narrow-node", Token: "tok-narrow"}
+	require.NoError(t, dbcore.GetDBInstance().Create(&node).Error)
+	t.Cleanup(func() { dbcore.GetDBInstance().Delete(&node) })
+	narrowAgent, err := pluginapp.PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "narrow-node", Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		StreamChallenge: append(make([]byte, 31), 51),
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "sandbox.exec", Version: 1},
+				{Name: "sandbox.execNet", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { pluginapp.PluginJobs.Detach(narrowAgent) })
+	_, err = service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+		PluginId: "proof", PackageSha256: t1Row.Digest, TargetMode: pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT,
+		AgentIds: []string{"narrow-node"}, ExpectedRevision: 1,
+	}))
+	require.NoError(t, err)
+	snapNarrow, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, snapNarrow.Msg.GetTargetMode())
 }

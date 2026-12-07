@@ -79,20 +79,27 @@ func executionTierGenericTask(tier uint32) (pluginjob.TaskKey, bool) {
 // Review follows local code dependencies without evaluating the plugin. A
 // marker only proposes a task or execution tier for approval; dispatch validates the request.
 func reviewedLegacyTasks(dir, entry string, source []byte) []string {
-	tasks, _ := reviewedLegacyExec(dir, entry, source)
+	tasks, _, _ := reviewedLegacyExec(dir, entry, source)
 	return tasks
 }
 
-func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
+func containsIPQAMarker(text string) bool {
+	return strings.Contains(text, ".ipqa") ||
+		strings.Contains(text, "IPQA_DIR") ||
+		strings.Contains(text, "/exports/ipqa")
+}
+
+func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, uint32) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return []string{}, ExecutionTierUnspecified
+		return []string{}, nil, ExecutionTierUnspecified
 	}
 	defer root.Close()
 	const maxModuleBytes = 4 << 20
 	const maxReviewBytes = 8 << 20
 	const maxReviewModules = 48
 	seenExec := false
+	seenIPQA := false
 	seen := map[string]bool{filepath.Clean(entry): true}
 	pending := []string{filepath.Clean(entry)}
 	budget := maxReviewBytes
@@ -123,9 +130,13 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 			switch node := node.(type) {
 			case *syntax.StringLit:
 				seenExec = seenExec || node.Value == "admin:exec"
+				seenIPQA = seenIPQA || containsIPQAMarker(node.Value)
 			case *syntax.TemplateLit:
 				if len(node.Quasis) == 1 && node.Quasis[0].Cooked == "admin:exec" {
 					seenExec = true
+				}
+				for _, text := range node.Quasis {
+					seenIPQA = seenIPQA || containsIPQAMarker(text.Cooked)
 				}
 			case *syntax.CallExpr:
 				for _, module := range legacyRequiredModules(file, node) {
@@ -139,9 +150,13 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 		})
 	}
 	if seenExec {
-		return []string{}, ExecutionTierSandboxOffline
+		var legacyExports []string
+		if seenIPQA {
+			legacyExports = []string{"ipqa"}
+		}
+		return []string{}, legacyExports, ExecutionTierSandboxOffline
 	}
-	return []string{}, ExecutionTierUnspecified
+	return []string{}, nil, ExecutionTierUnspecified
 }
 
 func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
@@ -192,7 +207,7 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy command execution tier is invalid", nil)
 	}
 	exports := PluginJobExports(digest)
-	escaped, err := marshalGenericExecParams(review.ApprovedExecutionTier, command, inst.info.Short, exports)
+	escaped, err := marshalGenericExecParams(review.ApprovedExecutionTier, command, pluginjob.NormalizeScratchScope(inst.info.Short), exports)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
@@ -243,7 +258,7 @@ func marshalGenericExecParams(tier uint32, command, scratchScope string, exportN
 	case ExecutionTierSandboxNetwork:
 		payload := map[string]any{
 			"command":        command,
-			"timeoutSeconds": 120,
+			"timeoutSeconds": 180,
 			"networkMode":    "SANDBOX_NETWORK_MODE_EGRESS",
 			"scratchScope":   scratchScope,
 		}

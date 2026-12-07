@@ -55,9 +55,10 @@ type PackageReview struct {
 }
 
 type PackageActivation struct {
-	Enable        bool
-	DataAccess    *LegacyDataAccess
-	ExecutionTier uint32
+	Enable                bool
+	DataAccess            *LegacyDataAccess
+	ExecutionTier         uint32
+	EnableAllReadyTargets bool
 }
 
 func (p PackageReview) Targets() []string {
@@ -69,6 +70,9 @@ func (p PackageReview) Targets() []string {
 		}
 		if p.Activation.ExecutionTier != 0 {
 			targets = append(targets, strconv.FormatUint(uint64(p.Activation.ExecutionTier), 10))
+		}
+		if p.Activation.EnableAllReadyTargets {
+			targets = append(targets, "all-ready")
 		}
 	}
 	return targets
@@ -93,7 +97,7 @@ func (p *PackageReview) inspectEntry(dir string) error {
 	}
 	p.EntrySHA256 = scriptSHA256(source)
 	if p.Plugin.APIVersion < 2 {
-		p.LegacyAgentTasks, p.RecommendedExecutionTier = reviewedLegacyExec(dir, p.Plugin.Entry, source)
+		p.LegacyAgentTasks, p.LegacyExportNames, p.RecommendedExecutionTier = reviewedLegacyExec(dir, p.Plugin.Entry, source)
 	} else {
 		p.RecommendedExecutionTier = manifestExecutionTier(p.Plugin.AgentTasks)
 	}
@@ -913,6 +917,18 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 		if activation.ExecutionTier >= ExecutionTierSandboxNetwork {
 			p.RequiresApproval = true
 		}
+		if activation.EnableAllReadyTargets {
+			effectiveTier := activation.ExecutionTier
+			if effectiveTier == 0 {
+				effectiveTier = p.RecommendedExecutionTier
+			}
+			if effectiveTier != ExecutionTierSandboxOffline && effectiveTier != ExecutionTierSandboxNetwork {
+				return errors.New("all-ready target mode requires a sandboxed execution tier")
+			}
+			if effectiveTier == ExecutionTierSandboxNetwork {
+				p.RequiresApproval = true
+			}
+		}
 		if access := activation.DataAccess; access != nil {
 			if !canReviewLegacyData(p) ||
 				access.Revision != old.LegacyDataAccess.Revision || access.Revision == ^uint64(0) {
@@ -1082,6 +1098,14 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 			st.PluginJobTargets = old.PluginJobTargets
 			st.PluginJobTargetDraft = old.PluginJobTargetDraft
 		}
+	}
+	if review.Activation != nil && review.Activation.EnableAllReadyTargets &&
+		(review.ApprovedExecutionTier == ExecutionTierSandboxOffline || review.ApprovedExecutionTier == ExecutionTierSandboxNetwork) &&
+		supportsPluginJobs(short, digest) {
+		st.PluginJobPackageDigest = digest
+		st.PluginJobTargetMode = TargetModeAllReady
+		st.PluginJobTargets = nil
+		st.PluginJobTargetDraft = nil
 	}
 	if review.Activation != nil && review.Activation.DataAccess != nil {
 		st.LegacyDataAccess = *review.Activation.DataAccess
