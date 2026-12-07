@@ -326,6 +326,37 @@ func legacyGetTaskResults(_ context.Context, inst *Instance, req *rpc.JsonRpcReq
 	return result, nil
 }
 
+func legacyGetSpecificTaskResult(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	params, _ := req.Params.(map[string]any)
+	id, ok := params["task_id"].(string)
+	uuidStr, uuidOK := params["uuid"].(string)
+	if !uuidOK {
+		uuidStr, uuidOK = params["client"].(string)
+	}
+	if !ok || len(id) != 36 || !uuidOK || len(uuidStr) == 0 || len(uuidStr) > 128 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid plugin task or client identifier", nil)
+	}
+	digest, targets, _, err := PluginJobTargets(inst.info.Short)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.PermissionDenied, "plugin package needs Agent authorization", nil)
+	}
+	allReady := PluginJobTargetMode(inst.info.Short, digest) == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY
+	rows, err := PluginJobs.legacyResults(inst, digest, id, true, targets, allReady)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
+	}
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if clientID, _ := row["client"].(string); clientID == uuidStr {
+			return row, nil
+		}
+	}
+	return nil, rpc.MakeError(rpc.NotFound, "No result found for this task and client", nil)
+}
+
 func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detailed bool, targets []string, allReady bool) ([]any, error) {
 	q.mu.Lock()
 	q.prunePendingLocked(time.Now())
