@@ -531,6 +531,36 @@ func TestMigrateLegacyPackagesDeterministic(t *testing.T) {
 	require.Equal(t, ExecutionTierSandboxNetwork, mediaRev.RecommendedExecutionTier)
 	require.Equal(t, ExecutionTierUnspecified, mediaRev.ApprovedExecutionTier)
 
+	listed, err := ListPackages()
+	require.NoError(t, err)
+	var listedMedia *PackageReview
+	for i := range listed {
+		if listed[i].Digest == mediaDigest {
+			listedMedia = &listed[i]
+			break
+		}
+	}
+	require.NotNil(t, listedMedia)
+	require.Equal(t, "installed", listedMedia.Status)
+	require.True(t, listedMedia.RequiresApproval)
+
+	require.NoError(t, DecidePackageWithActivation("media-legacy", mediaDigest, mediaDigest, "activate", "test",
+		&PackageActivation{Enable: true, ExecutionTier: ExecutionTierSandboxNetwork, EnableAllReadyTargets: true},
+		func(r PackageReview) error {
+			require.True(t, r.RequiresApproval)
+			return nil
+		}))
+	require.True(t, supportsPluginJobs("media-legacy", mediaDigest))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode("media-legacy", mediaDigest))
+	listedAfter, err := ListPackages()
+	require.NoError(t, err)
+	for _, r := range listedAfter {
+		if r.Digest == mediaDigest {
+			require.Equal(t, "approved", r.Status)
+			require.Equal(t, ExecutionTierSandboxNetwork, r.ApprovedExecutionTier)
+		}
+	}
+
 	// Verify ipqa-legacy mounts ["ipqa"] in SandboxExecRequest when dispatched and enforces missing exports
 	ipqaAgentNoExport, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
 		AgentId:         "node-no-export",
