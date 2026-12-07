@@ -264,6 +264,31 @@ func TestPluginJobTargetStatusDuringReconnect(t *testing.T) {
 	queue.Detach(ready)
 	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, status().GetAvailability())
 	require.False(t, queue.CanEnable(node, short, digest, tasks, nil))
+	require.True(t, queue.CanDispatch(node, short, digest, tasks, nil))
+
+	// Scheduled clean refresh preserves READY visibility in TargetStatuses across the brief reconnect gap
+	// while still keeping CanEnable strict until the new live stream attaches.
+	refreshed := attach(4, true, true)
+	changes := queue.TargetChanges()
+	require.True(t, queue.RefreshIdle(refreshed))
+	select {
+	case <-changes:
+		t.Fatal("RefreshIdle must not emit an immediate offline flicker notification")
+	default:
+	}
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_READY, status().GetAvailability())
+	require.True(t, status().GetLocallyApproved())
+	require.False(t, queue.CanEnable(node, short, digest, tasks, nil))
+	require.True(t, queue.CanDispatch(node, short, digest, tasks, nil))
+	until := queue.reconnecting[node].until
+	queue.expireReconnect(node, until)
+	select {
+	case <-changes:
+	default:
+		t.Fatal("expireReconnect must notify watchers when grace window expires without re-attach")
+	}
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_UNSPECIFIED, status().GetAvailability())
+	require.False(t, queue.CanDispatch(node, short, digest, tasks, nil))
 }
 
 func TestPluginJobUpgradeKeepsNodeSelectionAsDraft(t *testing.T) {
@@ -406,18 +431,35 @@ func TestOriginalCPUPluginUsesTypedLegacyOperation(t *testing.T) {
 func TestPluginJobRootBoundaryBlocksDangerousPackages(t *testing.T) {
 	withTempDataDir(t)
 	Init(gin.New())
-	for _, name := range []string{"admin-path", "komari-otp-login", "tailscale-status", "fix-1-5-0-theme-404", "renamed-host-exec"} {
-		permissions := `{}`
-		if name == "renamed-host-exec" {
-			permissions = `{"allowExec":true}`
-		}
+	for _, tc := range []struct {
+		name        string
+		permissions string
+	}{
+		{name: "admin-path", permissions: `{}`},
+		{name: "komari-otp-login", permissions: `{}`},
+		{name: "komari-passkey", permissions: `{}`},
+		{name: "fix-1-5-0-theme-404", permissions: `{}`},
+		{name: "renamed-host-exec", permissions: `{"allowExec":true}`},
+		{name: "renamed-host-listen", permissions: `{"allowListen":true}`},
+		{name: "renamed-host-files", permissions: `{"allowAllFileAccess":true}`},
+	} {
 		path := writePluginZip(t, map[string]string{
-			"komari-plugin.json": `{"name":"Fixture","short":"` + name + `","version":"1","permissions":` + permissions + `}`,
+			"komari-plugin.json": `{"name":"Fixture","short":"` + tc.name + `","version":"1","permissions":` + tc.permissions + `}`,
 			"script.js":          `function load(){};`,
 		})
 		_, err := InstallOrStageZip(path, "upload", "", "", "test")
-		require.Error(t, err)
-		require.Nil(t, global.instanceFor(name))
+		require.Error(t, err, tc.name)
+		require.Nil(t, global.instanceFor(tc.name), tc.name)
+	}
+	for _, allowed := range []string{"cloudflare-ddns", "komari-gfw", "tailscale-status"} {
+		require.Equal(t, "", MarketRestriction(allowed), allowed)
+		path := writePluginZip(t, map[string]string{
+			"komari-plugin.json": `{"name":"Fixture","short":"` + allowed + `","version":"1","permissions":{"allowSystemRPC":true}}`,
+			"script.js":          `function load(){};`,
+		})
+		staged, err := InstallOrStageZip(path, "upload", "", "", "test")
+		require.NoError(t, err, allowed)
+		require.Equal(t, allowed, staged.Short)
 	}
 }
 

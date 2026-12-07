@@ -880,3 +880,129 @@ func TestV2SandboxIsolationAllReadyExportsAndSingleApprovalUX(t *testing.T) {
 	require.NoError(t, SetPluginJobTargetsWithMode(netPkg.Short, netPkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, []string{"node-net-subset"}, 0, denyAuth))
 	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, PluginJobTargetMode(netPkg.Short, netPkg.Digest))
 }
+
+func TestAllReadyDispatchQueuesAcrossCleanRefreshReconnect(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	previous := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = previous })
+
+	db := dbcore.GetDBInstance()
+	require.NoError(t, db.Create(&models.Client{UUID: "node-gap", Name: "Gap Node", Token: "tok-gap"}).Error)
+	t.Cleanup(func() { _ = db.Delete(&models.Client{}, "uuid = ?", "node-gap").Error })
+
+	// 1. V1 admin:exec with TARGET_MODE_ALL_READY during a RefreshIdle gap queues instead of failing denied.
+	cpuZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"CPU","short":"cpu-steal-gap","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function check(c) { return admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); }`,
+	})
+	cpuPkg, err := InstallOrStageZip(cpuZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(cpuPkg.Short, cpuPkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+
+	// 2. V2 sandbox.exec with TARGET_MODE_ALL_READY during a RefreshIdle gap also queues via CanDispatch.
+	v2Zip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"V2Gap","short":"v2-gap","version":"1","apiVersion":2,"agentTasks":["sandbox.exec"]}`,
+		defaultEntry: `const {agentJobs} = require('@komari/plugin-sdk'); function queueGap(n) { return !!agentJobs.create({type:'sandbox.exec', nodeId:n, params:{command:'uname -a'}}).id; }`,
+	})
+	v2Pkg, err := InstallOrStageZip(v2Zip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(v2Pkg.Short, v2Pkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+
+	newReq := func(challenge byte, supportsSandbox bool) *pluginjobv1.LeasePluginJobsRequest {
+		var tasks []*pluginjobv1.TaskRef
+		if supportsSandbox {
+			tasks = []*pluginjobv1.TaskRef{{Name: "sandbox.exec", Version: 1}}
+		}
+		return &pluginjobv1.LeasePluginJobsRequest{
+			AgentId:         "node-gap",
+			StreamChallenge: append(make([]byte, 31), challenge),
+			Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+			Versioned: &pluginjobv1.VersionedTaskCapabilities{
+				SupportsSandboxExec: supportsSandbox,
+				PolicyTasks:         tasks,
+			},
+		}
+	}
+
+	first, err := PluginJobs.Attach(newReq(1, true))
+	require.NoError(t, err)
+	require.True(t, PluginJobs.RefreshIdle(first))
+
+	// Both V1 ALL_READY and V2 ALL_READY dispatch while the stream is cleanly rotating.
+	res, rpcErr := global.callPluginHost(context.Background(), global.instanceFor(cpuPkg.Short), "admin:exec", map[string]any{
+		"command": legacyCPUCommand,
+		"clients": []string{"node-gap"},
+	})
+	require.Nil(t, rpcErr)
+	taskID := res.(map[string]any)["task_id"].(string)
+	gapJob := PluginJobs.batches[taskID].jobs["node-gap"]
+	require.NotNil(t, gapJob)
+	require.Empty(t, PluginJobs.batches[taskID].rejected)
+
+	require.NoError(t, global.instanceFor(v2Pkg.Short).runtime.Call("queueGap", "node-gap"))
+	var v2ID string
+	for id, batch := range PluginJobs.batches {
+		if batch.pluginID == v2Pkg.Short {
+			v2ID = id
+		}
+	}
+	require.NotEmpty(t, v2ID)
+	require.NotNil(t, PluginJobs.batches[v2ID].jobs["node-gap"])
+	require.Empty(t, PluginJobs.batches[v2ID].rejected)
+
+	// Re-attaching immediately dispatches the queued V1 job and then advances to the queued V2 job.
+	reattached, err := PluginJobs.Attach(newReq(2, true))
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(reattached) })
+	dispatched := <-reattached.Jobs
+	require.Same(t, gapJob, dispatched)
+	require.Equal(t, reattached.Request.StreamChallenge, dispatched.Lease.StreamChallenge)
+	require.True(t, PluginJobs.ConfirmDispatch(reattached, dispatched))
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId:         "node-gap",
+		StreamChallenge: reattached.Request.StreamChallenge,
+		JobId:           dispatched.Lease.JobId,
+		LeaseId:         dispatched.Lease.LeaseId,
+		Outcome:         pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	require.True(t, dispatched.task.SetWireResult(report, &pluginjobv1.SandboxExecResult{
+		ObservedAt: timestamppb.Now(), ExitCode: 0, Stdout: "STEALV1 300 12\n",
+	}, true))
+	require.NoError(t, PluginJobs.Report(report))
+	require.True(t, PluginJobs.Advance(reattached, dispatched))
+	secondDispatched := <-reattached.Jobs
+	require.Same(t, PluginJobs.batches[v2ID].jobs["node-gap"], secondDispatched)
+	require.True(t, PluginJobs.RefreshAfterJob(reattached, secondDispatched) == false) // not done yet
+
+	report2 := &pluginjobv1.ReportPluginJobRequest{
+		AgentId:         "node-gap",
+		StreamChallenge: reattached.Request.StreamChallenge,
+		JobId:           secondDispatched.Lease.JobId,
+		LeaseId:         secondDispatched.Lease.LeaseId,
+		Outcome:         pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	require.True(t, secondDispatched.task.SetWireResult(report2, &pluginjobv1.SandboxExecResult{
+		ObservedAt: timestamppb.Now(), ExitCode: 0, Stdout: "Linux\n",
+	}, true))
+	require.NoError(t, PluginJobs.Report(report2))
+	require.True(t, PluginJobs.RefreshAfterJob(reattached, secondDispatched))
+	statuses := PluginJobs.TargetStatuses("node-gap", cpuPkg.Short, cpuPkg.Digest, PluginJobTasks(cpuPkg.Short, cpuPkg.Digest), nil)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_READY, statuses[0].GetAvailability())
+
+	// If the Agent re-attaches without sandbox.exec capability, a queued job must still be denied cleanly.
+	downgradeRes, downgradeErr := global.callPluginHost(context.Background(), global.instanceFor(cpuPkg.Short), "admin:exec", map[string]any{
+		"command": legacyCPUCommand,
+		"clients": []string{"node-gap"},
+	})
+	require.Nil(t, downgradeErr)
+	downgradeID := downgradeRes.(map[string]any)["task_id"].(string)
+	downgradeJob := PluginJobs.batches[downgradeID].jobs["node-gap"]
+	require.NotNil(t, downgradeJob)
+	downgraded, err := PluginJobs.Attach(newReq(3, false))
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(downgraded) })
+	require.Empty(t, downgraded.Jobs)
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, downgradeJob.done.GetOutcome())
+}
