@@ -2,7 +2,13 @@
 
 The Docker image includes Bubblewrap and the matching host policy files. Docker applies the outer seccomp and AppArmor policies at container creation. Install the AppArmor profile and point Compose to the supplied seccomp file on the Docker host.
 
-Export the files from the exact image tag you deploy. The container used here stays stopped.
+For one-shot setup on a Linux Docker host, run the bundled `setup-docker-sandbox.sh` script (or `bash install-komari.sh --docker-sandbox`):
+
+```sh
+sudo bash ./setup-docker-sandbox.sh --dir /opt/komari-plugin-sandbox --image 'ghcr.io/r11234567/komari:<version>' --data /srv/komari/data
+```
+
+Export the files manually from the exact image tag you deploy if you prefer step-by-step inspection. The container used here stays stopped.
 
 ```sh
 container=$(docker create 'ghcr.io/r11234567/komari:<version>')

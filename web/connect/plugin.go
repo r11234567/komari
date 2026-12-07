@@ -154,13 +154,14 @@ func pluginInfoToProto(info pluginapp.Info) *pluginv1.Plugin {
 		})
 	}
 	permissions := info.Permissions
-	splitCaps := pluginSplitOriginCapabilities(permissions)
+	splitCaps := pluginSplitOriginCapabilities(info)
 	return &pluginv1.Plugin{
 		ApiVersion:                info.APIVersion,
 		SupportsAgentJobs:         info.SupportsAgentJobs,
 		AgentTasks:                append([]string(nil), info.AgentTasks...),
 		AgentExports:              append([]string(nil), info.AgentExports...),
 		LegacyAgentTasks:          append([]string(nil), info.LegacyAgentTasks...),
+		ExecutionTier:             pluginv1.ExecutionTier(info.ExecutionTier),
 		RequiresSplitPublicOrigin: !flags.SplitPanelEnabled() && len(splitCaps) > 0,
 		SplitOriginCapabilities:   splitCaps,
 		ShortName:                 info.Short,
@@ -193,9 +194,10 @@ func pluginInfoToProto(info pluginapp.Info) *pluginv1.Plugin {
 	}
 }
 
-func pluginSplitOriginCapabilities(p models.PluginPermissions) []string {
+func pluginSplitOriginCapabilities(info pluginapp.Info) []string {
+	p := info.Permissions
 	var caps []string
-	if p.AllowRoutes {
+	if p.AllowRoutes && (!info.RouteScopeChecked || info.HasSplitOriginRoutes) {
 		caps = append(caps, "allowRoutes")
 	}
 	if p.AllowHooks {

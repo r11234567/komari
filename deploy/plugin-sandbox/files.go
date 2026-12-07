@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-//go:embed compose.yml docker-seccomp-komari.json komari-plugin-docker.apparmor README.md NOTICE LICENSE.*
+//go:embed compose.yml docker-seccomp-komari.json komari-plugin-docker.apparmor setup-docker-sandbox.sh README.md NOTICE LICENSE.*
 var files embed.FS
 
 // Export creates a new directory so existing host policy files are never replaced.

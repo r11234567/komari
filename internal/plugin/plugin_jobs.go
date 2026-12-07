@@ -80,6 +80,14 @@ type pluginJobBatch struct {
 	legacyRun  string
 }
 
+func grantPermittedOnRequest(req *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) bool {
+	if req.Availability == pluginjobv1.Availability_AVAILABILITY_READY {
+		return true
+	}
+	return req.Availability == pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE &&
+		key == (pluginjob.TaskKey{Name: "host.exec", Version: 1})
+}
+
 func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*PluginJobAgent, error) {
 	if len(req.StreamChallenge) != 32 || req.AgentId == "" || len(req.Grants) > MaxPluginJobTargets ||
 		len(req.ProtoReflect().GetUnknown()) != 0 ||
@@ -106,8 +114,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 			len(versioned.ExportNames) > 32 ||
 			len(versioned.ProtoReflect().GetUnknown()) != 0 ||
 			pluginjobv1.SandboxDiagnostic_name[int32(versioned.SandboxDiagnostic)] == "" ||
-			!validDiagnosticDetail(versioned.SandboxDiagnosticDetail) ||
-			(req.Availability != pluginjobv1.Availability_AVAILABILITY_READY && len(versioned.Grants) != 0) {
+			!validDiagnosticDetail(versioned.SandboxDiagnosticDetail) {
 			return nil, errors.New("invalid versioned plugin capability report")
 		}
 		seenDiagnostics := make(map[pluginjob.TaskKey]bool, len(versioned.TaskDiagnostics))
@@ -165,7 +172,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 			if !valid || isVersioned != (index == 1) || err != nil || len(id) != 16 ||
 				len(grant.ProtoReflect().GetUnknown()) != 0 ||
 				!validShort(identity.pluginID) || !validDigest(identity.digest) || seen[identity] ||
-				!supportsAgentTask(req, key, isVersioned) {
+				!supportsAgentTask(req, key, isVersioned) || !grantPermittedOnRequest(req, key) {
 				return nil, errors.New("invalid or duplicate local plugin approval")
 			}
 			seen[identity] = true
@@ -435,6 +442,13 @@ func (q *PluginJobQueue) SupportsPreparePlugin(agentID string) bool {
 	return q.diagnosticRequestLocked(agentID).GetVersioned().GetSupportsPreparePlugin()
 }
 
+func (q *PluginJobQueue) CapabilityFlags(agentID string) (egressApproved, supportsSandboxExec, supportsHostExec bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	v := q.diagnosticRequestLocked(agentID).GetVersioned()
+	return v.GetSandboxEgressApproved(), v.GetSupportsSandboxExec(), v.GetSupportsHostExec()
+}
+
 func pluginTaskReadiness(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) (pluginjobv1.TaskDiagnostic, string) {
 	for _, entry := range request.GetVersioned().GetTaskDiagnostics() {
 		if entryKey, ok := pluginjob.KeyFromRef(entry.GetTask()); ok && entryKey == key {
@@ -487,6 +501,9 @@ func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, dige
 			sandboxDetail = pluginSandboxDiagnosticDetail(request)
 		}
 		taskDiag, taskDetail := pluginTaskReadiness(request, task.Key())
+		if task.Name == "sandbox.execNet" && availability == pluginjobv1.Availability_AVAILABILITY_READY && !approved {
+			taskDiag = pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_EGRESS_APPROVAL_REQUIRED
+		}
 		ready = ready && availability == pluginjobv1.Availability_AVAILABILITY_READY && approved
 		statuses = append(statuses, &pluginjobv1.PluginJobTaskStatus{
 			Task: task.Name, Version: task.Version, Availability: availability, LocallyApproved: approved, MissingExports: missingExports,
@@ -511,6 +528,12 @@ func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest
 		if supportsAgentTask(request, task, request.Versioned != nil) {
 			return pluginjobv1.Availability_AVAILABILITY_READY, true
 		}
+		if task.Name == "sandbox.execNet" &&
+			request.GetVersioned().GetSupportsSandboxExec() &&
+			!request.GetVersioned().GetSandboxEgressApproved() &&
+			request.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED {
+			return pluginjobv1.Availability_AVAILABILITY_READY, false
+		}
 		switch request.GetVersioned().GetProbePolicyState() {
 		case pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED:
 			return pluginjobv1.Availability_AVAILABILITY_PROBES_DISABLED, false
@@ -518,6 +541,10 @@ func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest
 			return pluginjobv1.Availability_AVAILABILITY_PANEL_KEY_REQUIRED, false
 		}
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false
+	}
+	if task == (pluginjob.TaskKey{Name: "host.exec", Version: 1}) &&
+		supportsAgentTask(request, task, request.Versioned != nil) {
+		return pluginjobv1.Availability_AVAILABILITY_READY, findPluginGrant(request, short, digest, task) != nil
 	}
 	if request.Availability == pluginjobv1.Availability_AVAILABILITY_READY && !supportsAgentTask(request, task, request.Versioned != nil) {
 		return pluginjobv1.Availability_AVAILABILITY_TASK_UNSUPPORTED, false

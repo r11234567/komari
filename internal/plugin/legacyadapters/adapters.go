@@ -47,15 +47,16 @@ type Adapter struct {
 	Project        func(proto.Message) (string, bool)
 }
 
-// CPUAdapter maps the fixed /proc/stat CPU steal snippet used by cpu-steal-monitor.
+// CPUAdapter maps the fixed /proc/stat CPU steal snippet used by cpu-steal-monitor
+// onto the zero-SSH policy task proc.sample@1.
 var CPUAdapter = Adapter{
 	ID:             "cpu-steal-v1",
 	PluginShort:    "cpu-steal-monitor",
 	TestedVersions: "1.x",
-	Task:           pluginjob.TaskKey{Name: "cpuSteal.sample", Version: 1},
+	Task:           pluginjob.TaskKey{Name: "proc.sample", Version: 1},
 	Markers:        []string{CPUCommand},
 	Decode: func(command string) (Input, bool) {
-		return Input{Parameters: []byte("{}"), Action: ActionRun}, command == CPUCommand
+		return Input{Parameters: []byte(`{"metric":"cpu"}`), Action: ActionRun}, command == CPUCommand
 	},
 	Project: func(value proto.Message) (string, bool) {
 		sample, _ := value.(*pluginjobv1.CpuStealSampleResult)
