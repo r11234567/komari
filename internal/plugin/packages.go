@@ -39,6 +39,7 @@ type PackageReview struct {
 	Digest                   string             `json:"digest"`
 	EntrySHA256              string             `json:"entry_sha256,omitempty"`
 	LegacyAgentTasks         []string           `json:"legacy_agent_tasks"`
+	LegacyExportNames        []string           `json:"legacy_export_names,omitempty"`
 	RecommendedExecutionTier uint32             `json:"recommended_execution_tier,omitempty"`
 	ApprovedExecutionTier    uint32             `json:"approved_execution_tier,omitempty"`
 	Source                   string             `json:"source"`
@@ -244,7 +245,71 @@ func readPackage(digest string) (PackageReview, error) {
 	if p.Digest != digest || !validShort(p.Plugin.Short) || p.PermissionsHash != packagePermissions(p.Plugin.Permissions) {
 		return p, errors.New("invalid package metadata")
 	}
+	migrateLegacyReview(&p)
 	return p, nil
+}
+
+// migrateLegacyReview deterministically upgrades persisted V1 reviews that
+// still carry 1-to-1 legacy adapter tasks into universal sandbox v2 execution.
+func migrateLegacyReview(p *PackageReview) bool {
+	if p == nil || p.Plugin.APIVersion >= 2 || len(p.LegacyAgentTasks) == 0 {
+		return false
+	}
+	if p.ApprovedExecutionTier != ExecutionTierUnspecified {
+		return false
+	}
+	hasMedia := slices.Contains(p.LegacyAgentTasks, "mediaUnlock.probe")
+	hasIPQA := slices.Contains(p.LegacyAgentTasks, "ipqa.readSnapshot") || slices.Contains(p.LegacyAgentTasks, "ipqa.readArchive")
+	hasCPU := slices.Contains(p.LegacyAgentTasks, "cpuSteal.sample") || slices.Contains(p.LegacyAgentTasks, "proc.sample")
+	if !hasMedia && !hasIPQA && !hasCPU {
+		return false
+	}
+	if hasIPQA && !slices.Contains(p.LegacyExportNames, "ipqa") {
+		p.LegacyExportNames = append(p.LegacyExportNames, "ipqa")
+	}
+	p.LegacyAgentTasks = []string{}
+	if hasMedia {
+		p.RecommendedExecutionTier = ExecutionTierSandboxNetwork
+		return true
+	}
+	p.RecommendedExecutionTier = ExecutionTierSandboxOffline
+	p.ApprovedExecutionTier = ExecutionTierSandboxOffline
+	return true
+}
+
+func migrateLegacyPackages() error {
+	entries, err := os.ReadDir(packageDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") || strings.HasPrefix(entry.Name(), "journal-") {
+			continue
+		}
+		digest := strings.TrimSuffix(entry.Name(), ".json")
+		if !validDigest(digest) {
+			continue
+		}
+		raw, err := os.ReadFile(packagePath(digest, ".json"))
+		if err != nil || len(raw) > 2*maxPluginManifestSize {
+			continue
+		}
+		var stored PackageReview
+		if json.Unmarshal(raw, &stored) != nil || stored.Digest != digest || !validShort(stored.Plugin.Short) ||
+			stored.PermissionsHash != packagePermissions(stored.Plugin.Permissions) {
+			continue
+		}
+		if migrateLegacyReview(&stored) {
+			if err := savePackage(stored); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 func digestFile(path string) (string, error) {
 	f, e := os.Open(path)
@@ -558,11 +623,11 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || approved.Revoked || approved.ApprovedAt == nil || approved.Plugin.Short != short {
 		return false
 	}
-	if candidate.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
-		candidate.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
-		approved.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
-		manifestExecutionTier(candidate.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
-		manifestExecutionTier(approved.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+	if candidate.ApprovedExecutionTier >= ExecutionTierSandboxNetwork ||
+		candidate.RecommendedExecutionTier >= ExecutionTierSandboxNetwork ||
+		approved.ApprovedExecutionTier >= ExecutionTierSandboxNetwork ||
+		manifestExecutionTier(candidate.Plugin.AgentTasks) >= ExecutionTierSandboxNetwork ||
+		manifestExecutionTier(approved.Plugin.AgentTasks) >= ExecutionTierSandboxNetwork ||
 		candidate.RecommendedExecutionTier > approved.ApprovedExecutionTier {
 		return false
 	}
@@ -596,10 +661,10 @@ func canReusePackageApproval(candidate PackageReview) bool {
 // lines. A release may move, but its catalog and its capabilities must match.
 // An upload label is not an identity for extending a package grant.
 func samePackageScope(old, next PackageReview) bool {
-	if old.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
-		next.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
-		manifestExecutionTier(old.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
-		manifestExecutionTier(next.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+	if old.ApprovedExecutionTier >= ExecutionTierSandboxNetwork ||
+		next.RecommendedExecutionTier >= ExecutionTierSandboxNetwork ||
+		manifestExecutionTier(old.Plugin.AgentTasks) >= ExecutionTierSandboxNetwork ||
+		manifestExecutionTier(next.Plugin.AgentTasks) >= ExecutionTierSandboxNetwork ||
 		next.RecommendedExecutionTier > old.ApprovedExecutionTier {
 		return false
 	}
@@ -609,7 +674,8 @@ func samePackageScope(old, next PackageReview) bool {
 		approvalPermissionsHash(old.Plugin.Permissions) == approvalPermissionsHash(next.Plugin.Permissions) &&
 		slices.Equal(old.Plugin.AgentTasks, next.Plugin.AgentTasks) &&
 		slices.Equal(old.Plugin.AgentExports, next.Plugin.AgentExports) &&
-		slices.Equal(old.LegacyAgentTasks, next.LegacyAgentTasks)
+		slices.Equal(old.LegacyAgentTasks, next.LegacyAgentTasks) &&
+		slices.Equal(old.LegacyExportNames, next.LegacyExportNames)
 }
 
 func packageCatalog(source string) string {
@@ -844,7 +910,7 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 			(activation.ExecutionTier != p.RecommendedExecutionTier || activation.ExecutionTier != p.ApprovedExecutionTier) {
 			p.RequiresApproval = true
 		}
-		if activation.ExecutionTier == ExecutionTierHostUnsandboxed {
+		if activation.ExecutionTier >= ExecutionTierSandboxNetwork {
 			p.RequiresApproval = true
 		}
 		if access := activation.DataAccess; access != nil {
@@ -855,8 +921,8 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 			p.RequiresApproval = true
 		}
 	}
-	if p.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
-		manifestExecutionTier(p.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed {
+	if p.RecommendedExecutionTier >= ExecutionTierSandboxNetwork ||
+		manifestExecutionTier(p.Plugin.AgentTasks) >= ExecutionTierSandboxNetwork {
 		p.RequiresApproval = true
 	}
 	if e = verify(p); e != nil {
@@ -913,7 +979,7 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	if p.Plugin.APIVersion < 2 {
 		if activation != nil && activation.ExecutionTier != 0 {
 			approvedTier = activation.ExecutionTier
-		} else if reuseGrants && previousErr == nil && prev.ApprovedExecutionTier != 0 && prev.ApprovedExecutionTier != ExecutionTierHostUnsandboxed {
+		} else if reuseGrants && previousErr == nil && prev.ApprovedExecutionTier != 0 && prev.ApprovedExecutionTier < ExecutionTierSandboxNetwork {
 			approvedTier = prev.ApprovedExecutionTier
 		}
 	}
@@ -926,7 +992,7 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 		enabled = activation.Enable
 	}
 	tierChanged := previousErr == nil && prev.ApprovedExecutionTier != 0 && approvedTier != prev.ApprovedExecutionTier
-	reuseTargetGrants := reuseGrants && !tierChanged && approvedTier != ExecutionTierHostUnsandboxed
+	reuseTargetGrants := reuseGrants && !tierChanged && approvedTier < ExecutionTierSandboxNetwork
 	preserveLegacyData := reuseGrants || (previousErr == nil && prev.Digest == digest && !p.Revoked && packageApproved(short, old))
 	return activatePrepared(p, prepared, old, enabled, reuseTargetGrants, preserveLegacyData)
 }
@@ -999,6 +1065,7 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 		st.PluginJobTargetDraft = old.PluginJobTargets
 	}
 	st.PluginJobPackageDigest = ""
+	st.PluginJobTargetMode = ""
 	st.PluginJobTargets = nil
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
@@ -1011,6 +1078,7 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 			// Retain the panel's selection. Lease dispatch still checks the
 			// new package against the live Agent capabilities and local grants.
 			st.PluginJobPackageDigest = digest
+			st.PluginJobTargetMode = old.PluginJobTargetMode
 			st.PluginJobTargets = old.PluginJobTargets
 			st.PluginJobTargetDraft = old.PluginJobTargetDraft
 		}

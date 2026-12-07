@@ -301,6 +301,21 @@ func (q *PluginJobQueue) dispatchNextLocked(agent *PluginJobAgent, now time.Time
 				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
 				continue
 			}
+		} else if job.task.Name == "sandbox.exec" || job.task.Name == "sandbox.execNet" {
+			if value, ok := job.task.Parameters(lease); ok {
+				execReq := value.(*pluginjobv1.SandboxExecRequest)
+				missingExport := false
+				for _, name := range execReq.GetExportNames() {
+					if !slices.Contains(agent.Request.GetVersioned().GetExportNames(), name) {
+						missingExport = true
+						break
+					}
+				}
+				if missingExport {
+					q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED})
+					continue
+				}
+			}
 		}
 		job.parameters = nil
 		deadline := now.Add(job.duration)
@@ -442,11 +457,11 @@ func (q *PluginJobQueue) SupportsPreparePlugin(agentID string) bool {
 	return q.diagnosticRequestLocked(agentID).GetVersioned().GetSupportsPreparePlugin()
 }
 
-func (q *PluginJobQueue) CapabilityFlags(agentID string) (egressApproved, supportsSandboxExec, supportsHostExec bool) {
+func (q *PluginJobQueue) CapabilityFlags(agentID string) (egressApproved, egressDenied, supportsSandboxExec, supportsHostExec bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	v := q.diagnosticRequestLocked(agentID).GetVersioned()
-	return v.GetSandboxEgressApproved(), v.GetSupportsSandboxExec(), v.GetSupportsHostExec()
+	return v.GetSandboxEgressApproved(), v.GetSandboxEgressDenied(), v.GetSupportsSandboxExec(), v.GetSupportsHostExec()
 }
 
 func pluginTaskReadiness(request *pluginjobv1.LeasePluginJobsRequest, key pluginjob.TaskKey) (pluginjobv1.TaskDiagnostic, string) {
@@ -482,7 +497,8 @@ func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, dige
 	for _, task := range tasks {
 		availability, approved := pluginTaskStatus(request, short, digest, task.Key())
 		var missingExports []string
-		if task.Name == "export.read" && (availability == pluginjobv1.Availability_AVAILABILITY_READY ||
+		requiresExportCheck := task.Name == "export.read" || ((task.Name == "sandbox.exec" || task.Name == "sandbox.execNet") && len(exports) > 0)
+		if requiresExportCheck && (availability == pluginjobv1.Availability_AVAILABILITY_READY ||
 			request.GetVersioned().GetProbePolicyState() == pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED) {
 			for _, name := range exports {
 				if !slices.Contains(request.GetVersioned().GetExportNames(), name) {
@@ -536,7 +552,7 @@ func pluginTaskStatus(request *pluginjobv1.LeasePluginJobsRequest, short, digest
 				return request.GetAvailability(), false
 			case pluginjobv1.Availability_AVAILABILITY_READY:
 				if request.GetVersioned().GetSupportsSandboxExec() &&
-					!request.GetVersioned().GetSandboxEgressApproved() &&
+					request.GetVersioned().GetSandboxEgressDenied() &&
 					request.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED {
 					return pluginjobv1.Availability_AVAILABILITY_READY, false
 				}

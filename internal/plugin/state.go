@@ -16,6 +16,11 @@ type State struct {
 	current map[string]PluginState
 }
 
+const (
+	TargetModeExplicit = "explicit"
+	TargetModeAllReady = "all_ready"
+)
+
 // PluginState is the persisted state of one plugin.
 type PluginState struct {
 	Enabled                 bool             `json:"enabled"`
@@ -24,6 +29,7 @@ type PluginState struct {
 	UpdatedAt               time.Time        `json:"updated_at"`
 	ApprovedPackageDigest   string           `json:"approved_package_digest,omitempty"`
 	PluginJobPackageDigest  string           `json:"plugin_job_package_digest,omitempty"`
+	PluginJobTargetMode     string           `json:"plugin_job_target_mode,omitempty"`
 	PluginJobTargets        []string         `json:"plugin_job_targets,omitempty"`
 	PluginJobTargetDraft    []string         `json:"plugin_job_target_draft,omitempty"`
 	PluginJobTargetRevision uint64           `json:"plugin_job_target_revision,omitempty"`

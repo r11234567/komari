@@ -2,6 +2,10 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -9,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/datadir"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
 	"github.com/stretchr/testify/require"
@@ -19,81 +24,65 @@ func TestReviewedLegacyExecClassifiesTiersAndCPUZeroSSH(t *testing.T) {
 	withTempDataDir(t)
 	Init(gin.New())
 
-	tier0Zip := writePluginZip(t, map[string]string{
-		manifestFile: `{"name":"Tier0","short":"v1-tier0","version":"1","permissions":{"allowSystemRPC":true}}`,
-		defaultEntry: `function ui() { return "See https://example.com/docs"; } function run(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+	for _, tc := range []struct {
+		short string
+		code  string
+	}{
+		{
+			short: "v1-tier0",
+			code:  `function ui() { return "See https://example.com/docs"; } function run(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+		},
+		{
+			short: "v1-mixed",
+			code:  `function check(c) { admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); return admin.rpc("admin:exec", { command: "uname -m", clients: [c] }); }`,
+		},
+		{
+			short: "v1-ping",
+			code:  `function run(c) { return admin.rpc("admin:exec", { command: "ping -c 1 1.1.1.1", clients: [c] }); }`,
+		},
+		{
+			short: "v1-curl",
+			code:  `function run(c) { return admin.rpc("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`,
+		},
+		{
+			short: "v1-systemd",
+			code:  `function run(c) { return admin.rpc("admin:exec", { command: "systemctl status komari-agent", clients: [c] }); }`,
+		},
+	} {
+		pkgZip := writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"LegacyExec","short":"` + tc.short + `","version":"1","permissions":{"allowSystemRPC":true}}`,
+			defaultEntry: tc.code,
+		})
+		staged, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+		require.NoError(t, err)
+		require.True(t, staged.RequiresApproval)
+		reviews, err := ListPackages()
+		require.NoError(t, err)
+		var rec uint32
+		var legacyTasks []string
+		for _, r := range reviews {
+			if r.Digest == staged.Digest {
+				rec = r.RecommendedExecutionTier
+				legacyTasks = r.LegacyAgentTasks
+			}
+		}
+		require.Equal(t, ExecutionTierSandboxOffline, rec, tc.short)
+		require.Empty(t, legacyTasks, tc.short)
+	}
+
+	noExecZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"NoExec","short":"v1-noexec","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function load() {}`,
 	})
-	staged0, err := InstallOrStageZip(tier0Zip, "upload", "", "", "test")
+	stagedNoExec, err := InstallOrStageZip(noExecZip, "upload", "", "", "test")
 	require.NoError(t, err)
-	require.True(t, staged0.RequiresApproval)
 	reviews, err := ListPackages()
 	require.NoError(t, err)
-	require.Len(t, reviews, 1)
-	require.Equal(t, ExecutionTierSandboxOffline, reviews[0].RecommendedExecutionTier)
-
-	mixedZip := writePluginZip(t, map[string]string{
-		manifestFile: `{"name":"Mixed","short":"v1-mixed","version":"1","permissions":{"allowSystemRPC":true}}`,
-		defaultEntry: `function check(c) { admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); return admin.rpc("admin:exec", { command: "uname -m", clients: [c] }); }`,
-	})
-	stagedMixed, err := InstallOrStageZip(mixedZip, "upload", "", "", "test")
-	require.NoError(t, err)
-	reviews, err = ListPackages()
-	require.NoError(t, err)
-	var recMixed uint32
 	for _, r := range reviews {
-		if r.Digest == stagedMixed.Digest {
-			recMixed = r.RecommendedExecutionTier
+		if r.Digest == stagedNoExec.Digest {
+			require.Equal(t, ExecutionTierUnspecified, r.RecommendedExecutionTier)
 		}
 	}
-	require.Equal(t, ExecutionTierSandboxOffline, recMixed)
-
-	rawSocketZip := writePluginZip(t, map[string]string{
-		manifestFile: `{"name":"PingTool","short":"v1-ping","version":"1","permissions":{"allowSystemRPC":true}}`,
-		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "ping -c 1 1.1.1.1", clients: [c] }); }`,
-	})
-	stagedRaw, err := InstallOrStageZip(rawSocketZip, "upload", "", "", "test")
-	require.NoError(t, err)
-	reviews, err = ListPackages()
-	require.NoError(t, err)
-	var recRaw uint32
-	for _, r := range reviews {
-		if r.Digest == stagedRaw.Digest {
-			recRaw = r.RecommendedExecutionTier
-		}
-	}
-	require.Equal(t, ExecutionTierHostUnsandboxed, recRaw)
-
-	tier1Zip := writePluginZip(t, map[string]string{
-		manifestFile: `{"name":"Tier1","short":"v1-tier1","version":"1","permissions":{"allowSystemRPC":true}}`,
-		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`,
-	})
-	staged1, err := InstallOrStageZip(tier1Zip, "upload", "", "", "test")
-	require.NoError(t, err)
-	reviews, err = ListPackages()
-	require.NoError(t, err)
-	var rec1 uint32
-	for _, r := range reviews {
-		if r.Digest == staged1.Digest {
-			rec1 = r.RecommendedExecutionTier
-		}
-	}
-	require.Equal(t, ExecutionTierSandboxNetwork, rec1)
-
-	tier2Zip := writePluginZip(t, map[string]string{
-		manifestFile: `{"name":"Tier2","short":"v1-tier2","version":"1","permissions":{"allowSystemRPC":true}}`,
-		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "systemctl status komari-agent", clients: [c] }); }`,
-	})
-	staged2, err := InstallOrStageZip(tier2Zip, "upload", "", "", "test")
-	require.NoError(t, err)
-	reviews, err = ListPackages()
-	require.NoError(t, err)
-	var rec2 uint32
-	for _, r := range reviews {
-		if r.Digest == staged2.Digest {
-			rec2 = r.RecommendedExecutionTier
-		}
-	}
-	require.Equal(t, ExecutionTierHostUnsandboxed, rec2)
 }
 
 func TestTier2HostExecNeverReusesApprovalAcrossUpgrades(t *testing.T) {
@@ -130,7 +119,7 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 	require.NoError(t, db.Create(&models.Client{UUID: "node-1", Name: "Node 1", Token: "tok-1"}).Error)
 	t.Cleanup(func() { _ = db.Delete(&models.Client{}, "uuid = ?", "node-1").Error })
 
-	// 1. CPU zero-SSH proc.sample
+	// 1. V1 admin:exec runs universally in sandbox.exec (no 1-to-1 legacy adapter hijacking) and covers ALL_READY by default
 	cpuZip := writePluginZip(t, map[string]string{
 		manifestFile: `{"name":"CPU","short":"cpu-steal-monitor","version":"1","permissions":{"allowSystemRPC":true}}`,
 		defaultEntry: `function check(c) { return admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); }`,
@@ -146,8 +135,8 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 		Versioned: &pluginjobv1.VersionedTaskCapabilities{
 			SupportsSandboxExec: true,
 			PolicyTasks: []*pluginjobv1.TaskRef{
-				{Name: "proc.sample", Version: 1},
 				{Name: "sandbox.exec", Version: 1},
+				{Name: "sandbox.execNet", Version: 1},
 			},
 		},
 	}
@@ -157,7 +146,7 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 
 	cpuTasks := PluginJobTasks(cpuPkg.Short, cpuPkg.Digest)
 	require.True(t, PluginJobs.CanEnable("node-1", cpuPkg.Short, cpuPkg.Digest, cpuTasks, nil))
-	require.NoError(t, SetPluginJobTargets(cpuPkg.Short, cpuPkg.Digest, []string{"node-1"}, 0, func() error { return nil }))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode(cpuPkg.Short, cpuPkg.Digest))
 	res, rpcErr := global.callPluginHost(context.Background(), global.instanceFor(cpuPkg.Short), "admin:exec", map[string]any{
 		"command": legacyCPUCommand,
 		"clients": []string{"node-1"},
@@ -165,7 +154,11 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 	require.Nil(t, rpcErr)
 	taskID := res.(map[string]any)["task_id"].(string)
 	job := <-agent.Jobs
-	require.Equal(t, "proc.sample", job.Lease.Grant.TaskRef.Name)
+	require.Equal(t, "sandbox.exec", job.Lease.Grant.TaskRef.Name)
+	params, ok := job.task.Parameters(job.Lease)
+	require.True(t, ok)
+	execReq := params.(*pluginjobv1.SandboxExecRequest)
+	require.Equal(t, cpuPkg.Short, execReq.ScratchScope)
 	require.True(t, PluginJobs.ConfirmDispatch(agent, job))
 	report := &pluginjobv1.ReportPluginJobRequest{
 		AgentId:         "node-1",
@@ -174,8 +167,8 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 		LeaseId:         job.Lease.LeaseId,
 		Outcome:         pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
 	}
-	require.True(t, job.task.SetWireResult(report, &pluginjobv1.CpuStealSampleResult{
-		ObservedAt: timestamppb.Now(), TotalTicks: 200, StealTicks: 10,
+	require.True(t, job.task.SetWireResult(report, &pluginjobv1.SandboxExecResult{
+		ObservedAt: timestamppb.Now(), ExitCode: 0, Stdout: "STEALV1 200 10\n",
 	}, true))
 	require.NoError(t, PluginJobs.Report(report))
 	require.True(t, PluginJobs.Advance(agent, job))
@@ -183,9 +176,9 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 	rows, rpcErr := global.callPluginHost(context.Background(), global.instanceFor(cpuPkg.Short), "admin:getTaskById", map[string]any{"task_id": taskID})
 	require.Nil(t, rpcErr)
 	rowList := rows.(map[string]any)["results"].([]any)
-	require.Equal(t, "STEALV1 200 10", rowList[0].(map[string]any)["result"])
+	require.Equal(t, "STEALV1 200 10\n", rowList[0].(map[string]any)["result"])
 
-	// 2. Generic Tier 1 sandbox.execNet surfaces EGRESS_APPROVAL_REQUIRED when node egress isn't approved yet
+	// 2. Generic Tier 1 sandbox.execNet is READY by default and surfaces EGRESS_APPROVAL_REQUIRED only on local opt-out
 	netZip := writePluginZip(t, map[string]string{
 		manifestFile: `{"name":"NetTool","short":"net-tool","version":"1","permissions":{"allowSystemRPC":true}}`,
 		defaultEntry: `function check(c) { return admin.rpc("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`,
@@ -197,6 +190,24 @@ func TestGenericV1ExecDispatchAndTieredAgentCapabilities(t *testing.T) {
 		func(PackageReview) error { return nil }))
 	netTasks := PluginJobTasks(netPkg.Short, netPkg.Digest)
 	ready, statuses := PluginJobs.LiveStatus("node-1", netPkg.Short, netPkg.Digest, netTasks, nil)
+	require.True(t, ready)
+	require.True(t, statuses[0].LocallyApproved)
+
+	deniedAgent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-opted-out",
+		StreamChallenge: append(make([]byte, 31), 9),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			SandboxEgressDenied: true,
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "sandbox.exec", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(deniedAgent) })
+	ready, statuses = PluginJobs.LiveStatus("node-opted-out", netPkg.Short, netPkg.Digest, netTasks, nil)
 	require.False(t, ready)
 	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_EGRESS_APPROVAL_REQUIRED, statuses[0].Diagnostic)
 
@@ -277,6 +288,7 @@ func TestNonRootAgentDoesNotLoopOnSandboxEgressApproval(t *testing.T) {
 			SupportsSandboxExec: true,
 			PolicyTasks: []*pluginjobv1.TaskRef{
 				{Name: "sandbox.exec", Version: 1},
+				{Name: "sandbox.execNet", Version: 1},
 			},
 		},
 	}
@@ -287,10 +299,31 @@ func TestNonRootAgentDoesNotLoopOnSandboxEgressApproval(t *testing.T) {
 	netTask, ok := pluginjob.ByName("sandbox.execNet")
 	require.True(t, ok)
 	ready, statuses := PluginJobs.LiveStatus("non-root-node", "net-tool", strings.Repeat("b", 64), []pluginjob.Task{netTask}, nil)
+	require.True(t, ready)
+	require.Len(t, statuses, 1)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_READY, statuses[0].Availability)
+	require.True(t, statuses[0].LocallyApproved)
+
+	optOutReq := &pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "non-root-optout",
+		StreamChallenge: append(make([]byte, 31), 4),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			SandboxEgressDenied: true,
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "sandbox.exec", Version: 1},
+			},
+		},
+	}
+	agentOptOut, err := PluginJobs.Attach(optOutReq)
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agentOptOut) })
+
+	ready, statuses = PluginJobs.LiveStatus("non-root-optout", "net-tool", strings.Repeat("b", 64), []pluginjob.Task{netTask}, nil)
 	require.False(t, ready)
 	require.Len(t, statuses, 1)
-	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, statuses[0].Availability)
-	require.NotEqual(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_EGRESS_APPROVAL_REQUIRED, statuses[0].Diagnostic)
+	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_EGRESS_APPROVAL_REQUIRED, statuses[0].Diagnostic)
 }
 
 func TestV2HostExecTierEnforcementAndApprovedV1TierChange(t *testing.T) {
@@ -441,4 +474,221 @@ func TestTier0OfflineNetworkErrorAppendsUpgradeHint(t *testing.T) {
 	require.Nil(t, rpcErr)
 	row := rows.(map[string]any)["results"].([]any)[0].(map[string]any)
 	require.Contains(t, row["result"], "Tier 1")
+}
+
+func TestMigrateLegacyPackagesDeterministic(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	previous := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = previous })
+
+	writeStoredReview := func(short string, legacyTasks []string) string {
+		t.Helper()
+		pkgZip := writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"` + short + `","short":"` + short + `","version":"1","permissions":{"allowSystemRPC":true}}`,
+			defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "echo ok", clients: [c] }); }`,
+		})
+		res, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+		require.NoError(t, err)
+		require.NoError(t, DecidePackage(res.Short, res.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+
+		raw, err := os.ReadFile(packagePath(res.Digest, ".json"))
+		require.NoError(t, err)
+		var rev PackageReview
+		require.NoError(t, json.Unmarshal(raw, &rev))
+		rev.LegacyAgentTasks = legacyTasks
+		rev.RecommendedExecutionTier = ExecutionTierUnspecified
+		rev.ApprovedExecutionTier = ExecutionTierUnspecified
+		rev.LegacyExportNames = nil
+		require.NoError(t, savePackage(rev))
+		return res.Digest
+	}
+
+	cpuDigest := writeStoredReview("cpu-legacy", []string{"cpuSteal.sample"})
+	ipqaDigest := writeStoredReview("ipqa-legacy", []string{"ipqa.readArchive"})
+	mediaDigest := writeStoredReview("media-legacy", []string{"mediaUnlock.probe"})
+
+	require.NoError(t, migrateLegacyPackages())
+
+	cpuRev, err := readPackage(cpuDigest)
+	require.NoError(t, err)
+	require.Empty(t, cpuRev.LegacyAgentTasks)
+	require.Equal(t, ExecutionTierSandboxOffline, cpuRev.RecommendedExecutionTier)
+	require.Equal(t, ExecutionTierSandboxOffline, cpuRev.ApprovedExecutionTier)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode("cpu-legacy", cpuDigest))
+
+	ipqaRev, err := readPackage(ipqaDigest)
+	require.NoError(t, err)
+	require.Empty(t, ipqaRev.LegacyAgentTasks)
+	require.Equal(t, ExecutionTierSandboxOffline, ipqaRev.ApprovedExecutionTier)
+	require.Equal(t, []string{"ipqa"}, ipqaRev.LegacyExportNames)
+	require.Equal(t, []string{"ipqa"}, PluginJobExports(ipqaDigest))
+
+	mediaRev, err := readPackage(mediaDigest)
+	require.NoError(t, err)
+	require.Empty(t, mediaRev.LegacyAgentTasks)
+	require.Equal(t, ExecutionTierSandboxNetwork, mediaRev.RecommendedExecutionTier)
+	require.Equal(t, ExecutionTierUnspecified, mediaRev.ApprovedExecutionTier)
+
+	// Verify ipqa-legacy mounts ["ipqa"] in SandboxExecRequest when dispatched and enforces missing exports
+	ipqaAgentNoExport, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-no-export",
+		StreamChallenge: append(make([]byte, 31), 21),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			PolicyTasks:         []*pluginjobv1.TaskRef{{Name: "sandbox.exec", Version: 1}},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(ipqaAgentNoExport) })
+	ready, statuses := PluginJobs.LiveStatus("node-no-export", "ipqa-legacy", ipqaDigest, PluginJobTasks("ipqa-legacy", ipqaDigest), PluginJobExports(ipqaDigest))
+	require.False(t, ready)
+	require.Equal(t, pluginjobv1.Availability_AVAILABILITY_EXPORT_REQUIRED, statuses[0].Availability)
+	require.Equal(t, []string{"ipqa"}, statuses[0].MissingExports)
+
+	ipqaAgent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-with-ipqa",
+		StreamChallenge: append(make([]byte, 31), 22),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			ExportNames:         []string{"ipqa"},
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "export.read", Version: 1},
+				{Name: "sandbox.exec", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(ipqaAgent) })
+	inst := global.instanceFor("ipqa-legacy")
+	require.NotNil(t, inst)
+	_, rpcErr := global.callPluginHost(context.Background(), inst, "admin:exec", map[string]any{
+		"command": "cat /tmp/.ipqa/status.txt",
+		"clients": []string{"node-with-ipqa"},
+	})
+	require.Nil(t, rpcErr)
+	job := <-ipqaAgent.Jobs
+	params, ok := job.task.Parameters(job.Lease)
+	require.True(t, ok)
+	require.Equal(t, []string{"ipqa"}, params.(*pluginjobv1.SandboxExecRequest).ExportNames)
+}
+
+func TestTier0AllReadyAutoDispatchAndZero2FASwitching(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	previous := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = previous })
+
+	pkgZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"AutoTier0","short":"auto-tier0","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function check(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+	})
+	pkg, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(pkg.Short, pkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+
+	agent, err := PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-ready",
+		StreamChallenge: append(make([]byte, 31), 31),
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			PolicyTasks:         []*pluginjobv1.TaskRef{{Name: "sandbox.exec", Version: 1}},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { PluginJobs.Detach(agent) })
+
+	// No SetPluginJobTargets called: ALL_READY dispatches to node-ready and denies node-offline
+	inst := global.instanceFor(pkg.Short)
+	res, rpcErr := global.callPluginHost(context.Background(), inst, "admin:exec", map[string]any{
+		"command": "uname -a",
+		"clients": []string{"node-ready", "node-offline"},
+	})
+	require.Nil(t, rpcErr)
+	taskID := res.(map[string]any)["task_id"].(string)
+	job := <-agent.Jobs
+	require.True(t, PluginJobs.ConfirmDispatch(agent, job))
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: "node-ready", StreamChallenge: agent.Request.StreamChallenge,
+		JobId: job.Lease.JobId, LeaseId: job.Lease.LeaseId,
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED,
+	}
+	require.True(t, job.task.SetWireResult(report, &pluginjobv1.SandboxExecResult{
+		ObservedAt: timestamppb.Now(), ExitCode: 0, Stdout: "Linux ok\n",
+	}, true))
+	require.NoError(t, PluginJobs.Report(report))
+	require.True(t, PluginJobs.Advance(agent, job))
+
+	rows, rpcErr := global.callPluginHost(context.Background(), inst, "admin:getTaskById", map[string]any{"task_id": taskID})
+	require.Nil(t, rpcErr)
+	rowList := rows.(map[string]any)["results"].([]any)
+	require.Len(t, rowList, 2)
+	statusesByNode := map[string]string{}
+	for _, item := range rowList {
+		m := item.(map[string]any)
+		statusesByNode[m["client"].(string)] = m["status"].(string)
+	}
+	require.Equal(t, "completed", statusesByNode["node-ready"])
+	require.Equal(t, "failed", statusesByNode["node-offline"])
+
+	// Tier 0 never calls authorize() when toggling between ALL_READY and EXPLICIT
+	denyAuth := func() error { return errors.New("should not require 2FA on Tier 0") }
+	require.NoError(t, SetPluginJobTargetsWithMode(pkg.Short, pkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, []string{"node-ready"}, 0, denyAuth))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, PluginJobTargetMode(pkg.Short, pkg.Digest))
+	require.NoError(t, SetPluginJobTargetsWithMode(pkg.Short, pkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, nil, 1, denyAuth))
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode(pkg.Short, pkg.Digest))
+
+	// Cleanup temporary file writes verify
+	_ = filepath.Base(datadir.Resolve(DataDir))
+}
+
+func TestTier1UpgradeRequiresFresh2FAAndAllReadyMode(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+	previous := PluginJobs
+	PluginJobs = newPluginJobQueue()
+	t.Cleanup(func() { PluginJobs = previous })
+
+	v1 := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"NetUpgrade","short":"net-upgrade","version":"1.0.0","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "curl https://example.com", clients: [c] }); }`,
+	})
+	stagedV1, err := InstallOrStageZip(v1, "https://catalog.example/index.json\nhttps://catalog.example/v1.zip", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackageWithActivation(stagedV1.Short, stagedV1.Digest, "", "activate", "test",
+		&PackageActivation{Enable: true, ExecutionTier: ExecutionTierSandboxNetwork},
+		func(PackageReview) error { return nil }))
+
+	authCalls := 0
+	require.NoError(t, SetPluginJobTargetsWithMode(stagedV1.Short, stagedV1.Digest, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, nil, 0, func() error {
+		authCalls++
+		return nil
+	}))
+	require.Equal(t, 1, authCalls)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, PluginJobTargetMode(stagedV1.Short, stagedV1.Digest))
+
+	// Upgrading a Tier 1 package must NEVER reuse approval automatically (2FA required on every Tier 1 upgrade)
+	v2 := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"NetUpgrade","short":"net-upgrade","version":"1.0.1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function run(c) { return admin.rpc("admin:exec", { command: "curl https://example.com/v2", clients: [c] }); }`,
+	})
+	stagedV2, err := InstallOrStageZip(v2, "https://catalog.example/index.json\nhttps://catalog.example/v2.zip", "", "", "test")
+	require.NoError(t, err)
+	require.True(t, stagedV2.RequiresApproval, "Tier 1 package upgrades must require fresh 2FA approval")
+
+	// Also verify Tier 2 host.exec rejects TARGET_MODE_ALL_READY
+	hostZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"HostV2","short":"host-v2-reject","version":"1","apiVersion":2,"agentTasks":["host.exec"]}`,
+		defaultEntry: `function load() {}`,
+	})
+	hostPkg, err := InstallOrStageZip(hostZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(hostPkg.Short, hostPkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+	err = SetPluginJobTargetsWithMode(hostPkg.Short, hostPkg.Digest, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, nil, 0, func() error { return nil })
+	require.Error(t, err)
 }

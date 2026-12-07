@@ -76,41 +76,11 @@ func executionTierGenericTask(tier uint32) (pluginjob.TaskKey, bool) {
 	}
 }
 
-var hostExecIndicators = []string{
-	"systemctl", "iptables", "nft ", "docker ", "podman ", "mount ", "umount ",
-	"crontab", "/etc/shadow", "/etc/systemd", "/root/", "/var/lib/", "/var/log/",
-	"apt-get", "dnf ", "yum ", "ufw ", "reboot", "shutdown",
-	"ping ", "dig ", "nslookup", "traceroute", "mtr ", "nc ", "ncat", "netcat",
-	"ssh ", "scp ", "socat", "openssl s_client",
-}
-
-var networkExecIndicators = []string{
-	"curl ", "curl\t", "wget ", "wget\t", "fetch(", "urllib", "requests.", "http.get", "https.get",
-}
-
 // Review follows local code dependencies without evaluating the plugin. A
 // marker only proposes a task or execution tier for approval; dispatch validates the request.
 func reviewedLegacyTasks(dir, entry string, source []byte) []string {
 	tasks, _ := reviewedLegacyExec(dir, entry, source)
 	return tasks
-}
-
-func isStaticAdapterCommandExpr(expr syntax.Expr, adapterBindings map[string]bool) bool {
-	switch v := expr.(type) {
-	case *syntax.StringLit:
-		_, _, matched := legacyadapters.Match(v.Value)
-		return matched
-	case *syntax.TemplateLit:
-		if len(v.Quasis) != 1 {
-			return false
-		}
-		_, _, matched := legacyadapters.Match(v.Quasis[0].Cooked)
-		return matched
-	case *syntax.Ident:
-		return adapterBindings[v.Name]
-	default:
-		return false
-	}
 }
 
 func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
@@ -123,40 +93,6 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 	const maxReviewBytes = 8 << 20
 	const maxReviewModules = 48
 	seenExec := false
-	hasNonAdapterExec := false
-	tasks := make(map[string]bool)
-	recommendedTier := ExecutionTierUnspecified
-	markCandidate := func(text string) {
-		matchedAdapter := false
-		for _, adapter := range legacyTaskAdapters {
-			for _, marker := range adapter.Markers {
-				if strings.Contains(text, marker) {
-					tasks[adapter.Task.Name] = true
-					matchedAdapter = true
-				}
-			}
-		}
-		if matchedAdapter {
-			return
-		}
-		lower := strings.ToLower(text)
-		for _, indicator := range hostExecIndicators {
-			if strings.Contains(lower, indicator) {
-				if recommendedTier < ExecutionTierHostUnsandboxed {
-					recommendedTier = ExecutionTierHostUnsandboxed
-				}
-				return
-			}
-		}
-		for _, indicator := range networkExecIndicators {
-			if strings.Contains(lower, indicator) {
-				if recommendedTier < ExecutionTierSandboxNetwork {
-					recommendedTier = ExecutionTierSandboxNetwork
-				}
-				return
-			}
-		}
-	}
 	seen := map[string]bool{filepath.Clean(entry): true}
 	pending := []string{filepath.Clean(entry)}
 	budget := maxReviewBytes
@@ -183,43 +119,13 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 		if err != nil {
 			continue
 		}
-		adapterBindings := make(map[string]bool)
-		syntax.Inspect(script, func(node syntax.Node) bool {
-			if decl, ok := node.(*syntax.Declarator); ok {
-				if id, ok := decl.Target.(*syntax.Ident); ok {
-					if sl, ok := decl.Init.(*syntax.StringLit); ok {
-						if _, _, matched := legacyadapters.Match(sl.Value); matched {
-							adapterBindings[id.Name] = true
-						}
-					}
-				}
-			}
-			return true
-		})
 		syntax.Inspect(script, func(node syntax.Node) bool {
 			switch node := node.(type) {
 			case *syntax.StringLit:
 				seenExec = seenExec || node.Value == "admin:exec"
-				markCandidate(node.Value)
 			case *syntax.TemplateLit:
 				if len(node.Quasis) == 1 && node.Quasis[0].Cooked == "admin:exec" {
 					seenExec = true
-				}
-				for _, text := range node.Quasis {
-					markCandidate(text.Cooked)
-				}
-			case *syntax.Property:
-				if !node.Computed {
-					key := ""
-					switch k := node.Key.(type) {
-					case *syntax.Ident:
-						key = k.Name
-					case *syntax.StringLit:
-						key = k.Value
-					}
-					if key == "command" && !isStaticAdapterCommandExpr(node.Value, adapterBindings) {
-						hasNonAdapterExec = true
-					}
 				}
 			case *syntax.CallExpr:
 				for _, module := range legacyRequiredModules(file, node) {
@@ -232,18 +138,10 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, uint32) {
 			return true
 		})
 	}
-	names := []string{}
 	if seenExec {
-		for name := range tasks {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		if (len(names) == 0 || hasNonAdapterExec) && recommendedTier == ExecutionTierUnspecified {
-			recommendedTier = ExecutionTierSandboxOffline
-		}
-		return names, recommendedTier
+		return []string{}, ExecutionTierSandboxOffline
 	}
-	return names, ExecutionTierUnspecified
+	return []string{}, ExecutionTierUnspecified
 }
 
 func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
@@ -282,74 +180,77 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 		return nil, rpc.MakeError(rpc.PermissionDenied, "plugin package needs Agent authorization", nil)
 	}
 
-	adapter, operation, known := legacyadapters.Match(command)
-	var targetTask pluginjob.TaskKey
-	if known {
-		targetTask = adapter.Task
-	} else {
-		if len(command) > pluginjob.MaxExecCommandBytes || strings.ContainsRune(command, '\x00') {
-			return nil, rpc.MakeError(rpc.InvalidParams, "legacy command exceeds bounds or contains invalid characters", nil)
-		}
-		review, revErr := readPackage(digest)
-		if revErr != nil || review.ApprovedExecutionTier == ExecutionTierUnspecified {
-			return nil, rpc.MakeError(rpc.PermissionDenied, fmt.Errorf("%w: legacy command has no approved execution tier", legacyadapters.ErrUnsupportedLegacyScript).Error(), nil)
-		}
-		key, ok := executionTierGenericTask(review.ApprovedExecutionTier)
-		if !ok {
-			return nil, rpc.MakeError(rpc.PermissionDenied, "legacy command execution tier is invalid", nil)
-		}
-		targetTask = key
-		var escaped []byte
-		escaped, err = marshalGenericExecParams(review.ApprovedExecutionTier, command)
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
-		}
-		operation = legacyTaskInput{Parameters: escaped, Action: legacyStart}
+	if len(command) > pluginjob.MaxExecCommandBytes || strings.ContainsRune(command, '\x00') {
+		return nil, rpc.MakeError(rpc.InvalidParams, "legacy command exceeds bounds or contains invalid characters", nil)
 	}
-	if !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(approved pluginjob.Task) bool { return approved.Key() == targetTask }) {
+	review, revErr := readPackage(digest)
+	if revErr != nil || review.ApprovedExecutionTier == ExecutionTierUnspecified {
+		return nil, rpc.MakeError(rpc.PermissionDenied, fmt.Errorf("%w: legacy command has no approved execution tier", legacyadapters.ErrUnsupportedLegacyScript).Error(), nil)
+	}
+	targetTask, ok := executionTierGenericTask(review.ApprovedExecutionTier)
+	if !ok {
+		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy command execution tier is invalid", nil)
+	}
+	exports := PluginJobExports(digest)
+	escaped, err := marshalGenericExecParams(review.ApprovedExecutionTier, command, inst.info.Short, exports)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
+	operation := legacyTaskInput{Parameters: escaped, Action: legacyStart}
+	approvedTasks := PluginJobTasks(inst.info.Short, digest)
+	if !slices.ContainsFunc(approvedTasks, func(approved pluginjob.Task) bool { return approved.Key() == targetTask }) {
 		return nil, rpc.MakeError(rpc.PermissionDenied, "legacy task is outside the package review", nil)
 	}
+	targetMode := PluginJobTargetMode(inst.info.Short, digest)
 	var allowed, denied []string
 	for _, node := range input.Clients {
 		if len(node) == 0 || len(node) > 128 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "invalid Agent target", nil)
 		}
-		if slices.Contains(selected, node) {
+		if targetMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+			if PluginJobs.CanEnable(node, inst.info.Short, digest, approvedTasks, exports) {
+				allowed = append(allowed, node)
+			} else {
+				denied = append(denied, node)
+			}
+		} else if slices.Contains(selected, node) {
 			allowed = append(allowed, node)
 		} else {
 			denied = append(denied, node)
 		}
 	}
-	var id string
-	if operation.Action != legacyStart {
-		if len(denied) != 0 {
-			return nil, rpc.MakeError(rpc.PermissionDenied, "Agent is outside the plugin target selection", nil)
-		}
-		id, err = PluginJobs.legacyRun(inst, digest, targetTask, operation, allowed)
-	} else {
-		task, _ := pluginjob.ByKey(targetTask)
-		id, err = PluginJobs.submitLegacy(inst.ctx, inst.info.Short, digest, inst.generation, task, operation.Parameters, allowed, denied, operation.RunID)
-	}
+	task, _ := pluginjob.ByKey(targetTask)
+	id, err := PluginJobs.submitLegacy(inst.ctx, inst.info.Short, digest, inst.generation, task, operation.Parameters, allowed, denied, operation.RunID)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
 	}
 	return map[string]any{"task_id": id}, nil
 }
 
-func marshalGenericExecParams(tier uint32, command string) ([]byte, error) {
+func marshalGenericExecParams(tier uint32, command, scratchScope string, exportNames []string) ([]byte, error) {
 	switch tier {
 	case ExecutionTierSandboxOffline:
-		return json.Marshal(map[string]any{
-			"command":        command,
-			"timeoutSeconds": 30,
-			"networkMode":    "SANDBOX_NETWORK_MODE_NONE",
-		})
-	case ExecutionTierSandboxNetwork:
-		return json.Marshal(map[string]any{
+		payload := map[string]any{
 			"command":        command,
 			"timeoutSeconds": 60,
+			"networkMode":    "SANDBOX_NETWORK_MODE_NONE",
+			"scratchScope":   scratchScope,
+		}
+		if len(exportNames) > 0 {
+			payload["exportNames"] = exportNames
+		}
+		return json.Marshal(payload)
+	case ExecutionTierSandboxNetwork:
+		payload := map[string]any{
+			"command":        command,
+			"timeoutSeconds": 120,
 			"networkMode":    "SANDBOX_NETWORK_MODE_EGRESS",
-		})
+			"scratchScope":   scratchScope,
+		}
+		if len(exportNames) > 0 {
+			payload["exportNames"] = exportNames
+		}
+		return json.Marshal(payload)
 	case ExecutionTierHostUnsandboxed:
 		return json.Marshal(map[string]any{
 			"command":        command,
@@ -399,7 +300,8 @@ func legacyGetTaskResults(_ context.Context, inst *Instance, req *rpc.JsonRpcReq
 		return nil, rpc.MakeError(rpc.PermissionDenied, "plugin package needs Agent authorization", nil)
 	}
 	detailed := req.Method == "admin:getTaskById"
-	result, err := PluginJobs.legacyResults(inst, digest, id, detailed, targets)
+	allReady := PluginJobTargetMode(inst.info.Short, digest) == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY
+	result, err := PluginJobs.legacyResults(inst, digest, id, detailed, targets, allReady)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
 	}
@@ -409,7 +311,7 @@ func legacyGetTaskResults(_ context.Context, inst *Instance, req *rpc.JsonRpcReq
 	return result, nil
 }
 
-func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detailed bool, targets []string) ([]any, error) {
+func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detailed bool, targets []string, allReady bool) ([]any, error) {
 	q.mu.Lock()
 	q.prunePendingLocked(time.Now())
 	batch := q.batches[id]
@@ -449,7 +351,7 @@ func (q *PluginJobQueue) legacyResults(inst *Instance, digest, id string, detail
 	reports := make(map[string]completed, len(batch.jobs))
 	for node, job := range batch.jobs {
 		if job.done != nil {
-			if slices.Contains(targets, node) {
+			if allReady || slices.Contains(targets, node) {
 				reports[node] = completed{job.done, job.finishedAt}
 			} else {
 				rows = append(rows, legacyTaskRow(node, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED, job.finishedAt, detailed))
