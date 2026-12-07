@@ -65,16 +65,38 @@ func (q *PluginJobQueue) createV2Job(inst *Instance, input map[string]any) (any,
 		}
 	}
 	digest, selected, _, err := PluginJobTargets(inst.info.Short)
-	if err != nil || !slices.ContainsFunc(PluginJobTasks(inst.info.Short, digest), func(item pluginjob.Task) bool { return item.Key() == key }) {
+	tasks := PluginJobTasks(inst.info.Short, digest)
+	if err != nil || !slices.ContainsFunc(tasks, func(item pluginjob.Task) bool { return item.Key() == key }) {
 		return nil, ErrPluginJobPackage
 	}
-	if !slices.Contains(selected, target) {
+	targetMode := PluginJobTargetMode(inst.info.Short, digest)
+	if targetMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+		if !PluginJobs.CanEnable(target, inst.info.Short, digest, tasks, PluginJobExports(digest)) {
+			return nil, errors.New("Agent is outside the plugin target selection")
+		}
+	} else if !slices.Contains(selected, target) {
 		return nil, errors.New("Agent is outside the plugin target selection")
 	}
-	if task.Name == "export.read" {
+	switch task.Name {
+	case "export.read":
 		var read pluginjobv1.ExportReadRequest
 		if err := protojson.Unmarshal(params, &read); err != nil || !slices.Contains(inst.info.AgentExports, read.ExportName) {
 			return nil, errors.New("export is outside the plugin's declared access")
+		}
+	case "sandbox.exec", "sandbox.execNet":
+		var execReq pluginjobv1.SandboxExecRequest
+		if err := protojson.Unmarshal(params, &execReq); err != nil {
+			return nil, errors.New("invalid sandbox exec parameters")
+		}
+		for _, exportName := range execReq.ExportNames {
+			if !slices.Contains(inst.info.AgentExports, exportName) {
+				return nil, errors.New("export is outside the plugin's declared access")
+			}
+		}
+		execReq.ScratchScope = pluginjob.NormalizeScratchScope(inst.info.Short)
+		params, err = protojson.Marshal(&execReq)
+		if err != nil {
+			return nil, errors.New("invalid sandbox exec parameters")
 		}
 	}
 	id, err := q.submit(inst.ctx, inst.info.Short, digest, inst.generation, task, params, []string{target}, nil)
@@ -97,9 +119,10 @@ func (q *PluginJobQueue) v2Result(inst *Instance, id string, cancel bool) (any, 
 	for node, status := range batch.rejected {
 		return map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "version": batch.task.Version, "status": pluginOutcome(status)}, nil
 	}
+	allReady := PluginJobTargetMode(inst.info.Short, digest) == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY
 	for node, job := range batch.jobs {
 		result := map[string]any{"id": id, "nodeId": node, "type": batch.task.Name, "version": batch.task.Version, "status": "pending"}
-		if !slices.Contains(targets, node) {
+		if !allReady && !slices.Contains(targets, node) {
 			result["status"] = "denied"
 			return result, nil
 		}

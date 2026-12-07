@@ -58,7 +58,10 @@ func validateManifest(info *models.Plugin) error {
 			return err
 		}
 		wantsExports := slices.ContainsFunc(tasks, func(task pluginjob.Task) bool { return task.Name == "export.read" })
-		if wantsExports != (len(info.AgentExports) > 0) || len(info.AgentExports) > 32 {
+		canConsumeExports := wantsExports || slices.ContainsFunc(tasks, func(task pluginjob.Task) bool {
+			return task.Name == "sandbox.exec" || task.Name == "sandbox.execNet"
+		})
+		if (wantsExports && len(info.AgentExports) == 0) || (len(info.AgentExports) > 0 && !canConsumeExports) || len(info.AgentExports) > 32 {
 			return fmt.Errorf("export.read requires an explicit list of export names")
 		}
 		seen := make(map[string]bool, len(info.AgentExports))

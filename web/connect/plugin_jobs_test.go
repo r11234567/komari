@@ -187,3 +187,70 @@ func TestPluginJobTargetsSnapshotMarksNonLinuxPlatformUnsupported(t *testing.T) 
 	require.Equal(t, pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_PLATFORM_UNSUPPORTED, winTarget.GetTasks()[0].GetDiagnostic())
 	require.Equal(t, "requires-linux", winTarget.GetTasks()[0].GetDiagnosticDetail())
 }
+
+func TestSetPluginJobTargetsTargetMode2FAAndTier0Zero2FA(t *testing.T) {
+	admin, _, _ := actionFixture(t)
+	service := &pluginJobService{}
+
+	// 1. Tier 0 defaults to ALL_READY and switches modes without 2FA
+	t0Row := pluginManifestFixture(t, `{"short":"proof","name":"Tier0","version":"1","apiVersion":2,"agentTasks":["sandbox.exec"]}`)
+	require.NoError(t, pluginapp.DecidePackage("proof", t0Row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
+
+	snap0, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, snap0.Msg.GetTargetMode())
+
+	_, err = service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+		PluginId: "proof", PackageSha256: t0Row.Digest, TargetMode: pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT,
+	}))
+	require.NoError(t, err)
+	snap0After, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, snap0After.Msg.GetTargetMode())
+
+	// 2. Tier 1 defaults to EXPLICIT and binds "mode:all-ready" into the 2FA proof when enabling ALL_READY
+	t1Row := pluginManifestFixture(t, `{"short":"proof","name":"Tier1","version":"1","apiVersion":2,"agentTasks":["sandbox.execNet"]}`)
+	require.NoError(t, pluginapp.DecidePackage("proof", t1Row.Digest, "", "activate", "test-setup", func(pluginapp.PackageReview) error { return nil }))
+
+	_, err = service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+		PluginId: "proof", PackageSha256: t1Row.Digest, TargetMode: pluginjobv1.TargetMode_TARGET_MODE_ALL_READY,
+	}))
+	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+
+	resAllReady := credentialaction.ScopedResource("plugin-job:set-targets", "proof", t1Row.Digest, "0", "mode:all-ready")
+	tokAllReady := actionAuthorization(t, admin, credential.SensitiveOperation, resAllReady)
+	_, err = service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+		PluginId: "proof", PackageSha256: t1Row.Digest, TargetMode: pluginjobv1.TargetMode_TARGET_MODE_ALL_READY,
+		TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: tokAllReady},
+	}))
+	require.NoError(t, err)
+	snap1, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_ALL_READY, snap1.Msg.GetTargetMode())
+
+	// Narrowing Tier 1 from ALL_READY to EXPLICIT subset must succeed without another 2FA prompt
+	node := models.Client{UUID: "narrow-node", Token: "tok-narrow"}
+	require.NoError(t, dbcore.GetDBInstance().Create(&node).Error)
+	t.Cleanup(func() { dbcore.GetDBInstance().Delete(&node) })
+	narrowAgent, err := pluginapp.PluginJobs.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "narrow-node", Availability: pluginjobv1.Availability_AVAILABILITY_READY,
+		StreamChallenge: append(make([]byte, 31), 51),
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{
+			SupportsSandboxExec: true,
+			PolicyTasks: []*pluginjobv1.TaskRef{
+				{Name: "sandbox.exec", Version: 1},
+				{Name: "sandbox.execNet", Version: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { pluginapp.PluginJobs.Detach(narrowAgent) })
+	_, err = service.SetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.SetPluginJobTargetsRequest{
+		PluginId: "proof", PackageSha256: t1Row.Digest, TargetMode: pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT,
+		AgentIds: []string{"narrow-node"}, ExpectedRevision: 1,
+	}))
+	require.NoError(t, err)
+	snapNarrow, err := service.GetPluginJobTargets(admin, connect.NewRequest(&pluginjobv1.GetPluginJobTargetsRequest{PluginId: "proof"}))
+	require.NoError(t, err)
+	require.Equal(t, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, snapNarrow.Msg.GetTargetMode())
+}

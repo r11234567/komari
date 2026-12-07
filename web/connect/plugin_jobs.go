@@ -240,12 +240,13 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 		PackageSha256: digest,
 		Revision:      revision,
 		ExecutionTier: plugin.PluginExecutionTier(short, digest),
+		TargetMode:    plugin.PluginJobTargetMode(short, digest),
 	}
 	tasks := plugin.PluginJobTasks(short, digest)
 	exports := plugin.PluginJobExports(digest)
 	seen := make(map[string]bool, len(selected))
 	for _, node := range nodes {
-		egressApproved, supportsSandboxExec, supportsHostExec := plugin.PluginJobs.CapabilityFlags(node.UUID)
+		egressApproved, egressDenied, supportsSandboxExec, supportsHostExec := plugin.PluginJobs.CapabilityFlags(node.UUID)
 		target := &pluginjobv1.PluginJobTarget{
 			AgentId:                 node.UUID,
 			Name:                    node.Name,
@@ -254,6 +255,7 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 			SandboxDiagnosticDetail: plugin.PluginJobs.SandboxDiagnosticDetail(node.UUID),
 			SupportsPreparePlugin:   plugin.PluginJobs.SupportsPreparePlugin(node.UUID),
 			SandboxEgressApproved:   egressApproved,
+			SandboxEgressDenied:     egressDenied,
 			SupportsSandboxExec:     supportsSandboxExec,
 			SupportsHostExec:        supportsHostExec,
 		}
@@ -295,20 +297,27 @@ func (s *pluginJobService) SetPluginJobTargets(ctx context.Context, req *connect
 	if len(nodes) > plugin.MaxPluginJobTargets || len(slices.Compact(slices.Clone(nodes))) != len(nodes) {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("invalid or duplicate Agent selection"))
 	}
-	err = plugin.SetPluginJobTargets(input.PluginId, input.PackageSha256, nodes, input.ExpectedRevision, func() error {
-		_, selected, _, err := plugin.PluginJobTargets(input.PluginId)
-		if err != nil {
-			return err
+	err = plugin.SetPluginJobTargetsWithMode(input.PluginId, input.PackageSha256, input.TargetMode, nodes, input.ExpectedRevision, func() error {
+		if input.TargetMode != pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+			_, selected, _, err := plugin.PluginJobTargets(input.PluginId)
+			if err != nil {
+				return err
+			}
+			additions := slices.DeleteFunc(slices.Clone(nodes), func(id string) bool { return slices.Contains(selected, id) })
+			found, err := clients.GetClientBasicInfoByUUIDs(additions)
+			if err != nil {
+				return connectError(connect.CodeInternal, errors.New("could not validate Agent"))
+			}
+			if len(found) != len(additions) {
+				return connectError(connect.CodeInvalidArgument, errors.New("unknown Agent selected"))
+			}
 		}
-		additions := slices.DeleteFunc(slices.Clone(nodes), func(id string) bool { return slices.Contains(selected, id) })
-		found, err := clients.GetClientBasicInfoByUUIDs(additions)
-		if err != nil {
-			return connectError(connect.CodeInternal, errors.New("could not validate Agent"))
+		var targets []string
+		if input.TargetMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+			targets = []string{input.PluginId, input.PackageSha256, strconv.FormatUint(input.ExpectedRevision, 10), "mode:all-ready"}
+		} else {
+			targets = append([]string{input.PluginId, input.PackageSha256, strconv.FormatUint(input.ExpectedRevision, 10)}, nodes...)
 		}
-		if len(found) != len(additions) {
-			return connectError(connect.CodeInvalidArgument, errors.New("unknown Agent selected"))
-		}
-		targets := append([]string{input.PluginId, input.PackageSha256, strconv.FormatUint(input.ExpectedRevision, 10)}, nodes...)
 		proofCtx := credentialaction.WithToken(ctx, input.TwoFactor.GetAuthorizationToken())
 		if err := credentialaction.RequireAction(proofCtx, "plugin-job:set-targets", targets...); err != nil {
 			return connectError(connect.CodePermissionDenied, err)

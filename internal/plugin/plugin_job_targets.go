@@ -17,7 +17,13 @@ func PluginJobExports(digest string) []string {
 	if err != nil {
 		return nil
 	}
-	return review.Plugin.AgentExports
+	exports := slices.Clone(review.Plugin.AgentExports)
+	for _, legacy := range review.LegacyExportNames {
+		if legacy != "" && !slices.Contains(exports, legacy) {
+			exports = append(exports, legacy)
+		}
+	}
+	return exports
 }
 
 func supportsPluginJobs(short, digest string) bool {
@@ -79,9 +85,33 @@ func PluginJobTargets(short string) (digest string, targets []string, revision u
 	return digest, targets, state.PluginJobTargetRevision, nil
 }
 
+func PluginJobTargetMode(short, digest string) pluginjobv1.TargetMode {
+	tier := PluginExecutionTier(short, digest)
+	if tier != ExecutionTierSandboxOffline && tier != ExecutionTierSandboxNetwork {
+		return pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT
+	}
+	state := global.stateStore().get(short)
+	if state.PluginJobPackageDigest == digest {
+		switch state.PluginJobTargetMode {
+		case TargetModeAllReady:
+			return pluginjobv1.TargetMode_TARGET_MODE_ALL_READY
+		case TargetModeExplicit:
+			return pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT
+		}
+	}
+	if tier == ExecutionTierSandboxOffline {
+		return pluginjobv1.TargetMode_TARGET_MODE_ALL_READY
+	}
+	return pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT
+}
+
 // SetPluginJobTargets validates live capabilities on administrative writes.
 // Previously selected nodes remain removable even after they go offline.
 func SetPluginJobTargets(short, digest string, targets []string, expectedRevision uint64, authorize func() error) error {
+	return SetPluginJobTargetsWithMode(short, digest, pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT, targets, expectedRevision, authorize)
+}
+
+func SetPluginJobTargetsWithMode(short, digest string, mode pluginjobv1.TargetMode, targets []string, expectedRevision uint64, authorize func() error) error {
 	packageMu.Lock()
 	defer packageMu.Unlock()
 	current, currentTargets, revision, err := PluginJobTargets(short)
@@ -91,10 +121,39 @@ func SetPluginJobTargets(short, digest string, targets []string, expectedRevisio
 	if digest != current || expectedRevision != revision || revision == ^uint64(0) {
 		return ErrPluginJobTargetConflict
 	}
+	tier := PluginExecutionTier(short, digest)
+	prevMode := PluginJobTargetMode(short, digest)
+	nextMode := mode
+	if nextMode == pluginjobv1.TargetMode_TARGET_MODE_UNSPECIFIED {
+		nextMode = pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT
+	}
+	if nextMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+		if tier != ExecutionTierSandboxOffline && tier != ExecutionTierSandboxNetwork {
+			return errors.New("all-ready target mode requires a sandboxed execution tier")
+		}
+		if prevMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY && len(currentTargets) == 0 {
+			return nil
+		}
+		if tier == ExecutionTierSandboxNetwork && prevMode != pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+			if err := authorize(); err != nil {
+				return err
+			}
+		}
+		state := global.stateStore().get(short)
+		state.PluginJobPackageDigest = current
+		state.PluginJobTargetMode = TargetModeAllReady
+		state.PluginJobTargets = nil
+		state.PluginJobTargetDraft = nil
+		state.PluginJobTargetRevision++
+		return global.stateStore().set(short, state)
+	}
+	if nextMode != pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT {
+		return errors.New("invalid plugin target mode")
+	}
 	if len(targets) > MaxPluginJobTargets {
 		return errors.New("too many plugin targets")
 	}
-	if slices.Equal(targets, currentTargets) {
+	if prevMode == pluginjobv1.TargetMode_TARGET_MODE_EXPLICIT && slices.Equal(targets, currentTargets) {
 		return nil
 	}
 	additions := slices.DeleteFunc(slices.Clone(targets), func(node string) bool {
@@ -114,15 +173,18 @@ func SetPluginJobTargets(short, digest string, targets []string, expectedRevisio
 		if err := checkAdditions(); err != nil {
 			return err
 		}
-		if err := authorize(); err != nil {
-			return err
-		}
-		if err := checkAdditions(); err != nil {
-			return err
+		if tier != ExecutionTierSandboxOffline && prevMode != pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+			if err := authorize(); err != nil {
+				return err
+			}
+			if err := checkAdditions(); err != nil {
+				return err
+			}
 		}
 	}
 	state := global.stateStore().get(short)
 	state.PluginJobPackageDigest = current
+	state.PluginJobTargetMode = TargetModeExplicit
 	state.PluginJobTargets = slices.Clone(targets)
 	state.PluginJobTargetDraft = nil
 	state.PluginJobTargetRevision++
@@ -153,6 +215,12 @@ func pluginJobStillAuthorized(lease *pluginjobv1.PluginLease) bool {
 	}
 	digest, targets, _, err := PluginJobTargets(short)
 	key, valid, _ := pluginGrantKey(lease.Grant)
-	return err == nil && digest == lease.Grant.PackageSha256 && slices.Contains(targets, lease.AgentId) &&
-		valid && slices.ContainsFunc(PluginJobTasks(short, digest), func(task pluginjob.Task) bool { return task.Key() == key })
+	if err != nil || digest != lease.Grant.PackageSha256 || !valid ||
+		!slices.ContainsFunc(PluginJobTasks(short, digest), func(task pluginjob.Task) bool { return task.Key() == key }) {
+		return false
+	}
+	if PluginJobTargetMode(short, digest) == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
+		return true
+	}
+	return slices.Contains(targets, lease.AgentId)
 }

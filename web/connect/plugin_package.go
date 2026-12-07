@@ -138,8 +138,9 @@ func (s *pluginService) DecidePluginPackage(ctx context.Context, req *connect.Re
 	var activation *pluginapp.PackageActivation
 	if options := req.Msg.Activation; options != nil {
 		activation = &pluginapp.PackageActivation{
-			Enable:        options.Enable,
-			ExecutionTier: uint32(options.ExecutionTier),
+			Enable:                options.Enable,
+			ExecutionTier:         uint32(options.ExecutionTier),
+			EnableAllReadyTargets: options.EnableAllReadyTargets,
 		}
 		if options.ExecutionTier != pluginv1.ExecutionTier_EXECUTION_TIER_UNSPECIFIED &&
 			(options.ExecutionTier < pluginv1.ExecutionTier_EXECUTION_TIER_SANDBOX_OFFLINE ||

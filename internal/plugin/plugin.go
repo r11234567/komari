@@ -211,7 +211,7 @@ func LoadAll() error {
 	if err := recoverPackageTransactions(); err != nil {
 		return err
 	}
-	return global.loadAll()
+	return errors.Join(migrateLegacyPackages(), global.loadAll())
 }
 
 // SetEnabled is the single switch entry point. Enabling a plugin whose
