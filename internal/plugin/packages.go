@@ -87,6 +87,11 @@ func legacyReviewRequired(p PackageReview) bool {
 		(p.EntrySHA256 == "" || p.LegacyAgentTasks == nil)
 }
 
+func executionTierApprovalRequired(p PackageReview) bool {
+	return p.Plugin.APIVersion < 2 && p.RecommendedExecutionTier != ExecutionTierUnspecified &&
+		p.ApprovedExecutionTier == ExecutionTierUnspecified
+}
+
 func (p *PackageReview) inspectEntry(dir string) error {
 	if len(p.Plugin.AgentTasks) == 0 && !p.Plugin.Permissions.AllowSystemRPC {
 		return nil
@@ -615,7 +620,7 @@ func packageApproved(short string, st PluginState) bool {
 // Reuse only the live grant of this installed identity, never a historical or
 // revoked package. Runtime settings are separate from special capabilities.
 func canReusePackageApproval(candidate PackageReview) bool {
-	if candidate.Revoked || checkPluginRuntimePolicy(candidate.Plugin) != nil || checkPluginEntryPolicy(candidate.EntrySHA256) != nil {
+	if candidate.Revoked || executionTierApprovalRequired(candidate) || checkPluginRuntimePolicy(candidate.Plugin) != nil || checkPluginEntryPolicy(candidate.EntrySHA256) != nil {
 		return false
 	}
 	short := candidate.Plugin.Short
@@ -801,7 +806,7 @@ func ListPackages() ([]PackageReview, error) {
 		}
 		if p.CurrentDigest == p.Digest {
 			p.Status = "installed"
-			if !legacyReviewRequired(p) && packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
+			if !legacyReviewRequired(p) && !executionTierApprovalRequired(p) && packageApproved(p.Plugin.Short, global.stateStore().get(p.Plugin.Short)) {
 				p.Status = "approved"
 			}
 		}
