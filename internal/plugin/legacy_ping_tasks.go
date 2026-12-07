@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -51,8 +52,8 @@ func readLegacyPingOwnersLocked() (map[uint]string, error) {
 	}
 	out := make(map[uint]string, len(encoded))
 	for k, owner := range encoded {
-		id, err := strconv.ParseUint(k, 10, 64)
-		if err != nil || id == 0 || !validShort(owner) {
+		id, err := strconv.ParseUint(k, 10, 32)
+		if err != nil || id == 0 || id > math.MaxUint32 || !validShort(owner) {
 			continue
 		}
 		out[uint(id)] = owner
