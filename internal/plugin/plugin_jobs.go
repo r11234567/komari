@@ -44,8 +44,10 @@ func newPluginJobQueue() *PluginJobQueue {
 }
 
 type pluginJobReconnect struct {
-	request *pluginjobv1.LeasePluginJobsRequest
-	until   time.Time
+	request      *pluginjobv1.LeasePluginJobsRequest
+	until        time.Time
+	cleanRefresh bool
+	timer        *time.Timer
 }
 
 type PluginJobAgent struct {
@@ -185,13 +187,14 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 		if bytes.Equal(previous.Request.StreamChallenge, req.StreamChallenge) {
 			return nil, errors.New("duplicate plugin stream challenge")
 		}
-		q.detachLocked(previous)
+		q.detachLocked(previous, false)
 	}
 	agent := &PluginJobAgent{Request: proto.CloneOf(req), Jobs: make(chan *PluginJob, 1), Closed: make(chan struct{})}
 	if versioned != nil {
 		logPluginAgentDiagnostics(req.AgentId, versioned)
 	}
 	q.agents[req.AgentId] = agent
+	q.stopReconnectTimerLocked(req.AgentId)
 	delete(q.reconnecting, req.AgentId)
 	q.notifyLocked()
 	q.dispatchNextLocked(agent, time.Now())
@@ -201,7 +204,7 @@ func (q *PluginJobQueue) Attach(req *pluginjobv1.LeasePluginJobsRequest) (*Plugi
 func (q *PluginJobQueue) Detach(agent *PluginJobAgent) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.detachWithReconnectLocked(agent)
+	q.detachWithReconnectLocked(agent, false)
 }
 
 // RefreshIdle ends an idle stream without racing queued work.
@@ -211,34 +214,84 @@ func (q *PluginJobQueue) RefreshIdle(agent *PluginJobAgent) bool {
 	if agent.active != nil {
 		return false
 	}
-	q.detachWithReconnectLocked(agent)
+	q.detachWithReconnectLocked(agent, true)
 	return true
 }
 
-func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent) {
-	if q.agents[agent.Request.AgentId] == agent {
+// RefreshAfterJob finishes the current job slot and ends the stream for a
+// scheduled refresh while keeping UI target readiness across the brief gap.
+func (q *PluginJobQueue) RefreshAfterJob(agent *PluginJobAgent, job *PluginJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.agents[agent.Request.AgentId] != agent || agent.active != job || job.done == nil {
+		return false
+	}
+	agent.active = nil
+	q.detachWithReconnectLocked(agent, true)
+	return true
+}
+
+func (q *PluginJobQueue) stopReconnectTimerLocked(node string) {
+	if reconnect, ok := q.reconnecting[node]; ok && reconnect.timer != nil {
+		reconnect.timer.Stop()
+	}
+}
+
+func (q *PluginJobQueue) expireReconnect(agentID string, until time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	reconnect, ok := q.reconnecting[agentID]
+	if !ok || !reconnect.until.Equal(until) {
+		return
+	}
+	delete(q.reconnecting, agentID)
+	q.notifyLocked()
+}
+
+func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent, cleanRefresh bool) {
+	node := agent.Request.AgentId
+	if q.agents[node] == agent {
 		now := time.Now()
 		q.pruneReconnectLocked(now)
+		q.stopReconnectTimerLocked(node)
+		notify := !cleanRefresh
 		if len(q.reconnecting) < maxPluginJobReconnectAgents {
-			q.reconnecting[agent.Request.AgentId] = pluginJobReconnect{
-				request: agent.Request, until: now.Add(pluginJobReconnectGrace),
+			until := now.Add(pluginJobReconnectGrace)
+			var timer *time.Timer
+			if cleanRefresh {
+				timer = time.AfterFunc(pluginJobReconnectGrace, func() {
+					q.expireReconnect(node, until)
+				})
 			}
+			q.reconnecting[node] = pluginJobReconnect{
+				request:      agent.Request,
+				until:        until,
+				cleanRefresh: cleanRefresh,
+				timer:        timer,
+			}
+		} else {
+			notify = true
 		}
-		q.detachLocked(agent)
+		q.detachLocked(agent, notify)
 	}
 }
 
 func (q *PluginJobQueue) pruneReconnectLocked(now time.Time) {
 	for node, reconnect := range q.reconnecting {
 		if !now.Before(reconnect.until) {
+			if reconnect.timer != nil {
+				reconnect.timer.Stop()
+			}
 			delete(q.reconnecting, node)
 		}
 	}
 }
 
-func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent) {
+func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent, notify bool) {
 	delete(q.agents, agent.Request.AgentId)
-	q.notifyLocked()
+	if notify {
+		q.notifyLocked()
+	}
 	if agent.active != nil && agent.active.done == nil {
 		q.finishLocked(agent.active, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
 	}
@@ -377,8 +430,8 @@ func (q *PluginJobQueue) LiveStatus(agentID, short, digest string, tasks []plugi
 	return pluginTaskStatuses(nil, short, digest, tasks, exports)
 }
 
-// TargetStatuses keeps a preparation reason visible during a short reconnect.
-// Only a live report can make a disconnected node appear eligible.
+// TargetStatuses keeps a preparation reason visible during a short reconnect,
+// and preserves ready state during a scheduled stream refresh grace window.
 func (q *PluginJobQueue) TargetStatuses(agentID, short, digest string, tasks []pluginjob.Task, exports []string) []*pluginjobv1.PluginJobTaskStatus {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -388,7 +441,7 @@ func (q *PluginJobQueue) TargetStatuses(agentID, short, digest string, tasks []p
 	}
 	if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
 		ready, statuses := pluginTaskStatuses(reconnect.request, short, digest, tasks, exports)
-		if !ready {
+		if !ready || reconnect.cleanRefresh {
 			return statuses
 		}
 	}
@@ -533,6 +586,22 @@ func pluginTaskStatuses(request *pluginjobv1.LeasePluginJobsRequest, short, dige
 // existing selection during a short gap, but cannot authorize a new node.
 func (q *PluginJobQueue) CanEnable(agentID, short, digest string, tasks []pluginjob.Task, exports []string) bool {
 	ready, _ := q.LiveStatus(agentID, short, digest, tasks, exports)
+	return ready
+}
+
+// CanDispatch allows TARGET_MODE_ALL_READY job dispatch to queue work during
+// a node's short reconnect grace window. Attach and ConfirmDispatch still
+// verify live capabilities on the new stream before sending any lease.
+func (q *PluginJobQueue) CanDispatch(agentID, short, digest string, tasks []pluginjob.Task, exports []string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var request *pluginjobv1.LeasePluginJobsRequest
+	if agent := q.agents[agentID]; agent != nil {
+		request = agent.Request
+	} else if reconnect := q.reconnecting[agentID]; time.Now().Before(reconnect.until) {
+		request = reconnect.request
+	}
+	ready, _ := pluginTaskStatuses(request, short, digest, tasks, exports)
 	return ready
 }
 

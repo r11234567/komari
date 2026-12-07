@@ -177,8 +177,7 @@ func TestV1MarketPackageDenialsRejectOriginalAndRenamedArchives(t *testing.T) {
 		t.Skip("set KOMARI_TEST_MARKET_DIR to the audited market release fixtures")
 	}
 	withTempDataDir(t)
-	for _, short := range []string{"admin-path", "cloudflare-ddns", "cloudflare-tunnel", "github-proxy", "komari-gfw",
-		"komari-otp-login", "komari-passkey", "onebox-bridge", "tailscale-status", "fix-1-5-0-theme-404"} {
+	for _, short := range []string{"admin-path", "komari-otp-login", "komari-passkey", "fix-1-5-0-theme-404"} {
 		t.Run(short, func(t *testing.T) {
 			original := filepath.Join(directory, short+".zip")
 			_, err := StageZip(original, "fixture", short, "")

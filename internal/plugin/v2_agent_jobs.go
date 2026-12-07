@@ -71,7 +71,7 @@ func (q *PluginJobQueue) createV2Job(inst *Instance, input map[string]any) (any,
 	}
 	targetMode := PluginJobTargetMode(inst.info.Short, digest)
 	if targetMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
-		if !PluginJobs.CanEnable(target, inst.info.Short, digest, tasks, PluginJobExports(digest)) {
+		if !PluginJobs.CanDispatch(target, inst.info.Short, digest, tasks, PluginJobExports(digest)) {
 			return nil, errors.New("Agent is outside the plugin target selection")
 		}
 	} else if !slices.Contains(selected, target) {

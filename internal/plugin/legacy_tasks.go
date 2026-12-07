@@ -223,7 +223,7 @@ func legacySubmitTask(_ context.Context, inst *Instance, req *rpc.JsonRpcRequest
 			return nil, rpc.MakeError(rpc.InvalidParams, "invalid Agent target", nil)
 		}
 		if targetMode == pluginjobv1.TargetMode_TARGET_MODE_ALL_READY {
-			if PluginJobs.CanEnable(node, inst.info.Short, digest, approvedTasks, exports) {
+			if PluginJobs.CanDispatch(node, inst.info.Short, digest, approvedTasks, exports) {
 				allowed = append(allowed, node)
 			} else {
 				denied = append(denied, node)

@@ -53,7 +53,7 @@ func (s *pluginJobService) LeasePluginJobs(ctx context.Context, req *connect.Req
 	sequential := req.Header().Get("Komari-Plugin-Lease-Mode") == "sequential-v1"
 	// Refresh the local grant snapshot at a job boundary, without truncating
 	// a running task. Older Agents use a fresh stream for each lease.
-	refreshAt := time.Now().Add(time.Minute)
+	refreshAt := time.Now().Add(15 * time.Minute)
 	refresh := time.NewTimer(time.Until(refreshAt))
 	defer refresh.Stop()
 	for {
@@ -72,9 +72,15 @@ func (s *pluginJobService) LeasePluginJobs(ctx context.Context, req *connect.Req
 			}
 		case job := <-agent.Jobs:
 			reusable, err := sendPluginLease(ctx, agent, job, stream, heartbeat.C, heartbeatFrame)
-			if err != nil || !sequential || !reusable || !time.Now().Before(refreshAt) ||
-				!plugin.PluginJobs.Advance(agent, job) {
+			if err != nil || !sequential || !reusable {
 				return err
+			}
+			if !time.Now().Before(refreshAt) {
+				plugin.PluginJobs.RefreshAfterJob(agent, job)
+				return nil
+			}
+			if !plugin.PluginJobs.Advance(agent, job) {
+				return nil
 			}
 		}
 	}
