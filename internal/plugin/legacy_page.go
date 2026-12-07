@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,11 +35,50 @@ const (
 )
 
 type LegacyPageHTTPRequest struct {
-	Method      string  `json:"method"`
-	Target      string  `json:"target"`
-	Body        *string `json:"body"`
-	BodyBase64  *string `json:"bodyBase64"`
-	ContentType string  `json:"contentType"`
+	Method      string            `json:"method"`
+	Target      string            `json:"target"`
+	Body        *string           `json:"body"`
+	BodyBase64  *string           `json:"bodyBase64"`
+	ContentType string            `json:"contentType"`
+	Headers     map[string]string `json:"headers,omitempty"`
+}
+
+var legacyConfigIframeSrcPattern = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"(/api/admin/plugin/[^"<>?#]+)"|'(/api/admin/plugin/[^'<>?#]+)')`)
+
+func parseConfigTextboxAdminPageFile(short string, rawName any) (string, bool) {
+	prefix := "/api/admin/plugin/" + short + "/"
+	extract := func(text string) (string, bool) {
+		matches := legacyConfigIframeSrcPattern.FindStringSubmatch(strings.TrimSpace(text))
+		if len(matches) == 0 {
+			return "", false
+		}
+		src := matches[1]
+		if src == "" {
+			src = matches[2]
+		}
+		if !strings.HasPrefix(src, prefix) {
+			return "", false
+		}
+		rel := strings.TrimPrefix(src, prefix)
+		cleaned := path.Clean("/" + rel)
+		if cleaned == "/" || strings.HasPrefix(cleaned, "/..") || strings.Contains(rel, "..") {
+			return "", false
+		}
+		return strings.TrimPrefix(cleaned, "/"), true
+	}
+	switch v := rawName.(type) {
+	case string:
+		return extract(v)
+	case map[string]any:
+		for _, val := range v {
+			if s, ok := val.(string); ok {
+				if file, matched := extract(s); matched {
+					return file, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func legacyPageInstance(short, file string) *Instance {
@@ -51,7 +91,23 @@ func legacyPageInstance(short, file string) *Instance {
 			return inst
 		}
 	}
+	if items, ok := inst.info.Configuration.Data.([]any); ok {
+		for _, raw := range items {
+			item, ok := raw.(map[string]any)
+			if !ok || !strings.EqualFold(strings.TrimSpace(asString(item["type"])), "textbox") {
+				continue
+			}
+			if declaredFile, ok := parseConfigTextboxAdminPageFile(short, item["name"]); ok && declaredFile == file {
+				return inst
+			}
+		}
+	}
 	return nil
+}
+
+func asString(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 // LegacyAdminPageSession issues a token for a single rendering of a declared
@@ -67,7 +123,7 @@ func LegacyAdminPageSession(short, file, session string) (uint64, string, []stri
 	routes := make([]string, 0, len(inst.handlers))
 	for key := range inst.handlers {
 		_, route, _ := strings.Cut(key, " ")
-		if bridgeRoutePattern(route) {
+		if bridgeRoutePatternForPlugin(short, route) {
 			routes = append(routes, key)
 		}
 	}
@@ -131,13 +187,26 @@ func CallLegacyAdminPage(c *gin.Context, short, file, session string, generation
 }
 
 func bridgeRoutePath(target string) bool {
-	return strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") &&
+	return bridgeRoutePathForPlugin("", target)
+}
+
+func bridgeRoutePathForPlugin(short, target string) bool {
+	if !(strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") &&
 		!strings.ContainsAny(target, "\\:*%?#") && path.Clean(target) == target &&
-		utf8.ValidString(target) && strings.IndexFunc(target, unicode.IsControl) == -1 &&
-		!protectedWorkspacePath(target)
+		utf8.ValidString(target) && strings.IndexFunc(target, unicode.IsControl) == -1) {
+		return false
+	}
+	if short != "" && isScopedAdminPluginRoute(short, target) {
+		return true
+	}
+	return !protectedWorkspacePath(target)
 }
 
 func bridgeRoutePattern(pattern string) bool {
+	return bridgeRoutePatternForPlugin("", pattern)
+}
+
+func bridgeRoutePatternForPlugin(short, pattern string) bool {
 	parts := strings.Split(pattern, "/")
 	for i, part := range parts {
 		if strings.HasPrefix(part, ":") && len(part) > 1 && !strings.ContainsAny(part[1:], ":*") {
@@ -146,7 +215,26 @@ func bridgeRoutePattern(pattern string) bool {
 			parts[i] = "parameter"
 		}
 	}
-	return bridgeRoutePath(strings.Join(parts, "/"))
+	return bridgeRoutePathForPlugin(short, strings.Join(parts, "/"))
+}
+
+func isSafeLegacyBridgeRequestHeader(name string) bool {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if !strings.HasPrefix(key, "x-") || len(key) <= 2 || len(key) > 64 {
+		return false
+	}
+	for i := 2; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	if strings.HasPrefix(key, "x-forwarded-") || key == "x-real-ip" ||
+		strings.HasPrefix(key, "x-original-") || isReservedKomariHeader(key) ||
+		strings.HasPrefix(key, "x-auth-") {
+		return false
+	}
+	return true
 }
 
 func matchLegacyPageRoute(pattern, target string) (gin.Params, bool) {
@@ -226,11 +314,11 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 	}
 	parsed, parseErr := url.ParseRequestURI(input.Target)
 	if parseErr != nil || parsed.Host != "" || parsed.Scheme != "" ||
-		strings.Contains(strings.ToLower(parsed.EscapedPath()), "%2f") || !bridgeRoutePath(parsed.Path) {
+		strings.Contains(strings.ToLower(parsed.EscapedPath()), "%2f") || !bridgeRoutePathForPlugin(short, parsed.Path) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	key, params, owned := matchInstanceRoute(inst, input.Method, parsed.Path)
+	key, params, owned := matchInstanceRouteForPlugin(short, inst, input.Method, parsed.Path)
 	if !owned {
 		c.Status(http.StatusForbidden)
 		return
@@ -272,6 +360,17 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 			return
 		}
 		headers.Set("Content-Type", contentType)
+	}
+	if len(input.Headers) > 16 {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	for rawKey, rawVal := range input.Headers {
+		if !isSafeLegacyBridgeRequestHeader(rawKey) || len(rawVal) > 256 || strings.ContainsAny(rawVal, "\r\n\x00") {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		headers.Set(rawKey, rawVal)
 	}
 	response := &legacyPageResponse{header: make(http.Header), status: http.StatusOK}
 	request, _ := gin.CreateTestContext(response)

@@ -35,9 +35,36 @@ var legacyOperations = map[string]legacyOperation{
 	"admin:sendNotification": func(ctx context.Context, inst *Instance, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 		return nil, inst.legacyNotifications.send(ctx, req, inst.legacyMonitoringAllowed)
 	},
-	"admin:exec":                    legacySubmitTask,
-	"admin:getTaskById":             legacyGetTaskResults,
-	"admin:getTaskResultsByTaskId":  legacyGetTaskResults,
+	"admin:exec":                   legacySubmitTask,
+	"admin:getTaskById":            legacyGetTaskResults,
+	"admin:getTaskResultsByTaskId": legacyGetTaskResults,
+	"admin:getSpecificTaskResult":  legacyGetSpecificTaskResult,
+	"admin:getSettings": func(ctx context.Context, inst *Instance, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+		if !inst.legacyMonitoringAllowed() {
+			return nil, rpc.MakeError(rpc.PermissionDenied, "site settings unavailable", nil)
+		}
+		values, err := config.GetMany(map[string]any{
+			config.NotificationEnabledKey:  nil,
+			config.NotificationMethodKey:   nil,
+			config.NotificationTemplateKey: nil,
+			config.SitenameKey:             nil,
+			config.DescriptionKey:          nil,
+			config.PrivateSiteKey:          nil,
+		})
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "failed to load safe site settings", nil)
+		}
+		out := make(map[string]any, len(values)+1)
+		for k, v := range values {
+			out[k] = v
+		}
+		out["metric_table_prefix"] = "metric_"
+		return out, nil
+	},
+	"admin:getAllPingTasks":         legacyGetAllPingTasks,
+	"admin:addPingTask":             legacyAddPingTask,
+	"admin:editPingTask":            legacyEditPingTask,
+	"admin:deletePingTask":          legacyDeletePingTask,
 	"common:getPublicInfo":          legacyGuestRead("common:getPublicInfo", false),
 	"common:getVersion":             legacyGuestRead("common:getVersion", false),
 	"public:getPublicSettings":      legacyGuestRead("public:getPublicSettings", false),

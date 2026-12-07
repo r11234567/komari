@@ -338,7 +338,8 @@ func normalizeRPCValue(value any) (any, error) {
 // the manager lock itself. The critical section is short and never waits on
 // the event loop, so no lock cycle is possible.
 func (m *Manager) registerRoute(inst *Instance, method, path string, handler pluginRouteCallback) (err error) {
-	if protectedWorkspacePath(path) || normalizeBoundaryPath(path) == "/api" {
+	scopedAdmin := isScopedAdminPluginRoute(inst.info.Short, path)
+	if (!scopedAdmin && protectedWorkspacePath(path)) || normalizeBoundaryPath(path) == "/api" {
 		return fmt.Errorf("plugin route path %q is reserved for core application controls", path)
 	}
 	key := method + " " + path
@@ -359,7 +360,7 @@ func (m *Manager) registerRoute(inst *Instance, method, path string, handler plu
 	}
 	inst.handlers[key] = handler
 	inst.mu.Unlock()
-	if slotExists || m.engine == nil || isPublicPluginRoute(method, path) {
+	if slotExists || m.engine == nil || isPublicPluginRoute(method, path) || scopedAdmin {
 		return nil
 	}
 	defer func() {

@@ -51,6 +51,10 @@ func ServePublicRoute(c *gin.Context) bool {
 }
 
 func matchInstanceRoute(inst *Instance, method, target string) (string, gin.Params, bool) {
+	return matchInstanceRouteForPlugin("", inst, method, target)
+}
+
+func matchInstanceRouteForPlugin(short string, inst *Instance, method, target string) (string, gin.Params, bool) {
 	key := method + " " + target
 	inst.mu.RLock()
 	defer inst.mu.RUnlock()
@@ -61,7 +65,11 @@ func matchInstanceRoute(inst *Instance, method, target string) (string, gin.Para
 	var params gin.Params
 	for candidate := range inst.handlers {
 		verb, pattern, _ := strings.Cut(candidate, " ")
-		if verb != method || !bridgeRoutePattern(pattern) {
+		allowedPattern := bridgeRoutePattern(pattern)
+		if short != "" {
+			allowedPattern = bridgeRoutePatternForPlugin(short, pattern)
+		}
+		if verb != method || !allowedPattern {
 			continue
 		}
 		if match, ok := matchLegacyPageRoute(pattern, target); ok && (bestPattern == "" || legacyRouteMoreSpecific(pattern, bestPattern)) {

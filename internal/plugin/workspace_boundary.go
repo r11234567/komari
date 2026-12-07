@@ -38,7 +38,45 @@ func isSensitivePluginHeader(name string, values []string, allowForeignAuth bool
 	}
 	return strings.HasPrefix(lower, "x-2fa-") ||
 		strings.HasPrefix(lower, "x-two-factor-") ||
-		strings.HasPrefix(lower, "x-komari-")
+		isReservedKomariHeader(lower)
+}
+
+func isReservedKomariHeader(lower string) bool {
+	if !strings.HasPrefix(lower, "x-komari-") {
+		return false
+	}
+	switch lower {
+	case "x-komari-step-up", "x-komari-principal", "x-komari-signature",
+		"x-komari-timestamp", "x-komari-nonce", "x-komari-body-mode",
+		"x-komari-session":
+		return true
+	}
+	for _, prefix := range []string{
+		"x-komari-workspace-",
+		"x-komari-credential-",
+		"x-komari-agent-",
+		"x-komari-remote-",
+		"x-komari-terminal-",
+		"x-komari-transfer-",
+		"x-komari-upload-",
+		"x-komari-plugin-",
+		"x-komari-session-",
+		"x-komari-file-",
+		"x-komari-rescue-",
+		"x-komari-ssh-",
+		"x-komari-storage-",
+		"x-komari-auth",
+		"x-komari-token",
+		"x-komari-api-key",
+		"x-komari-secret",
+		"x-komari-csrf",
+		"x-komari-2fa",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizedPluginHeaders removes session cookies, DPoP/step-up/workspace
@@ -180,4 +218,17 @@ func protectedWorkspacePath(p string) bool {
 // boundary for all plugins.
 func pluginAllowedOnPath(p, _ string) bool {
 	return !protectedWorkspacePath(p)
+}
+
+// isScopedAdminPluginRoute returns true only for routes strictly inside a
+// plugin's own /api/admin/plugins/<short>/* namespace. These routes are never
+// mounted on the unauthenticated public router and are reachable only via
+// authenticated admin page bridges.
+func isScopedAdminPluginRoute(short, rawPath string) bool {
+	if !validShort(short) {
+		return false
+	}
+	p := normalizeBoundaryPath(rawPath)
+	prefix := "/api/admin/plugins/" + short + "/"
+	return strings.HasPrefix(p, prefix) && len(p) > len(prefix)
 }

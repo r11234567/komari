@@ -67,6 +67,23 @@
     }
   }
 
+  function collectSafeHeaders(src) {
+    const out = {};
+    let count = 0;
+    if (!src) return undefined;
+    src.forEach((value, key) => {
+      const lower = String(key).trim().toLowerCase();
+      if (!/^x-[a-z0-9-]{1,62}$/.test(lower)) return;
+      if (lower.startsWith("x-forwarded-") || lower === "x-real-ip" ||
+          lower.startsWith("x-original-") || lower.startsWith("x-komari-session") ||
+          lower.startsWith("x-auth-")) return;
+      if (count >= 16) return;
+      out[lower] = String(value).slice(0, 256);
+      count += 1;
+    });
+    return count > 0 ? out : undefined;
+  }
+
   window.fetch = async (url, init) => {
     const method = String(init?.method ?? (url instanceof Request ? url.method : "GET")).toUpperCase();
     const parsed = new URL(url instanceof Request ? url.url : url, location.href);
@@ -76,11 +93,13 @@
     if (!rpc && !http) return originalFetch(url, init);
     const request = new Request(url instanceof Request ? url : parsed, init);
     const encoded = await encodeBody(request, rpc ? 120_000 : 80 * 1024);
+    const safeHeaders = !rpc ? collectSafeHeaders(request.headers) : undefined;
     const operation = !rpc ? { http: {
       method,
       target: parsed.pathname + parsed.search,
       contentType: request.headers.get("Content-Type") || "",
       bodyBase64: encoded,
+      ...(safeHeaders ? { headers: safeHeaders } : {}),
     } } : { body: new TextDecoder().decode(Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0))) };
     return new Promise((resolve, reject) => {
       const id = ++nextId;
