@@ -35,25 +35,28 @@ const maxPackageStoreBytes int64 = 512 << 20
 const maxStoredPackages = 64
 
 type PackageReview struct {
-	Plugin           models.Plugin      `json:"plugin"`
-	Digest           string             `json:"digest"`
-	EntrySHA256      string             `json:"entry_sha256,omitempty"`
-	LegacyAgentTasks []string           `json:"legacy_agent_tasks"`
-	Source           string             `json:"source"`
-	PermissionsHash  string             `json:"permissions_hash"`
-	CreatedAt        time.Time          `json:"created_at"`
-	ApprovedAt       *time.Time         `json:"approved_at,omitempty"`
-	ApprovedBy       string             `json:"approved_by,omitempty"`
-	Revoked          bool               `json:"revoked"`
-	Status           string             `json:"status"`
-	CurrentDigest    string             `json:"current_digest"`
-	RequiresApproval bool               `json:"requires_approval"`
-	Activation       *PackageActivation `json:"-"`
+	Plugin                   models.Plugin      `json:"plugin"`
+	Digest                   string             `json:"digest"`
+	EntrySHA256              string             `json:"entry_sha256,omitempty"`
+	LegacyAgentTasks         []string           `json:"legacy_agent_tasks"`
+	RecommendedExecutionTier uint32             `json:"recommended_execution_tier,omitempty"`
+	ApprovedExecutionTier    uint32             `json:"approved_execution_tier,omitempty"`
+	Source                   string             `json:"source"`
+	PermissionsHash          string             `json:"permissions_hash"`
+	CreatedAt                time.Time          `json:"created_at"`
+	ApprovedAt               *time.Time         `json:"approved_at,omitempty"`
+	ApprovedBy               string             `json:"approved_by,omitempty"`
+	Revoked                  bool               `json:"revoked"`
+	Status                   string             `json:"status"`
+	CurrentDigest            string             `json:"current_digest"`
+	RequiresApproval         bool               `json:"requires_approval"`
+	Activation               *PackageActivation `json:"-"`
 }
 
 type PackageActivation struct {
-	Enable     bool
-	DataAccess *LegacyDataAccess
+	Enable        bool
+	DataAccess    *LegacyDataAccess
+	ExecutionTier uint32
 }
 
 func (p PackageReview) Targets() []string {
@@ -62,6 +65,9 @@ func (p PackageReview) Targets() []string {
 		targets = append(targets, strconv.FormatBool(p.Activation.Enable))
 		if p.Activation.DataAccess != nil {
 			targets = append(targets, p.Activation.DataAccess.Targets(p.Plugin.Short, p.Digest)[2:]...)
+		}
+		if p.Activation.ExecutionTier != 0 {
+			targets = append(targets, strconv.FormatUint(uint64(p.Activation.ExecutionTier), 10))
 		}
 	}
 	return targets
@@ -86,7 +92,9 @@ func (p *PackageReview) inspectEntry(dir string) error {
 	}
 	p.EntrySHA256 = scriptSHA256(source)
 	if p.Plugin.APIVersion < 2 {
-		p.LegacyAgentTasks = reviewedLegacyTasks(dir, p.Plugin.Entry, source)
+		p.LegacyAgentTasks, p.RecommendedExecutionTier = reviewedLegacyExec(dir, p.Plugin.Entry, source)
+	} else {
+		p.RecommendedExecutionTier = manifestExecutionTier(p.Plugin.AgentTasks)
 	}
 	return nil
 }
@@ -550,6 +558,14 @@ func canReusePackageApproval(candidate PackageReview) bool {
 	if err != nil || approved.Revoked || approved.ApprovedAt == nil || approved.Plugin.Short != short {
 		return false
 	}
+	if candidate.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
+		candidate.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
+		approved.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
+		manifestExecutionTier(candidate.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+		manifestExecutionTier(approved.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+		candidate.RecommendedExecutionTier > approved.ApprovedExecutionTier {
+		return false
+	}
 	if legacyReviewRequired(approved) || legacyReviewRequired(candidate) ||
 		!slices.Equal(approved.LegacyAgentTasks, candidate.LegacyAgentTasks) {
 		return false
@@ -580,6 +596,13 @@ func canReusePackageApproval(candidate PackageReview) bool {
 // lines. A release may move, but its catalog and its capabilities must match.
 // An upload label is not an identity for extending a package grant.
 func samePackageScope(old, next PackageReview) bool {
+	if old.ApprovedExecutionTier == ExecutionTierHostUnsandboxed ||
+		next.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
+		manifestExecutionTier(old.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+		manifestExecutionTier(next.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed ||
+		next.RecommendedExecutionTier > old.ApprovedExecutionTier {
+		return false
+	}
 	source := packageCatalog(old.Source)
 	return source != "" && source == packageCatalog(next.Source) &&
 		old.Plugin.APIVersion == next.Plugin.APIVersion &&
@@ -808,7 +831,20 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	p.RequiresApproval = action == "activate" && !canReusePackageApproval(p)
 	p.Activation = activation
 	if activation != nil {
+		if activation.ExecutionTier > ExecutionTierHostUnsandboxed {
+			return errors.New("invalid plugin execution tier")
+		}
+		if p.Plugin.APIVersion >= 2 && activation.ExecutionTier != 0 && activation.ExecutionTier != p.RecommendedExecutionTier {
+			return errors.New("v2 plugin execution tier is fixed by manifest agentTasks")
+		}
 		if activation.Enable && !old.Enabled {
+			p.RequiresApproval = true
+		}
+		if activation.ExecutionTier != 0 &&
+			(activation.ExecutionTier != p.RecommendedExecutionTier || activation.ExecutionTier != p.ApprovedExecutionTier) {
+			p.RequiresApproval = true
+		}
+		if activation.ExecutionTier == ExecutionTierHostUnsandboxed {
 			p.RequiresApproval = true
 		}
 		if access := activation.DataAccess; access != nil {
@@ -818,6 +854,10 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 			}
 			p.RequiresApproval = true
 		}
+	}
+	if p.RecommendedExecutionTier == ExecutionTierHostUnsandboxed ||
+		manifestExecutionTier(p.Plugin.AgentTasks) == ExecutionTierHostUnsandboxed {
+		p.RequiresApproval = true
 	}
 	if e = verify(p); e != nil {
 		return e
@@ -869,6 +909,15 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	p.ApprovedAt = &now
 	p.ApprovedBy = actor
 	p.Revoked = false
+	approvedTier := p.RecommendedExecutionTier
+	if p.Plugin.APIVersion < 2 {
+		if activation != nil && activation.ExecutionTier != 0 {
+			approvedTier = activation.ExecutionTier
+		} else if reuseGrants && previousErr == nil && prev.ApprovedExecutionTier != 0 && prev.ApprovedExecutionTier != ExecutionTierHostUnsandboxed {
+			approvedTier = prev.ApprovedExecutionTier
+		}
+	}
+	p.ApprovedExecutionTier = approvedTier
 	if e = savePackage(p); e != nil {
 		return e
 	}
@@ -876,7 +925,10 @@ func decidePackage(short, digest, current, action, actor string, activation *Pac
 	if activation != nil {
 		enabled = activation.Enable
 	}
-	return activatePrepared(p, prepared, old, enabled, reuseGrants)
+	tierChanged := previousErr == nil && prev.ApprovedExecutionTier != 0 && approvedTier != prev.ApprovedExecutionTier
+	reuseTargetGrants := reuseGrants && !tierChanged && approvedTier != ExecutionTierHostUnsandboxed
+	preserveLegacyData := reuseGrants || (previousErr == nil && prev.Digest == digest && !p.Revoked && packageApproved(short, old))
+	return activatePrepared(p, prepared, old, enabled, reuseTargetGrants, preserveLegacyData)
 }
 
 type packageJournal struct {
@@ -886,7 +938,7 @@ type packageJournal struct {
 }
 
 func journalPath(short string) string { return filepath.Join(packageDir(), "journal-"+short+".json") }
-func activatePrepared(review PackageReview, prepared string, old PluginState, enabled, reuseGrants bool) error {
+func activatePrepared(review PackageReview, prepared string, old PluginState, enabled, reuseTargetGrants, preserveLegacyData bool) error {
 	short, digest := review.Plugin.Short, review.Digest
 	active := filepath.Join(datadir.Resolve(DataDir), short)
 	backup, e := os.MkdirTemp(datadir.Resolve(DataDir), ".rollback-")
@@ -951,8 +1003,10 @@ func activatePrepared(review PackageReview, prepared string, old PluginState, en
 	if old.ApprovedPackageDigest != "" {
 		st.LegacyDataAccess = st.LegacyDataAccess.cleared()
 	}
-	if reuseGrants {
+	if preserveLegacyData {
 		st.LegacyDataAccess = old.LegacyDataAccess
+	}
+	if reuseTargetGrants {
 		if old.PluginJobPackageDigest == old.ApprovedPackageDigest && supportsPluginJobs(short, digest) {
 			// Retain the panel's selection. Lease dispatch still checks the
 			// new package against the live Agent capabilities and local grants.

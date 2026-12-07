@@ -236,11 +236,16 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, errors.New("could not list Agents"))
 	}
-	response := &pluginjobv1.GetPluginJobTargetsResponse{PackageSha256: digest, Revision: revision}
+	response := &pluginjobv1.GetPluginJobTargetsResponse{
+		PackageSha256: digest,
+		Revision:      revision,
+		ExecutionTier: plugin.PluginExecutionTier(short, digest),
+	}
 	tasks := plugin.PluginJobTasks(short, digest)
 	exports := plugin.PluginJobExports(digest)
 	seen := make(map[string]bool, len(selected))
 	for _, node := range nodes {
+		egressApproved, supportsSandboxExec, supportsHostExec := plugin.PluginJobs.CapabilityFlags(node.UUID)
 		target := &pluginjobv1.PluginJobTarget{
 			AgentId:                 node.UUID,
 			Name:                    node.Name,
@@ -248,6 +253,9 @@ func pluginJobTargetsSnapshot(short string) (*pluginjobv1.GetPluginJobTargetsRes
 			SandboxDiagnostic:       plugin.PluginJobs.SandboxDiagnostic(node.UUID),
 			SandboxDiagnosticDetail: plugin.PluginJobs.SandboxDiagnosticDetail(node.UUID),
 			SupportsPreparePlugin:   plugin.PluginJobs.SupportsPreparePlugin(node.UUID),
+			SandboxEgressApproved:   egressApproved,
+			SupportsSandboxExec:     supportsSandboxExec,
+			SupportsHostExec:        supportsHostExec,
 		}
 		statuses := plugin.PluginJobs.TargetStatuses(node.UUID, short, digest, tasks, exports)
 		if isNonLinuxClientOS(node.OS) {

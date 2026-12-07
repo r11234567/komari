@@ -388,4 +388,12 @@ func TestPluginPackageReviewPopulatesAgentFieldsAndSplitOrigin(t *testing.T) {
 	require.Len(t, response.Msg.Packages, 1)
 	require.True(t, response.Msg.Packages[0].Plugin.RequiresSplitPublicOrigin)
 	require.Equal(t, []string{"allowRoutes", "allowHooks", "allowHTMLInject"}, response.Msg.Packages[0].Plugin.SplitOriginCapabilities)
+
+	roProto := pluginInfoToProto(pluginapp.Info{
+		Plugin:               models.Plugin{Short: "ro-plugin", Permissions: models.PluginPermissions{AllowRoutes: true}},
+		RouteScopeChecked:    true,
+		HasSplitOriginRoutes: false,
+	})
+	require.False(t, roProto.RequiresSplitPublicOrigin)
+	require.Empty(t, roProto.SplitOriginCapabilities)
 }

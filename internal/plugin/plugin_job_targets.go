@@ -39,10 +39,29 @@ func PluginJobTasks(short, digest string) []pluginjob.Task {
 		if !review.Plugin.Permissions.AllowSystemRPC || legacyReviewRequired(review) {
 			return nil
 		}
-		names = review.LegacyAgentTasks
+		names = append([]string(nil), review.LegacyAgentTasks...)
+		if genericKey, ok := executionTierGenericTask(review.ApprovedExecutionTier); ok {
+			if !slices.Contains(names, genericKey.Name) {
+				names = append(names, genericKey.Name)
+			}
+		}
 	}
 	tasks, _ := manifestPluginTasks(names)
 	return tasks
+}
+
+func PluginExecutionTier(short, digest string) uint32 {
+	review, err := readPackage(digest)
+	if err != nil || review.Revoked || review.ApprovedAt == nil || review.Plugin.Short != short {
+		return 0
+	}
+	if review.ApprovedExecutionTier != 0 {
+		return review.ApprovedExecutionTier
+	}
+	if review.Plugin.APIVersion >= 2 {
+		return manifestExecutionTier(review.Plugin.AgentTasks)
+	}
+	return 0
 }
 
 func PluginJobTargets(short string) (digest string, targets []string, revision uint64, err error) {

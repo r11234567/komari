@@ -53,7 +53,19 @@ func (s *pluginService) ListPluginPackages(ctx context.Context, _ *connect.Reque
 			AgentExports: row.Plugin.AgentExports,
 			Permissions:  row.Plugin.Permissions,
 		}
-		item := &pluginv1.PluginPackage{Plugin: pluginInfoToProto(pluginapp.Info{Plugin: summary, LegacyAgentTasks: row.LegacyAgentTasks}), Digest: row.Digest, Source: row.Source, PermissionsHash: row.PermissionsHash, CreatedAtUnix: row.CreatedAt.Unix(), ApprovedBy: row.ApprovedBy, Revoked: row.Revoked, Status: row.Status, CurrentDigest: row.CurrentDigest}
+		item := &pluginv1.PluginPackage{
+			Plugin:                   pluginInfoToProto(pluginapp.Info{Plugin: summary, LegacyAgentTasks: row.LegacyAgentTasks}),
+			Digest:                   row.Digest,
+			Source:                   row.Source,
+			PermissionsHash:          row.PermissionsHash,
+			CreatedAtUnix:            row.CreatedAt.Unix(),
+			ApprovedBy:               row.ApprovedBy,
+			Revoked:                  row.Revoked,
+			Status:                   row.Status,
+			CurrentDigest:            row.CurrentDigest,
+			RecommendedExecutionTier: pluginv1.ExecutionTier(row.RecommendedExecutionTier),
+			ApprovedExecutionTier:    pluginv1.ExecutionTier(row.ApprovedExecutionTier),
+		}
 		if row.ApprovedAt != nil {
 			item.ApprovedAtUnix = row.ApprovedAt.Unix()
 		}
@@ -125,7 +137,15 @@ func (s *pluginService) DecidePluginPackage(ctx context.Context, req *connect.Re
 	token := req.Msg.TwoFactor.GetAuthorizationToken()
 	var activation *pluginapp.PackageActivation
 	if options := req.Msg.Activation; options != nil {
-		activation = &pluginapp.PackageActivation{Enable: options.Enable}
+		activation = &pluginapp.PackageActivation{
+			Enable:        options.Enable,
+			ExecutionTier: uint32(options.ExecutionTier),
+		}
+		if options.ExecutionTier != pluginv1.ExecutionTier_EXECUTION_TIER_UNSPECIFIED &&
+			(options.ExecutionTier < pluginv1.ExecutionTier_EXECUTION_TIER_SANDBOX_OFFLINE ||
+				options.ExecutionTier > pluginv1.ExecutionTier_EXECUTION_TIER_HOST_UNSANDBOXED) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid execution tier"))
+		}
 		if access := options.LegacyDataAccess; access != nil {
 			activation.DataAccess = &pluginapp.LegacyDataAccess{
 				PrivateMonitoring: access.PrivateMonitoring, PublicAddresses: access.PublicAddresses, Revision: access.Revision,

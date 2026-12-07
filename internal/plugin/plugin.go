@@ -93,11 +93,14 @@ var ErrNotInstalled = errors.New("plugin is not installed")
 // Info describes one installed plugin for the admin surface.
 type Info struct {
 	models.Plugin
-	SupportsAgentJobs bool     `json:"supports_agent_jobs,omitempty"`
-	LegacyAgentTasks  []string `json:"legacy_agent_tasks,omitempty"`
-	Enabled           bool     `json:"enabled"`
-	Running           bool     `json:"running"`
-	LastError         string   `json:"last_error"`
+	SupportsAgentJobs    bool     `json:"supports_agent_jobs,omitempty"`
+	LegacyAgentTasks     []string `json:"legacy_agent_tasks,omitempty"`
+	ExecutionTier        uint32   `json:"execution_tier,omitempty"`
+	RouteScopeChecked    bool     `json:"-"`
+	HasSplitOriginRoutes bool     `json:"-"`
+	Enabled              bool     `json:"enabled"`
+	Running              bool     `json:"running"`
+	LastError            string   `json:"last_error"`
 }
 
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
@@ -812,22 +815,50 @@ func (m *Manager) list() []Info {
 		st := m.stateStore().get(short)
 		inst := m.instanceFor(short)
 		var legacyAgentTasks []string
+		var executionTier uint32
 		if st.ApprovedPackageDigest != "" {
 			if review, err := readPackage(st.ApprovedPackageDigest); err == nil && review.Plugin.Short == short {
 				legacyAgentTasks = append([]string(nil), review.LegacyAgentTasks...)
+				executionTier = review.ApprovedExecutionTier
+				if executionTier == 0 && review.Plugin.APIVersion >= 2 {
+					executionTier = manifestExecutionTier(review.Plugin.AgentTasks)
+				}
 			}
 		}
+		routeScopeChecked, hasSplitOriginRoutes := instanceSplitOriginRouteScope(short, inst)
 		infos = append(infos, Info{
-			Plugin:            info,
-			SupportsAgentJobs: packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
-			LegacyAgentTasks:  legacyAgentTasks,
-			Enabled:           st.Enabled,
-			Running:           inst != nil && inst.running(),
-			LastError:         st.LastError,
+			Plugin:               info,
+			SupportsAgentJobs:    packageApproved(short, st) && supportsPluginJobs(short, st.ApprovedPackageDigest),
+			LegacyAgentTasks:     legacyAgentTasks,
+			ExecutionTier:        executionTier,
+			RouteScopeChecked:    routeScopeChecked,
+			HasSplitOriginRoutes: hasSplitOriginRoutes,
+			Enabled:              st.Enabled,
+			Running:              inst != nil && inst.running(),
+			LastError:            st.LastError,
 		})
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Short < infos[j].Short })
 	return infos
+}
+
+func instanceSplitOriginRouteScope(short string, inst *Instance) (checked bool, splitOrigin bool) {
+	if inst == nil || !inst.running() {
+		return false, false
+	}
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if len(inst.statics) > 0 {
+		return true, true
+	}
+	prefix := publicPluginRoutePrefix + short + "/"
+	for key := range inst.handlers {
+		method, path, ok := strings.Cut(key, " ")
+		if !ok || !isPublicPluginRoute(method, path) || !strings.HasPrefix(path, prefix) {
+			return true, true
+		}
+	}
+	return true, false
 }
 
 // LegacyReviewRequiredPlugins reports plugins actually stopped by the V1 migration.

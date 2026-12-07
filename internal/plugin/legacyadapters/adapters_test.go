@@ -12,7 +12,7 @@ func TestSupportedPluginsAndReviewedTasks(t *testing.T) {
 		require.NotEmpty(t, adapter.TestedVersions)
 	}
 	require.Contains(t, ErrUnsupportedLegacyScript.Error(), "migrate to API v2 agentTasks")
-	require.Equal(t, []string{"cpuSteal.sample", "ipqa.readArchive", "mediaUnlock.probe"}, ReviewedTasks(
+	require.Equal(t, []string{"ipqa.readArchive", "mediaUnlock.probe", "proc.sample"}, ReviewedTasks(
 		CPUCommand+"\n -show-active=false\n__IPQA_MANIFEST_BEGIN__",
 	))
 }
@@ -20,7 +20,7 @@ func TestSupportedPluginsAndReviewedTasks(t *testing.T) {
 func TestMatchAdaptersAndRejectsUnknownScript(t *testing.T) {
 	adapter, input, ok := Match(CPUCommand)
 	require.True(t, ok)
-	require.Equal(t, "cpuSteal.sample", adapter.Task.Name)
+	require.Equal(t, "proc.sample", adapter.Task.Name)
 	require.Equal(t, ActionRun, input.Action)
 
 	recoverCmd := "RUN_DIR=\"/tmp/km-unlock-run-42\"\nif [ ! -f \"$RUN_DIR/exit\" ]; then echo \"Probe did not finish; no complete log available\"; exit 1; fi\ncode=$(cat \"$RUN_DIR/exit\"); cat \"$RUN_DIR/output.log\"; exit \"$code\""

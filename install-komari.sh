@@ -251,20 +251,132 @@ install_dependencies() {
 
     if ! command -v curl >/dev/null 2>&1; then
         if command -v apt >/dev/null 2>&1; then
-            log_info "使用 apt 安装依赖..."
+            log_info "使用 apt 安装 curl..."
             apt update
             apt install -y curl
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y curl
         elif command -v yum >/dev/null 2>&1; then
-            log_info "使用 yum 安装依赖..."
+            log_info "使用 yum 安装 curl..."
             yum install -y curl
         elif command -v apk >/dev/null 2>&1; then
-            log_info "使用 apk 安装依赖..."
-            apk add curl
+            log_info "使用 apk 安装 curl..."
+            apk add --no-cache curl
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -S --noconfirm --needed curl
+        elif command -v zypper >/dev/null 2>&1; then
+            zypper --non-interactive install curl
         else
-            log_error "未找到支持的包管理器 (apt/yum/apk)"
+            log_error "未找到支持的包管理器 (apt/dnf/yum/apk/pacman/zypper)"
             exit 1
         fi
     fi
+
+    if [ ! -x /usr/bin/bwrap ] && [ ! -x /bin/bwrap ] && ! command -v bwrap >/dev/null 2>&1; then
+        log_step "自动安装插件沙箱组件 Bubblewrap (bwrap)..."
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update && apt-get install -y --no-install-recommends bubblewrap || log_info "⚠️ bubblewrap 自动安装失败，将尝试回退内置沙箱"
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y bubblewrap || log_info "⚠️ bubblewrap 自动安装失败"
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y bubblewrap || log_info "⚠️ bubblewrap 自动安装失败"
+        elif command -v apk >/dev/null 2>&1; then
+            apk add --no-cache bubblewrap || log_info "⚠️ bubblewrap 自动安装失败"
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -S --noconfirm --needed bubblewrap || log_info "⚠️ bubblewrap 自动安装失败"
+        elif command -v zypper >/dev/null 2>&1; then
+            zypper --non-interactive install bubblewrap || log_info "⚠️ bubblewrap 自动安装失败"
+        fi
+    fi
+}
+
+ensure_bwrap_apparmor() {
+    local restrict_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    if [ -r "$restrict_file" ] && [ "$(tr -d '[:space:]' < "$restrict_file" 2>/dev/null || true)" = "1" ] &&
+       [ -d /etc/apparmor.d ] && [ -x /usr/sbin/apparmor_parser ]; then
+        if [ -f /etc/apparmor.d/bwrap ] && grep -q 'userns' /etc/apparmor.d/bwrap 2>/dev/null; then
+            if [ -f /etc/apparmor.d/komari-bwrap ] && grep -q 'komari' /etc/apparmor.d/komari-bwrap 2>/dev/null; then
+                rm -f -- /etc/apparmor.d/komari-bwrap || true
+            fi
+            if /usr/sbin/apparmor_parser -r /etc/apparmor.d/bwrap; then
+                log_success "已重载 /etc/apparmor.d/bwrap AppArmor userns 策略，允许 Bubblewrap 插件沙箱运行"
+            else
+                log_error "⚠️ 加载 /etc/apparmor.d/bwrap 失败，插件沙箱可能无法创建 user namespace"
+                return 1
+            fi
+        else
+            local profile_stage
+            profile_stage=$(mktemp /etc/apparmor.d/.komari-bwrap.XXXXXXXX) || {
+                log_error "⚠️ 创建 AppArmor 临时策略文件失败"
+                return 1
+            }
+            cat > "$profile_stage" << 'APPARMOR_EOF'
+# Managed by Komari installer
+abi <abi/4.0>,
+include <tunables/global>
+
+profile komari-bwrap /{usr/,}bin/bwrap flags=(unconfined) {
+  userns,
+}
+APPARMOR_EOF
+            chmod 644 "$profile_stage"
+            mv -fT -- "$profile_stage" /etc/apparmor.d/komari-bwrap
+            if /usr/sbin/apparmor_parser -r /etc/apparmor.d/komari-bwrap; then
+                log_success "已配置 AppArmor userns 策略，允许 Bubblewrap 插件沙箱运行"
+            else
+                log_error "⚠️ 加载 /etc/apparmor.d/komari-bwrap 失败，插件沙箱可能无法创建 user namespace"
+                return 1
+            fi
+        fi
+    fi
+}
+
+verify_plugin_sandbox() {
+    if [ -x "$BINARY_PATH" ]; then
+        log_step "验证面板插件 Worker 沙箱..."
+        if "$BINARY_PATH" plugin-sandbox-check; then
+            log_success "插件 Worker 沙箱自检通过，插件机制已就绪"
+        else
+            log_error "⚠️ 插件 Worker 沙箱自检未通过，插件功能可能受限，请参考上方报错修复"
+        fi
+    fi
+}
+
+configure_docker_sandbox() {
+    shift || true
+    local stage_dir container="" image="${KOMARI_IMAGE:-ghcr.io/r11234567/komari:latest}"
+    stage_dir=$(mktemp -d /tmp/komari-sandbox-stage.XXXXXXXX) || return 1
+    cleanup_docker_sandbox_stage() {
+        [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || true
+        rm -rf -- "$stage_dir"
+    }
+    trap cleanup_docker_sandbox_stage RETURN
+
+    if [ -x "$BINARY_PATH" ] && "$BINARY_PATH" plugin-sandbox-files "$stage_dir/bundle" 2>/dev/null; then
+        :
+    else
+        command -v docker >/dev/null 2>&1 || {
+            log_error "未找到 docker 命令，无法从镜像导出 Docker 插件沙箱配置"
+            return 1
+        }
+        log_step "从镜像 $image 导出 Docker 插件沙箱配置..."
+        container=$(docker create "$image") || {
+            log_error "创建临时容器失败：$image"
+            return 1
+        }
+        docker cp "$container:/usr/share/komari-plugin-sandbox" "$stage_dir/bundle" || {
+            log_error "镜像中未找到 /usr/share/komari-plugin-sandbox：$image"
+            return 1
+        }
+        docker rm -f "$container" >/dev/null 2>&1 || true
+        container=""
+    fi
+
+    if [ ! -f "$stage_dir/bundle/setup-docker-sandbox.sh" ]; then
+        log_error "导出目录缺少 setup-docker-sandbox.sh"
+        return 1
+    fi
+    bash "$stage_dir/bundle/setup-docker-sandbox.sh" "$@"
 }
 
 # Get download URL based on channel
@@ -353,6 +465,9 @@ install_binary() {
 
     chmod +x "$BINARY_PATH"
     log_success "Komari 二进制文件安装完成: $BINARY_PATH"
+
+    ensure_bwrap_apparmor
+    verify_plugin_sandbox
 
     if ! check_systemd; then
         ui_msgbox "安装完成" "警告：未检测到 systemd，已跳过服务创建。\n\n您可以手动运行 Komari：\n    $BINARY_PATH server -l 0.0.0.0:$LISTEN_PORT"
@@ -464,6 +579,10 @@ upgrade_komari() {
     fi
 
     chmod +x "$BINARY_PATH"
+
+    install_dependencies
+    ensure_bwrap_apparmor
+    verify_plugin_sandbox
 
     log_step "重启 Komari 服务..."
     systemctl start ${SERVICE_NAME}.service
@@ -627,5 +746,9 @@ main_menu() {
 
 # Main execution
 check_root
+if [ "${1:-}" = "--docker-sandbox" ]; then
+    configure_docker_sandbox "$@"
+    exit $?
+fi
 detect_tui
 main_menu
