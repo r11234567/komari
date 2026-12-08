@@ -20,7 +20,7 @@ jobs:
       GOMAXPROCS: '2'
       CGO_ENABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: .go-version
@@ -105,7 +105,7 @@ jobs:
       METRIC_MYSQL_DSN: root:fixture@tcp(127.0.0.1:3306)/telemetry?parseTime=true
       METRIC_MARIADB_DSN: root:fixture@tcp(127.0.0.1:3307)/telemetry?parseTime=true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: actions/setup-go@v7
