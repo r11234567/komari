@@ -33,7 +33,7 @@ jobs:
         with:
           name: komari-linux-amd64
           path: candidate
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
