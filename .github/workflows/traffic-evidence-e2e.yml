@@ -30,7 +30,7 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=4096
       KOMARI_E2E_SKIP_CSV: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -41,7 +41,7 @@ jobs:
           revision=$(cat scripts/ci/e2e/agent-revision.txt)
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: r11234567/komari-agent
           ref: ${{ steps.e2e-agent-pin.outputs.revision }}

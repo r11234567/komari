@@ -36,7 +36,7 @@ jobs:
       CGO_ENABLED: '1'
       KOMARI_E2E_SKIP_CSV: ${{ inputs.skip_csv && '1' || '0' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -48,7 +48,7 @@ jobs:
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - name: Checkout the repaired Agent at an immutable revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: r11234567/komari-agent
           ref: ${{ steps.e2e-agent-pin.outputs.revision }}
@@ -188,7 +188,7 @@ jobs:
       KOMARI_TRUSTED_PROXIES: 127.0.0.1,::1
       KOMARI_PUBLIC_ORIGIN: https://127.0.0.1:29443
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -200,7 +200,7 @@ jobs:
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - name: Checkout the repaired Agent at an immutable revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: r11234567/komari-agent
           ref: ${{ steps.e2e-agent-pin.outputs.revision }}
