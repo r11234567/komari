@@ -3,6 +3,6 @@
   "private": true,
   "packageManager": "npm@11.19.0",
   "devDependencies": {
-    "@playwright/test": "1.65.1"
+    "@playwright/test": "1.65.2"
   }
 }
