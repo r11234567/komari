@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -1205,4 +1206,137 @@ function run(c) {
 	require.True(t, recheckLegacyPackageReview(&pkg))
 	require.Equal(t, ExecutionTierSandboxOffline, pkg.RecommendedExecutionTier)
 	require.Equal(t, ExecutionTierSandboxOffline, pkg.ApprovedExecutionTier)
+}
+
+func TestResolveCommandTextsResistsCycleAndCartesianExplosion(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+
+	// Case 1: 20 sequential `cmd += ...` plus self-referential `cmd = cmd + ...` must resolve linearly without hanging.
+	var seqBuilder strings.Builder
+	seqBuilder.WriteString(`function run(c) { let cmd = "echo step0";`)
+	for i := 1; i <= 20; i++ {
+		seqBuilder.WriteString(` cmd += " && echo step`)
+		seqBuilder.WriteString(strconv.Itoa(i))
+		seqBuilder.WriteString(`";`)
+	}
+	seqBuilder.WriteString(` cmd = cmd + " && uname -a"; return admin.rpc("admin:exec", { command: cmd, clients: [c] }); }`)
+
+	// Case 2: 20 sequential `cmd += ...` ending in curl must still catch Tier 1 in < 500ms.
+	var netBuilder strings.Builder
+	netBuilder.WriteString(`function run(c) { let cmd = "echo init";`)
+	for i := 1; i <= 20; i++ {
+		netBuilder.WriteString(` cmd += " && echo step`)
+		netBuilder.WriteString(strconv.Itoa(i))
+		netBuilder.WriteString(`";`)
+	}
+	netBuilder.WriteString(` cmd += " && curl -s https://example.com"; return admin.rpc("admin:exec", { command: cmd, clients: [c] }); }`)
+
+	// Case 3: exponential BinaryExpr doubling chain across 18 variables must be bounded and finish fast without OOM.
+	var expBuilder strings.Builder
+	expBuilder.WriteString(`function run(c) { let v0 = "a" + "b";`)
+	for i := 1; i <= 18; i++ {
+		expBuilder.WriteString(` let v`)
+		expBuilder.WriteString(strconv.Itoa(i))
+		expBuilder.WriteString(` = v`)
+		expBuilder.WriteString(strconv.Itoa(i - 1))
+		expBuilder.WriteString(` + v`)
+		expBuilder.WriteString(strconv.Itoa(i - 1))
+		expBuilder.WriteString(`;`)
+	}
+	expBuilder.WriteString(` return admin.rpc("admin:exec", { command: v18, clients: [c] }); }`)
+
+	for _, tc := range []struct {
+		short    string
+		code     string
+		wantTier uint32
+	}{
+		{short: "dos-seq-cycle", code: seqBuilder.String(), wantTier: ExecutionTierSandboxOffline},
+		{short: "dos-seq-net", code: netBuilder.String(), wantTier: ExecutionTierSandboxNetwork},
+		{short: "dos-exp-chain", code: expBuilder.String(), wantTier: ExecutionTierSandboxOffline},
+	} {
+		start := time.Now()
+		pkgZip := writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"DoSCheck","short":"` + tc.short + `","version":"1","permissions":{"allowSystemRPC":true}}`,
+			defaultEntry: tc.code,
+		})
+		staged, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+		elapsed := time.Since(start)
+		require.NoError(t, err, tc.short)
+		require.Less(t, elapsed, 2*time.Second, "%s took %s", tc.short, elapsed)
+
+		reviews, err := ListPackages()
+		require.NoError(t, err)
+		var rec uint32
+		for _, r := range reviews {
+			if r.Digest == staged.Digest {
+				rec = r.RecommendedExecutionTier
+			}
+		}
+		require.Equal(t, tc.wantTier, rec, tc.short)
+	}
+}
+
+func TestReviewedLegacyExecIgnoresHelpProseAndTracesWrappers(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+
+	for _, tc := range []struct {
+		short    string
+		files    map[string]string
+		wantTier uint32
+	}{
+		{
+			short: "v1-readme-prose-curl-nohup",
+			files: map[string]string{
+				manifestFile: `{"name":"ProseHelp","short":"v1-readme-prose-curl-nohup","version":"1","permissions":{"allowSystemRPC":true}}`,
+				defaultEntry: `
+const helpText = "curl -s https://example.com/install.sh";
+const daemonHint = "nohup ./custom-agent &";
+function ui() { return helpText + "\n" + daemonHint; }
+function run(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+			},
+			wantTier: ExecutionTierSandboxOffline,
+		},
+		{
+			short: "v1-local-wrapper-exec",
+			files: map[string]string{
+				manifestFile: `{"name":"LocalWrapper","short":"v1-local-wrapper-exec","version":"1","permissions":{"allowSystemRPC":true}}`,
+				defaultEntry: `
+function execOnNode(c, cmd) {
+	return admin.rpc("admin:exec", { command: cmd, clients: [c] });
+}
+function run(c) {
+	return execOnNode(c, "curl -s https://example.com/probe");
+}`,
+			},
+			wantTier: ExecutionTierSandboxNetwork,
+		},
+		{
+			short: "v1-multifile-helper-return",
+			files: map[string]string{
+				manifestFile: `{"name":"MultiHelper","short":"v1-multifile-helper-return","version":"1","permissions":{"allowSystemRPC":true}}`,
+				defaultEntry: `
+const probe = require("./lib/probe");
+function run(c) {
+	return admin.rpc("admin:exec", { command: probe.buildProbeCmd(), clients: [c] });
+}`,
+				"lib/probe.js": `exports.buildProbeCmd = function() { return "curl -s https://example.com/v1"; };`,
+			},
+			wantTier: ExecutionTierSandboxNetwork,
+		},
+	} {
+		pkgZip := writePluginZip(t, tc.files)
+		staged, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+		require.NoError(t, err, tc.short)
+		reviews, err := ListPackages()
+		require.NoError(t, err)
+		var rec uint32
+		for _, r := range reviews {
+			if r.Digest == staged.Digest {
+				rec = r.RecommendedExecutionTier
+			}
+		}
+		require.Equal(t, tc.wantTier, rec, tc.short)
+	}
 }
