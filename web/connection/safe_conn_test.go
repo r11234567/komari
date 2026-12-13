@@ -1,6 +1,7 @@
 package connection
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -167,7 +168,7 @@ func TestSafeConnOnCloseOnce(t *testing.T) {
 	}
 }
 
-func TestSafeConnWriteControlRunsOnSendHook(t *testing.T) {
+func TestSafeConnWriteControlBypassesOnSendHook(t *testing.T) {
 	server := wsEchoServer(t)
 	defer server.Close()
 	sc := dialEcho(t, server)
@@ -175,9 +176,36 @@ func TestSafeConnWriteControlRunsOnSendHook(t *testing.T) {
 	sc.SetInterceptor(&ConnInfo{ID: sc.ID, Path: "/test"}, hook)
 
 	if err := sc.WriteControl(websocket.PingMessage, []byte("p"), time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("WriteControl dropped by hook returned error: %v", err)
+		t.Fatalf("WriteControl failed unexpectedly: %v", err)
+	}
+	if got := hook.sendCount.Load(); got != 0 {
+		t.Fatalf("OnSend count for control frame = %d, want 0", got)
+	}
+	if err := sc.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
+		t.Fatalf("WriteMessage failed unexpectedly: %v", err)
 	}
 	if got := hook.sendCount.Load(); got != 1 {
-		t.Fatalf("OnSend count = %d, want 1", got)
+		t.Fatalf("OnSend count for text frame = %d, want 1", got)
+	}
+}
+
+func TestSafeConnWriteAfterCloseFailsFast(t *testing.T) {
+	server := wsEchoServer(t)
+	defer server.Close()
+	sc := dialEcho(t, server)
+	hook := &recordingHook{}
+	sc.SetInterceptor(&ConnInfo{ID: sc.ID, Path: "/test"}, hook)
+
+	if err := sc.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	if err := sc.WriteMessage(websocket.TextMessage, []byte("after-close")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteMessage after Close = %v, want net.ErrClosed", err)
+	}
+	if err := sc.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteControl after Close = %v, want net.ErrClosed", err)
+	}
+	if got := hook.sendCount.Load(); got != 0 {
+		t.Fatalf("OnSend invoked after Close (%d times)", got)
 	}
 }

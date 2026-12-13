@@ -1125,3 +1125,84 @@ func TestAllReadyDispatchQueuesAcrossCleanRefreshReconnect(t *testing.T) {
 	require.Empty(t, downgraded.Jobs)
 	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, downgradeJob.done.GetOutcome())
 }
+
+func TestReviewedLegacyExecAvoidsProseFalsePositivesAndRecheckDowngrades(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+
+	for _, tc := range []struct {
+		short    string
+		code     string
+		wantTier uint32
+	}{
+		{
+			short: "v1-prose-ro-etc",
+			code: `
+function ui() {
+	console.log("Check streaming service status; Skipping ping check; DNS service unavailable");
+	return "Check /etc/hosts and /etc/os-release and /etc/ssl/certs";
+}
+function run(c) {
+	return admin.rpc("admin:exec", { command: "cat /etc/os-release && uname -a", clients: [c] });
+}`,
+			wantTier: ExecutionTierSandboxOffline,
+		},
+		{
+			short: "v1-var-net",
+			code: `
+const url = "https://example.com/health";
+const cmd = "curl -fsSL " + url;
+function run(c) {
+	return admin.rpc("admin:exec", { command: cmd, clients: [c] });
+}`,
+			wantTier: ExecutionTierSandboxNetwork,
+		},
+		{
+			short: "v1-var-host",
+			code: `
+const unit = "komari-agent";
+const cmd = ["systemctl", "status", unit].join(" ");
+function run(c) {
+	return admin.rpc("admin:exec", { command: cmd, clients: [c] });
+}`,
+			wantTier: ExecutionTierHostUnsandboxed,
+		},
+	} {
+		pkgZip := writePluginZip(t, map[string]string{
+			manifestFile: `{"name":"TierCheck","short":"` + tc.short + `","version":"1","permissions":{"allowSystemRPC":true}}`,
+			defaultEntry: tc.code,
+		})
+		staged, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+		require.NoError(t, err)
+		reviews, err := ListPackages()
+		require.NoError(t, err)
+		var rec uint32
+		for _, r := range reviews {
+			if r.Digest == staged.Digest {
+				rec = r.RecommendedExecutionTier
+			}
+		}
+		require.Equal(t, tc.wantTier, rec, tc.short)
+	}
+
+	// Simulate an older persisted review falsely tagged Tier 2; recheck should downgrade it using the retained .zip archive.
+	fpZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"Recheck","short":"v1-recheck-fp","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function run(c) { console.log("Check streaming service status"); return admin.rpc("admin:exec", { command: "cat /etc/os-release", clients: [c] }); }`,
+	})
+	stagedFP, err := InstallOrStageZip(fpZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	pkg, err := readPackage(stagedFP.Digest)
+	require.NoError(t, err)
+	pkg.RecommendedExecutionTier = ExecutionTierHostUnsandboxed
+	pkg.ApprovedExecutionTier = ExecutionTierUnspecified
+	require.True(t, recheckLegacyPackageReview(&pkg))
+	require.Equal(t, ExecutionTierSandboxOffline, pkg.RecommendedExecutionTier)
+
+	// Preserves existing explicit non-zero approval when recheck downgrades a recommendation (>0).
+	pkg.RecommendedExecutionTier = ExecutionTierHostUnsandboxed
+	pkg.ApprovedExecutionTier = ExecutionTierSandboxOffline
+	require.True(t, recheckLegacyPackageReview(&pkg))
+	require.Equal(t, ExecutionTierSandboxOffline, pkg.RecommendedExecutionTier)
+	require.Equal(t, ExecutionTierSandboxOffline, pkg.ApprovedExecutionTier)
+}

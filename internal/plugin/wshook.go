@@ -83,6 +83,9 @@ func (m *Manager) runFrameHooks(kind hookKind, info *connection.ConnInfo, frameT
 	if info == nil || protectedWorkspacePath(info.Path) {
 		return frameType, data, false
 	}
+	if frameType != websocket.TextMessage && frameType != websocket.BinaryMessage {
+		return frameType, data, false
+	}
 	hooks := m.wsHooksFor(kind, info.Path)
 	if len(hooks) == 0 || len(data) > maxWSFrameBytes {
 		return frameType, data, false
@@ -105,7 +108,7 @@ func (m *Manager) runFrameHooks(kind hookKind, info *connection.ConnInfo, frameT
 		if changes.Drop {
 			return frameType, nil, true
 		}
-		if changes.Type != nil {
+		if changes.Type != nil && (*changes.Type == websocket.TextMessage || *changes.Type == websocket.BinaryMessage) {
 			frameType = *changes.Type
 		}
 		if changes.Data != nil {

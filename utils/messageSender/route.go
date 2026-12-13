@@ -109,8 +109,25 @@ func EnsureRoutes() error {
 		return err
 	}
 	if !migrationNeeded(missing, migrated, routes) {
-		if !migrated {
-			return config.Set(config.NotificationRoutesMigratedKey, true)
+		_, hasPlugin := routes[KindPlugin]
+		if !migrated || !hasPlugin {
+			updates := map[string]any{}
+			if !migrated {
+				updates[config.NotificationRoutesMigratedKey] = true
+			}
+			if !hasPlugin {
+				method, err := config.GetAs[string](config.NotificationMethodKey, "none")
+				if err != nil {
+					return err
+				}
+				cloned := make(map[string][]string, len(routes)+1)
+				for k, v := range routes {
+					cloned[k] = append([]string(nil), v...)
+				}
+				cloned[KindPlugin] = defaultPluginChannels(cloned, method)
+				updates[config.NotificationRoutesKey] = cloned
+			}
+			return config.SetMany(updates)
 		}
 		return nil
 	}
@@ -296,13 +313,57 @@ func normalizeChannels(channels []string) ([]string, error) {
 	return out, nil
 }
 
+func defaultPluginChannels(routes map[string][]string, legacyMethod string) []string {
+	legacyMethod = strings.TrimSpace(legacyMethod)
+	if legacyMethod != "" && legacyMethod != "none" && legacyMethod != "empty" {
+		return []string{legacyMethod}
+	}
+	firstValid := func(list []string) string {
+		for _, ch := range list {
+			ch = strings.TrimSpace(ch)
+			if ch != "" && ch != "none" && ch != "empty" {
+				return ch
+			}
+		}
+		return ""
+	}
+	if ch := firstValid(routes[KindOffline]); ch != "" {
+		return []string{ch}
+	}
+	if ch := firstValid(routes[KindLoad]); ch != "" {
+		return []string{ch}
+	}
+	for _, kind := range Kinds {
+		if kind == KindPlugin {
+			continue
+		}
+		if ch := firstValid(routes[kind]); ch != "" {
+			return []string{ch}
+		}
+	}
+	var extraKinds []string
+	for kind := range routes {
+		if kind != KindPlugin {
+			extraKinds = append(extraKinds, kind)
+		}
+	}
+	sort.Strings(extraKinds)
+	for _, kind := range extraKinds {
+		if ch := firstValid(routes[kind]); ch != "" {
+			return []string{ch}
+		}
+	}
+	return []string{}
+}
+
 // PluginNotificationChannels returns the configured notification channels for
 // plugin-originated alerts. When an existing installation predates the "plugin"
-// route key, it falls back cleanly to the active legacy method or configured channels
-// while still honoring an explicit empty route saved by an administrator.
+// route key, EnsureRoutes persists a deterministic single default so the admin
+// UI and backend runtime always agree, while honoring an explicit empty route.
 func PluginNotificationChannels() ([]string, error) {
 	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	_, hasPlugin := routes[KindPlugin]
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !hasPlugin) {
 		if err := EnsureRoutes(); err != nil {
 			return nil, err
 		}
@@ -311,33 +372,11 @@ func PluginNotificationChannels() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if channels, ok := routes[KindPlugin]; ok {
-		return append([]string(nil), channels...), nil
+	channels := routes[KindPlugin]
+	if len(channels) == 0 {
+		return []string{}, nil
 	}
-	method, err := config.GetAs[string](config.NotificationMethodKey, "none")
-	if err == nil {
-		method = strings.TrimSpace(method)
-		if method != "" && method != "none" && method != "empty" {
-			return []string{method}, nil
-		}
-	}
-	seen := make(map[string]struct{})
-	var fallback []string
-	for _, list := range routes {
-		for _, ch := range list {
-			ch = strings.TrimSpace(ch)
-			if ch == "" || ch == "none" || ch == "empty" {
-				continue
-			}
-			if _, ok := seen[ch]; ok {
-				continue
-			}
-			seen[ch] = struct{}{}
-			fallback = append(fallback, ch)
-		}
-	}
-	sort.Strings(fallback)
-	return fallback, nil
+	return append([]string(nil), channels...), nil
 }
 
 func storedChannels(kind string) ([]string, error) {

@@ -1,6 +1,7 @@
 package security
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/html"
 )
 
 const (
@@ -18,34 +20,14 @@ const (
 	maxSandboxedPageBytes        = 512 << 10
 	maxSandboxedInlineAssets     = 16
 	maxSandboxedInlineOutputSize = 2 << 20
+	maxSandboxedCSSImportDepth   = 2
 )
 
 var (
-	reSandboxedStylesheet   = regexp.MustCompile(`(?is)<link\b([^>]*?)>`)
-	reSandboxedScriptTag    = regexp.MustCompile(`(?is)<script\b([^>]*?)>\s*</script\s*>`)
-	reSandboxedRelAttr      = regexp.MustCompile(`(?i)\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSandboxedHrefAttr     = regexp.MustCompile(`(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSandboxedSrcAttr      = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSandboxedTypeAttr     = regexp.MustCompile(`(?i)\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSandboxedDeferAttr    = regexp.MustCompile(`(?i)(?:^|\s)defer(?:\s|=|>|$)`)
 	reSandboxedClosingStyle = regexp.MustCompile(`(?i)</style`)
 	reSandboxedClosingScr   = regexp.MustCompile(`(?i)</script`)
-	reSandboxedHTMLComment  = regexp.MustCompile(`<!--`)
-	reSandboxedBodyClose    = regexp.MustCompile(`(?i)</body\s*>`)
+	reCSSImport             = regexp.MustCompile(`(?i)@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)'|([^\s);]+))\s*\)?\s*;`)
 )
-
-func extractAttrValue(pattern *regexp.Regexp, attrs string) (string, bool) {
-	matches := pattern.FindStringSubmatch(attrs)
-	if len(matches) == 0 {
-		return "", false
-	}
-	for i := 1; i < len(matches); i++ {
-		if matches[i] != "" {
-			return matches[i], true
-		}
-	}
-	return "", false
-}
 
 func resolveSandboxedAssetPath(short, pagePath, rawRef string) (string, bool) {
 	ref := strings.TrimSpace(rawRef)
@@ -107,114 +89,212 @@ func escapeInlineCSS(css []byte) string {
 }
 
 func escapeInlineJS(js []byte) string {
-	safe := reSandboxedClosingScr.ReplaceAllString(string(js), `<\/script`)
-	return reSandboxedHTMLComment.ReplaceAllString(safe, `<\!--`)
+	return reSandboxedClosingScr.ReplaceAllString(string(js), `<\/script`)
 }
 
-// InlineSandboxedPageAssets inlines declared local stylesheet and script assets
-// referenced by a sandboxed plugin HTML page so opaque-origin iframes (without
-// allow-same-origin) load sibling CSS/JS without network or session exposure.
+func tokenAttr(attrs []html.Attribute, key string) (string, bool) {
+	for _, a := range attrs {
+		if strings.EqualFold(a.Key, key) {
+			return a.Val, true
+		}
+	}
+	return "", false
+}
+
+func inlineCSSImports(short, cssPath string, css []byte, openFn func(short, name string) (*os.File, error), depth int, visited map[string]bool, assetsInlined, totalSize *int) string {
+	src := string(css)
+	if depth >= maxSandboxedCSSImportDepth {
+		return src
+	}
+	matches := reCSSImport.FindAllStringSubmatchIndex(src, -1)
+	if len(matches) == 0 {
+		return src
+	}
+	var buf strings.Builder
+	last := 0
+	for _, loc := range matches {
+		buf.WriteString(src[last:loc[0]])
+		fullRule := src[loc[0]:loc[1]]
+		var ref string
+		for i := 2; i+1 < len(loc); i += 2 {
+			if loc[i] >= 0 && loc[i+1] >= 0 {
+				ref = src[loc[i]:loc[i+1]]
+				break
+			}
+		}
+		replaced := false
+		if *assetsInlined < maxSandboxedInlineAssets {
+			if assetPath, ok := resolveSandboxedAssetPath(short, cssPath, ref); ok && !visited[assetPath] {
+				if importedRaw, ok := readSandboxedAsset(short, assetPath, openFn); ok && *totalSize+len(importedRaw) <= maxSandboxedInlineOutputSize {
+					visited[assetPath] = true
+					*assetsInlined++
+					*totalSize += len(importedRaw)
+					expanded := inlineCSSImports(short, assetPath, importedRaw, openFn, depth+1, visited, assetsInlined, totalSize)
+					buf.WriteString(expanded)
+					replaced = true
+				}
+			}
+		}
+		if !replaced {
+			buf.WriteString(fullRule)
+		}
+		last = loc[1]
+	}
+	buf.WriteString(src[last:])
+	return buf.String()
+}
+
+// InlineSandboxedPageAssets uses an HTML5 tokenizer to inline declared local
+// stylesheet (including local @import) and script assets referenced by a
+// sandboxed plugin HTML page so opaque-origin iframes load sibling CSS/JS
+// without session exposure while leaving HTML comments and inline script
+// literals untouched.
 func InlineSandboxedPageAssets(short, pagePath string, document []byte, openFn func(short, name string) (*os.File, error)) []byte {
 	if openFn == nil || len(document) == 0 || len(document) > maxSandboxedPageBytes {
 		return document
 	}
 	assetsInlined := 0
 	totalSize := len(document)
+	var deferredScripts []string
+	var buf strings.Builder
+	lastBodyCloseIdx := -1
+	visitedCSS := make(map[string]bool)
 
-	replaceTags := func(src string, pattern *regexp.Regexp, rewrite func(attrs string) (string, bool)) string {
-		matches := pattern.FindAllStringSubmatchIndex(src, -1)
-		if len(matches) == 0 {
-			return src
-		}
-		var buf strings.Builder
-		last := 0
-		for _, loc := range matches {
-			buf.WriteString(src[last:loc[0]])
-			fullTag := src[loc[0]:loc[1]]
-			attrs := ""
-			if loc[2] >= 0 && loc[3] >= 0 {
-				attrs = src[loc[2]:loc[3]]
+	z := html.NewTokenizer(bytes.NewReader(document))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			if z.Err() != io.EOF {
+				return document
 			}
-			if replacement, ok := rewrite(attrs); ok {
-				buf.WriteString(replacement)
-			} else {
-				buf.WriteString(fullTag)
-			}
-			last = loc[1]
+			break
 		}
-		buf.WriteString(src[last:])
-		return buf.String()
+		raw := string(z.Raw())
+		tok := z.Token()
+
+		switch tt {
+		case html.StartTagToken, html.SelfClosingTagToken:
+			if strings.EqualFold(tok.Data, "link") && assetsInlined < maxSandboxedInlineAssets {
+				rel, hasRel := tokenAttr(tok.Attr, "rel")
+				href, hasHref := tokenAttr(tok.Attr, "href")
+				if hasRel && hasHref && strings.Contains(strings.ToLower(rel), "stylesheet") {
+					if assetPath, ok := resolveSandboxedAssetPath(short, pagePath, href); ok {
+						if cssRaw, ok := readSandboxedAsset(short, assetPath, openFn); ok {
+							visitedCSS[assetPath] = true
+							expanded := inlineCSSImports(short, assetPath, cssRaw, openFn, 0, visitedCSS, &assetsInlined, &totalSize)
+							block := "<style>\n" + escapeInlineCSS([]byte(expanded)) + "\n</style>"
+							if totalSize+len(block) <= maxSandboxedInlineOutputSize {
+								assetsInlined++
+								totalSize += len(block)
+								buf.WriteString(block)
+								continue
+							}
+						}
+					}
+				}
+				buf.WriteString(raw)
+				continue
+			}
+
+			if tt == html.StartTagToken && strings.EqualFold(tok.Data, "script") {
+				srcRef, hasSrc := tokenAttr(tok.Attr, "src")
+				if !hasSrc || assetsInlined >= maxSandboxedInlineAssets {
+					buf.WriteString(raw)
+					continue
+				}
+				nextTT := z.Next()
+				if nextTT == html.ErrorToken {
+					buf.WriteString(raw)
+					if z.Err() != io.EOF {
+						return document
+					}
+					break
+				}
+				var between, closeRaw string
+				closedCleanly := false
+				if nextTT == html.EndTagToken && strings.EqualFold(z.Token().Data, "script") {
+					closeRaw = string(z.Raw())
+					closedCleanly = true
+				} else if nextTT == html.TextToken {
+					between = string(z.Raw())
+					if strings.TrimSpace(between) == "" {
+						closeTT := z.Next()
+						if closeTT == html.EndTagToken && strings.EqualFold(z.Token().Data, "script") {
+							closeRaw = string(z.Raw())
+							closedCleanly = true
+						} else if closeTT == html.ErrorToken {
+							buf.WriteString(raw)
+							buf.WriteString(between)
+							if z.Err() != io.EOF {
+								return document
+							}
+							break
+						} else {
+							between += string(z.Raw())
+						}
+					}
+				} else {
+					between = string(z.Raw())
+				}
+				if !closedCleanly {
+					buf.WriteString(raw)
+					buf.WriteString(between)
+					continue
+				}
+				assetPath, ok := resolveSandboxedAssetPath(short, pagePath, srcRef)
+				if !ok {
+					buf.WriteString(raw)
+					buf.WriteString(between)
+					buf.WriteString(closeRaw)
+					continue
+				}
+				jsRaw, ok := readSandboxedAsset(short, assetPath, openFn)
+				if !ok {
+					buf.WriteString(raw)
+					buf.WriteString(between)
+					buf.WriteString(closeRaw)
+					continue
+				}
+				typeAttr, hasType := tokenAttr(tok.Attr, "type")
+				isModule := hasType && strings.EqualFold(strings.TrimSpace(typeAttr), "module")
+				openTag := "<script>"
+				if isModule {
+					openTag = `<script type="module">`
+				}
+				block := openTag + "\n" + escapeInlineJS(jsRaw) + "\n</script>"
+				if totalSize+len(block) > maxSandboxedInlineOutputSize {
+					buf.WriteString(raw)
+					buf.WriteString(between)
+					buf.WriteString(closeRaw)
+					continue
+				}
+				assetsInlined++
+				totalSize += len(block)
+				if _, hasDefer := tokenAttr(tok.Attr, "defer"); !isModule && hasDefer {
+					deferredScripts = append(deferredScripts, block)
+				} else {
+					buf.WriteString(block)
+				}
+				continue
+			}
+			buf.WriteString(raw)
+
+		case html.EndTagToken:
+			if strings.EqualFold(tok.Data, "body") {
+				lastBodyCloseIdx = buf.Len()
+			}
+			buf.WriteString(raw)
+
+		default:
+			buf.WriteString(raw)
+		}
 	}
 
-	out := replaceTags(string(document), reSandboxedStylesheet, func(attrs string) (string, bool) {
-		if assetsInlined >= maxSandboxedInlineAssets {
-			return "", false
-		}
-		rel, ok := extractAttrValue(reSandboxedRelAttr, attrs)
-		if !ok || !strings.Contains(strings.ToLower(rel), "stylesheet") {
-			return "", false
-		}
-		href, ok := extractAttrValue(reSandboxedHrefAttr, attrs)
-		if !ok {
-			return "", false
-		}
-		assetPath, ok := resolveSandboxedAssetPath(short, pagePath, href)
-		if !ok {
-			return "", false
-		}
-		raw, ok := readSandboxedAsset(short, assetPath, openFn)
-		if !ok {
-			return "", false
-		}
-		block := "<style>\n" + escapeInlineCSS(raw) + "\n</style>"
-		if totalSize+len(block) > maxSandboxedInlineOutputSize {
-			return "", false
-		}
-		assetsInlined++
-		totalSize += len(block)
-		return block, true
-	})
-
-	var deferredScripts []string
-	out = replaceTags(out, reSandboxedScriptTag, func(attrs string) (string, bool) {
-		if assetsInlined >= maxSandboxedInlineAssets {
-			return "", false
-		}
-		srcRef, ok := extractAttrValue(reSandboxedSrcAttr, attrs)
-		if !ok {
-			return "", false
-		}
-		assetPath, ok := resolveSandboxedAssetPath(short, pagePath, srcRef)
-		if !ok {
-			return "", false
-		}
-		raw, ok := readSandboxedAsset(short, assetPath, openFn)
-		if !ok {
-			return "", false
-		}
-		typeAttr, hasType := extractAttrValue(reSandboxedTypeAttr, attrs)
-		isModule := hasType && strings.EqualFold(strings.TrimSpace(typeAttr), "module")
-		openTag := "<script>"
-		if isModule {
-			openTag = `<script type="module">`
-		}
-		block := openTag + "\n" + escapeInlineJS(raw) + "\n</script>"
-		if totalSize+len(block) > maxSandboxedInlineOutputSize {
-			return "", false
-		}
-		assetsInlined++
-		totalSize += len(block)
-		if !isModule && reSandboxedDeferAttr.MatchString(attrs) {
-			deferredScripts = append(deferredScripts, block)
-			return "", true
-		}
-		return block, true
-	})
-
+	out := buf.String()
 	if len(deferredScripts) > 0 {
 		joined := strings.Join(deferredScripts, "\n")
-		if loc := reSandboxedBodyClose.FindStringIndex(out); loc != nil {
-			out = out[:loc[0]] + joined + "\n" + out[loc[0]:]
+		if lastBodyCloseIdx >= 0 && lastBodyCloseIdx <= len(out) {
+			out = out[:lastBodyCloseIdx] + joined + "\n" + out[lastBodyCloseIdx:]
 		} else {
 			out += "\n" + joined
 		}

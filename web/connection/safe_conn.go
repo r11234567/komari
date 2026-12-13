@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -156,22 +157,35 @@ func (sc *SafeConn) readFrame() (int, []byte, error) {
 	}
 }
 
-// writeFrame runs the wsSend hook chain then writes one frame. A dropped
-// frame is silently skipped; a nil interceptor writes through immediately.
-// Every write carries writeDeadline so a half-open peer fails fast instead of
-// pinning sc.mu behind an unresponsive socket.
+// writeFrame runs the wsSend hook chain for data frames then writes one
+// frame under sc.mu, preserving wire order and avoiding OnSend invocation
+// after Close begins. Every write carries writeDeadline so a half-open peer
+// fails fast instead of pinning sc.mu behind an unresponsive socket.
 func (sc *SafeConn) writeFrame(messageType int, data []byte) error {
-	interceptor, info := sc.hookState()
-	newType, newData := messageType, data
-	if interceptor != nil && info != nil {
-		var drop bool
-		newType, newData, drop = interceptor.OnSend(info, messageType, data)
-		if drop {
-			return nil
-		}
-	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	select {
+	case <-sc.closeDone:
+		return net.ErrClosed
+	default:
+	}
+	newType, newData := messageType, data
+	if messageType == websocket.TextMessage || messageType == websocket.BinaryMessage {
+		interceptor, info := sc.hookState()
+		if interceptor != nil && info != nil {
+			var drop bool
+			newType, newData, drop = interceptor.OnSend(info, messageType, data)
+			if drop {
+				return nil
+			}
+			// Re-check closeDone in case Close raced while OnSend executed.
+			select {
+			case <-sc.closeDone:
+				return net.ErrClosed
+			default:
+			}
+		}
+	}
 	return sc.writeFrameLocked(newType, newData)
 }
 
@@ -253,24 +267,21 @@ func (sc *SafeConn) SetPongHandler(handler func(string) error) {
 	sc.conn.SetPongHandler(handler)
 }
 
-// WriteControl sends a control frame after the wsSend hook chain. gorilla
-// serializes control-frame writes through its own channel lock independently
-// of the data writer state, so this path neither takes sc.mu nor spawns a
-// helper goroutine. A zero deadline defaults to writeDeadline.
+// WriteControl sends a control frame (Ping/Pong/Close) directly without
+// invoking plugin wsSend hooks, avoiding control-frame payload corruption or
+// heartbeat deadline exhaustion. gorilla serializes control-frame writes through
+// its own channel lock independently of the data writer state, so this path
+// neither takes sc.mu nor spawns a helper goroutine.
 func (sc *SafeConn) WriteControl(messageType int, data []byte, deadline time.Time) error {
-	interceptor, info := sc.hookState()
-	newType, newData := messageType, data
-	if interceptor != nil && info != nil {
-		var drop bool
-		newType, newData, drop = interceptor.OnSend(info, messageType, data)
-		if drop {
-			return nil
-		}
+	select {
+	case <-sc.closeDone:
+		return net.ErrClosed
+	default:
 	}
 	if deadline.IsZero() {
 		deadline = time.Now().Add(writeDeadline)
 	}
-	return sc.conn.WriteControl(newType, newData, deadline)
+	return sc.conn.WriteControl(messageType, data, deadline)
 }
 
 func (sc *SafeConn) GetConn() *websocket.Conn {
