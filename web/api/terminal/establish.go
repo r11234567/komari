@@ -45,6 +45,7 @@ func EstablishConnection(c *gin.Context) {
 		TerminalSessionsMutex.Unlock()
 		return
 	}
+	conn.SetReadLimit(1 << 20)
 
 	// Claim the session under the lock: two agents racing here would otherwise
 	// both install themselves, and the loser's connection would leak.
