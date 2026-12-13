@@ -26,7 +26,7 @@ jobs:
     if: ${{ github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'Snapshot-') }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify release description preservation
         run: node --test .github/scripts/release-notes-body.test.cjs
       - name: Generate and apply release notes
