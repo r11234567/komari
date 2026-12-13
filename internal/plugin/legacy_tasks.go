@@ -135,17 +135,64 @@ func containsTier1NetworkMarker(text string) bool {
 	return reTier1DirectTool.MatchString(text) || reTier1Command.MatchString(text)
 }
 
+const (
+	maxResolveDepth       = 8
+	maxResolveSteps       = 256
+	maxResolveCandidates  = 32
+	maxResolveStringBytes = 16 << 10
+	maxBindingRHS         = 32
+	maxFuncReturns        = 16
+)
+
+type bindingEntry struct {
+	expr     syntax.Expr
+	appendOp bool
+}
+
 type localStringBindings struct {
-	byBinding map[*syntax.Binding][]syntax.Expr
-	byName    map[string][]syntax.Expr
+	byBinding map[*syntax.Binding][]bindingEntry
+	byName    map[string][]bindingEntry
+}
+
+type resolveState struct {
+	visitingBindings map[*syntax.Binding]bool
+	visitingNames    map[string]bool
+	visitingFuncs    map[string]bool
+	steps            int
+}
+
+func newResolveState() *resolveState {
+	return &resolveState{
+		visitingBindings: make(map[*syntax.Binding]bool),
+		visitingNames:    make(map[string]bool),
+		visitingFuncs:    make(map[string]bool),
+	}
+}
+
+func clipCommandText(s string) string {
+	if len(s) <= maxResolveStringBytes {
+		return s
+	}
+	return s[:maxResolveStringBytes]
+}
+
+func appendCandidate(out []string, s string) []string {
+	if len(out) >= maxResolveCandidates || s == "" {
+		return out
+	}
+	s = clipCommandText(s)
+	if !slices.Contains(out, s) {
+		out = append(out, s)
+	}
+	return out
 }
 
 func collectLocalStringBindings(script syntax.Node) localStringBindings {
 	bindings := localStringBindings{
-		byBinding: make(map[*syntax.Binding][]syntax.Expr),
-		byName:    make(map[string][]syntax.Expr),
+		byBinding: make(map[*syntax.Binding][]bindingEntry),
+		byName:    make(map[string][]bindingEntry),
 	}
-	record := func(target syntax.Pattern, val syntax.Expr) {
+	record := func(target syntax.Pattern, val syntax.Expr, appendOp bool) {
 		if val == nil {
 			return
 		}
@@ -153,20 +200,25 @@ func collectLocalStringBindings(script syntax.Node) localStringBindings {
 		if !ok {
 			return
 		}
-		if id.Binding != nil {
-			bindings.byBinding[id.Binding] = append(bindings.byBinding[id.Binding], val)
+		ent := bindingEntry{expr: val, appendOp: appendOp}
+		if id.Binding != nil && len(bindings.byBinding[id.Binding]) < maxBindingRHS {
+			bindings.byBinding[id.Binding] = append(bindings.byBinding[id.Binding], ent)
 		}
-		bindings.byName[id.Name] = append(bindings.byName[id.Name], val)
+		if len(bindings.byName[id.Name]) < maxBindingRHS {
+			bindings.byName[id.Name] = append(bindings.byName[id.Name], ent)
+		}
 	}
 	syntax.Inspect(script, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.VarDecl:
 			for _, d := range n.Decls {
-				record(d.Target, d.Init)
+				record(d.Target, d.Init, false)
 			}
 		case *syntax.AssignExpr:
-			if n.Op == syntax.Assign || n.Op == syntax.AddAssign {
-				record(n.Target, n.Value)
+			if n.Op == syntax.Assign {
+				record(n.Target, n.Value, false)
+			} else if n.Op == syntax.AddAssign {
+				record(n.Target, n.Value, true)
 			}
 		}
 		return true
@@ -174,13 +226,28 @@ func collectLocalStringBindings(script syntax.Node) localStringBindings {
 	return bindings
 }
 
-func resolveCommandTexts(expr syntax.Expr, bindings localStringBindings, visiting map[*syntax.Ident]bool, depth int) []string {
-	if expr == nil || depth > 8 {
+func calledFuncName(callee syntax.Expr) string {
+	switch c := callee.(type) {
+	case *syntax.Ident:
+		return c.Name
+	case *syntax.MemberExpr:
+		if !c.Computed {
+			if prop, ok := c.Prop.(*syntax.Ident); ok {
+				return prop.Name
+			}
+		}
+	}
+	return ""
+}
+
+func resolveCommandTexts(expr syntax.Expr, bindings localStringBindings, funcReturns map[string][]syntax.Expr, state *resolveState, depth int) []string {
+	if expr == nil || state == nil || depth > maxResolveDepth || state.steps >= maxResolveSteps {
 		return nil
 	}
+	state.steps++
 	switch e := expr.(type) {
 	case *syntax.StringLit:
-		return []string{e.Value}
+		return []string{clipCommandText(e.Value)}
 	case *syntax.TemplateLit:
 		var parts []string
 		for i, q := range e.Quasis {
@@ -188,7 +255,7 @@ func resolveCommandTexts(expr syntax.Expr, bindings localStringBindings, visitin
 				parts = append(parts, q.Cooked)
 			}
 			if i < len(e.Exprs) {
-				if sub := resolveCommandTexts(e.Exprs[i], bindings, visiting, depth+1); len(sub) > 0 {
+				if sub := resolveCommandTexts(e.Exprs[i], bindings, funcReturns, state, depth+1); len(sub) > 0 {
 					parts = append(parts, sub[0])
 				} else {
 					parts = append(parts, " ")
@@ -198,82 +265,132 @@ func resolveCommandTexts(expr syntax.Expr, bindings localStringBindings, visitin
 		if len(parts) == 0 {
 			return nil
 		}
-		return []string{strings.Join(parts, "")}
+		return []string{clipCommandText(strings.Join(parts, ""))}
 	case *syntax.BinaryExpr:
 		if e.Op != syntax.Plus {
 			return nil
 		}
-		left := resolveCommandTexts(e.X, bindings, visiting, depth+1)
-		right := resolveCommandTexts(e.Y, bindings, visiting, depth+1)
+		left := resolveCommandTexts(e.X, bindings, funcReturns, state, depth+1)
+		right := resolveCommandTexts(e.Y, bindings, funcReturns, state, depth+1)
 		if len(left) == 0 {
 			return right
 		}
 		if len(right) == 0 {
 			return left
 		}
-		out := make([]string, 0, len(left)*len(right))
+		var out []string
 		for _, l := range left {
 			for _, r := range right {
-				out = append(out, l+r)
+				out = appendCandidate(out, l+r)
+				if len(out) >= maxResolveCandidates {
+					return out
+				}
 			}
 		}
 		return out
 	case *syntax.ArrayLit:
 		var parts []string
 		for _, el := range e.Elems {
-			if sub := resolveCommandTexts(el, bindings, visiting, depth+1); len(sub) > 0 {
+			if sub := resolveCommandTexts(el, bindings, funcReturns, state, depth+1); len(sub) > 0 {
 				parts = append(parts, sub[0])
 			}
 		}
 		if len(parts) == 0 {
 			return nil
 		}
-		return []string{strings.Join(parts, " ")}
+		return []string{clipCommandText(strings.Join(parts, " "))}
 	case *syntax.CallExpr:
-		mem, ok := e.Callee.(*syntax.MemberExpr)
-		if !ok || mem.Computed {
-			return nil
-		}
-		prop, ok := mem.Prop.(*syntax.Ident)
-		if !ok || prop.Name != "join" {
-			return nil
-		}
-		arr, ok := mem.Object.(*syntax.ArrayLit)
-		if !ok {
-			return nil
-		}
-		sep := ","
-		if len(e.Args) > 0 {
-			if args := resolveCommandTexts(e.Args[0], bindings, visiting, depth+1); len(args) > 0 {
-				sep = args[0]
+		if mem, ok := e.Callee.(*syntax.MemberExpr); ok && !mem.Computed {
+			if prop, ok := mem.Prop.(*syntax.Ident); ok && prop.Name == "join" {
+				if arr, ok := mem.Object.(*syntax.ArrayLit); ok {
+					sep := ","
+					if len(e.Args) > 0 {
+						if args := resolveCommandTexts(e.Args[0], bindings, funcReturns, state, depth+1); len(args) > 0 {
+							sep = args[0]
+						}
+					}
+					var parts []string
+					for _, el := range arr.Elems {
+						if sub := resolveCommandTexts(el, bindings, funcReturns, state, depth+1); len(sub) > 0 {
+							parts = append(parts, sub[0])
+						}
+					}
+					if len(parts) == 0 {
+						return nil
+					}
+					return []string{clipCommandText(strings.Join(parts, sep))}
+				}
 			}
 		}
-		var parts []string
-		for _, el := range arr.Elems {
-			if sub := resolveCommandTexts(el, bindings, visiting, depth+1); len(sub) > 0 {
-				parts = append(parts, sub[0])
-			}
-		}
-		if len(parts) == 0 {
+		fnName := calledFuncName(e.Callee)
+		if fnName == "" || state.visitingFuncs[fnName] {
 			return nil
 		}
-		return []string{strings.Join(parts, sep)}
+		rets := funcReturns[fnName]
+		if len(rets) == 0 {
+			return nil
+		}
+		state.visitingFuncs[fnName] = true
+		defer delete(state.visitingFuncs, fnName)
+		var out []string
+		for _, retExpr := range rets {
+			if state.steps >= maxResolveSteps || len(out) >= maxResolveCandidates {
+				break
+			}
+			for _, s := range resolveCommandTexts(retExpr, bindings, funcReturns, state, depth+1) {
+				out = appendCandidate(out, s)
+			}
+		}
+		return out
 	case *syntax.Ident:
-		if visiting[e] {
-			return nil
-		}
-		visiting[e] = true
-		defer delete(visiting, e)
-		var exprs []syntax.Expr
+		var entries []bindingEntry
 		if e.Binding != nil {
-			exprs = bindings.byBinding[e.Binding]
+			if state.visitingBindings[e.Binding] {
+				return nil
+			}
+			state.visitingBindings[e.Binding] = true
+			defer delete(state.visitingBindings, e.Binding)
+			entries = bindings.byBinding[e.Binding]
 		}
-		if len(exprs) == 0 {
-			exprs = bindings.byName[e.Name]
+		if len(entries) == 0 {
+			if state.visitingNames[e.Name] {
+				return nil
+			}
+			state.visitingNames[e.Name] = true
+			defer delete(state.visitingNames, e.Name)
+			entries = bindings.byName[e.Name]
 		}
 		var out []string
-		for _, rhs := range exprs {
-			out = append(out, resolveCommandTexts(rhs, bindings, visiting, depth+1)...)
+		var accum string
+		var chunkCandidates []string
+		flushAccum := func() {
+			if accum != "" {
+				out = appendCandidate(out, accum)
+				accum = ""
+			}
+		}
+		for _, ent := range entries {
+			if state.steps >= maxResolveSteps {
+				break
+			}
+			subs := resolveCommandTexts(ent.expr, bindings, funcReturns, state, depth+1)
+			if len(subs) == 0 {
+				continue
+			}
+			if ent.appendOp {
+				accum = clipCommandText(accum + subs[0])
+			} else {
+				flushAccum()
+				accum = clipCommandText(subs[0])
+			}
+			chunkCandidates = appendCandidate(chunkCandidates, subs[0])
+			for _, s := range subs[1:] {
+				chunkCandidates = appendCandidate(chunkCandidates, s)
+			}
+		}
+		flushAccum()
+		for _, s := range chunkCandidates {
+			out = appendCandidate(out, s)
 		}
 		return out
 	}
@@ -327,6 +444,58 @@ func classifyCommandTextTier(text string, inExecCall bool) uint32 {
 	return ExecutionTierUnspecified
 }
 
+type parsedLegacyModule struct {
+	script   *syntax.Script
+	propKeys map[*syntax.StringLit]bool
+	bindings localStringBindings
+}
+
+func recordNamedFunction(name string, fn *syntax.Function, funcReturns map[string][]syntax.Expr, execWrappers map[string]bool) {
+	if name == "" || fn == nil {
+		return
+	}
+	if fn.ExprBody != nil {
+		if len(funcReturns[name]) < maxFuncReturns {
+			funcReturns[name] = append(funcReturns[name], fn.ExprBody)
+		}
+		syntax.Inspect(fn.ExprBody, func(n syntax.Node) bool {
+			if call, ok := n.(*syntax.CallExpr); ok && callReferencesAdminExec(call) {
+				execWrappers[name] = true
+			}
+			return true
+		})
+	}
+	if fn.Body != nil {
+		syntax.Inspect(fn.Body, func(n syntax.Node) bool {
+			switch node := n.(type) {
+			case *syntax.ReturnStmt:
+				if node.Result != nil && len(funcReturns[name]) < maxFuncReturns {
+					funcReturns[name] = append(funcReturns[name], node.Result)
+				}
+			case *syntax.CallExpr:
+				if callReferencesAdminExec(node) {
+					execWrappers[name] = true
+				}
+			}
+			return true
+		})
+	}
+}
+
+func assignTargetFuncName(target syntax.Pattern) string {
+	switch t := target.(type) {
+	case *syntax.Ident:
+		return t.Name
+	case *syntax.MemberExpr:
+		if !t.Computed {
+			if prop, ok := t.Prop.(*syntax.Ident); ok {
+				return prop.Name
+			}
+		}
+	}
+	return ""
+}
+
 func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, uint32) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -342,6 +511,12 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 	seen := map[string]bool{filepath.Clean(entry): true}
 	pending := []string{filepath.Clean(entry)}
 	budget := maxReviewBytes
+
+	var modules []parsedLegacyModule
+	funcReturns := make(map[string][]syntax.Expr)
+	execWrappers := make(map[string]bool)
+
+	// Pass 1: parse reachable local modules and collect function returns & admin:exec wrappers.
 	for len(pending) > 0 && budget > 0 {
 		file := pending[0]
 		pending = pending[1:]
@@ -367,31 +542,6 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 		}
 		propKeys := collectObjectPropertyStringKeys(script)
 		bindings := collectLocalStringBindings(script)
-		visiting := make(map[*syntax.Ident]bool)
-		classifyExpr := func(expr syntax.Expr, inExec bool) {
-			for _, resolved := range resolveCommandTexts(expr, bindings, visiting, 0) {
-				if tier := classifyCommandTextTier(resolved, inExec); tier > highestTier {
-					highestTier = tier
-				}
-			}
-			syntax.Inspect(expr, func(inner syntax.Node) bool {
-				switch lit := inner.(type) {
-				case *syntax.StringLit:
-					if !propKeys[lit] {
-						if tier := classifyCommandTextTier(lit.Value, inExec); tier > highestTier {
-							highestTier = tier
-						}
-					}
-				case *syntax.TemplateLit:
-					for _, text := range lit.Quasis {
-						if tier := classifyCommandTextTier(text.Cooked, inExec); tier > highestTier {
-							highestTier = tier
-						}
-					}
-				}
-				return true
-			})
-		}
 		syntax.Inspect(script, func(node syntax.Node) bool {
 			switch node := node.(type) {
 			case *syntax.StringLit:
@@ -400,18 +550,32 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 				}
 				seenExec = seenExec || node.Value == "admin:exec"
 				seenIPQA = seenIPQA || containsIPQAMarker(node.Value)
-				if tier := classifyCommandTextTier(node.Value, false); tier > highestTier {
-					highestTier = tier
-				}
 			case *syntax.TemplateLit:
 				if len(node.Quasis) == 1 && node.Quasis[0].Cooked == "admin:exec" {
 					seenExec = true
 				}
 				for _, text := range node.Quasis {
 					seenIPQA = seenIPQA || containsIPQAMarker(text.Cooked)
-					if tier := classifyCommandTextTier(text.Cooked, false); tier > highestTier {
-						highestTier = tier
+				}
+			case *syntax.FuncDecl:
+				if node.Func != nil && node.Func.Name != nil {
+					recordNamedFunction(node.Func.Name.Name, node.Func, funcReturns, execWrappers)
+				}
+			case *syntax.VarDecl:
+				for _, d := range node.Decls {
+					if fn, ok := d.Init.(*syntax.Function); ok {
+						if id, ok := d.Target.(*syntax.Ident); ok {
+							recordNamedFunction(id.Name, fn, funcReturns, execWrappers)
+						}
 					}
+				}
+			case *syntax.AssignExpr:
+				if fn, ok := node.Value.(*syntax.Function); ok {
+					recordNamedFunction(assignTargetFuncName(node.Target), fn, funcReturns, execWrappers)
+				}
+			case *syntax.Property:
+				if fn, ok := node.Value.(*syntax.Function); ok {
+					recordNamedFunction(objectPropName(node), fn, funcReturns, execWrappers)
 				}
 			case *syntax.CallExpr:
 				for _, module := range legacyRequiredModules(file, node) {
@@ -420,43 +584,97 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 						pending = append(pending, module)
 					}
 				}
-				if callReferencesAdminExec(node) {
-					for _, arg := range node.Args {
-						if obj, ok := arg.(*syntax.ObjectLit); ok {
-							inspectedNamed := false
-							for _, prop := range obj.Props {
-								if name := objectPropName(prop); name == "command" || name == "cmd" || name == "script" {
-									inspectedNamed = true
-									classifyExpr(prop.Value, true)
-								}
-							}
-							if !inspectedNamed {
-								for _, prop := range obj.Props {
-									if objectPropName(prop) != "clients" && prop.Value != nil {
-										classifyExpr(prop.Value, true)
-									}
-								}
-							}
-							continue
+			}
+			return true
+		})
+		modules = append(modules, parsedLegacyModule{
+			script:   script,
+			propKeys: propKeys,
+			bindings: bindings,
+		})
+	}
+
+	if !seenExec {
+		return []string{}, nil, ExecutionTierUnspecified
+	}
+
+	// Pass 2: inspect command contexts (direct admin:exec args, wrapper calls, and command object fields),
+	// never classifying arbitrary help/README prose literals outside command positions.
+	for _, mod := range modules {
+		classifyExpr := func(expr syntax.Expr) {
+			if expr == nil {
+				return
+			}
+			for _, resolved := range resolveCommandTexts(expr, mod.bindings, funcReturns, newResolveState(), 0) {
+				if tier := classifyCommandTextTier(resolved, true); tier > highestTier {
+					highestTier = tier
+				}
+			}
+			syntax.Inspect(expr, func(inner syntax.Node) bool {
+				switch lit := inner.(type) {
+				case *syntax.StringLit:
+					if !mod.propKeys[lit] {
+						if tier := classifyCommandTextTier(lit.Value, true); tier > highestTier {
+							highestTier = tier
 						}
-						classifyExpr(arg, true)
+					}
+				case *syntax.TemplateLit:
+					for _, text := range lit.Quasis {
+						if tier := classifyCommandTextTier(text.Cooked, true); tier > highestTier {
+							highestTier = tier
+						}
+					}
+				}
+				return true
+			})
+		}
+		classifyCallArgs := func(call *syntax.CallExpr) {
+			for _, arg := range call.Args {
+				if obj, ok := arg.(*syntax.ObjectLit); ok {
+					inspectedNamed := false
+					for _, prop := range obj.Props {
+						if name := objectPropName(prop); name == "command" || name == "cmd" || name == "script" {
+							inspectedNamed = true
+							classifyExpr(prop.Value)
+						}
+					}
+					if !inspectedNamed {
+						for _, prop := range obj.Props {
+							if objectPropName(prop) != "clients" && prop.Value != nil {
+								classifyExpr(prop.Value)
+							}
+						}
+					}
+					continue
+				}
+				classifyExpr(arg)
+			}
+		}
+		syntax.Inspect(mod.script, func(node syntax.Node) bool {
+			switch n := node.(type) {
+			case *syntax.CallExpr:
+				if callReferencesAdminExec(n) || execWrappers[calledFuncName(n.Callee)] {
+					classifyCallArgs(n)
+				}
+			case *syntax.ObjectLit:
+				for _, prop := range n.Props {
+					if name := objectPropName(prop); name == "command" || name == "cmd" || name == "script" {
+						classifyExpr(prop.Value)
 					}
 				}
 			}
 			return true
 		})
 	}
-	if seenExec {
-		var legacyExports []string
-		if seenIPQA {
-			legacyExports = []string{"ipqa"}
-		}
-		if highestTier == ExecutionTierUnspecified {
-			highestTier = ExecutionTierSandboxOffline
-		}
-		return []string{}, legacyExports, highestTier
+
+	var legacyExports []string
+	if seenIPQA {
+		legacyExports = []string{"ipqa"}
 	}
-	return []string{}, nil, ExecutionTierUnspecified
+	if highestTier == ExecutionTierUnspecified {
+		highestTier = ExecutionTierSandboxOffline
+	}
+	return []string{}, legacyExports, highestTier
 }
 
 func legacyRequiredModules(file string, call *syntax.CallExpr) []string {
