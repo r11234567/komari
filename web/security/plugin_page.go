@@ -3,6 +3,7 @@ package security
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -48,38 +49,33 @@ func extractAttrValue(pattern *regexp.Regexp, attrs string) (string, bool) {
 
 func resolveSandboxedAssetPath(short, pagePath, rawRef string) (string, bool) {
 	ref := strings.TrimSpace(rawRef)
-	if ref == "" {
+	if ref == "" || strings.HasPrefix(ref, "//") || strings.HasPrefix(ref, "#") || strings.HasPrefix(ref, "?") || strings.Contains(ref, "\\") {
 		return "", false
 	}
-	lower := strings.ToLower(ref)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "//") || strings.HasPrefix(lower, "data:") ||
-		strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(ref, "#") || strings.HasPrefix(ref, "?") {
+	parsed, err := url.Parse(ref)
+	if err != nil || parsed.IsAbs() || parsed.Scheme != "" || parsed.Host != "" || parsed.Opaque != "" {
 		return "", false
 	}
-	if idx := strings.IndexAny(ref, "?#"); idx >= 0 {
-		ref = ref[:idx]
-	}
-	ref = strings.TrimSpace(ref)
-	if ref == "" || strings.Contains(ref, "\\") {
+	pathRef := strings.TrimSpace(parsed.Path)
+	if pathRef == "" || strings.ContainsRune(pathRef, ':') {
 		return "", false
 	}
 	var joined string
 	adminPrefix := "/api/admin/plugin/" + short + "/"
 	publicPrefix := "/api/plugin/" + short + "/"
 	switch {
-	case strings.HasPrefix(ref, adminPrefix):
-		joined = strings.TrimPrefix(ref, adminPrefix)
-	case strings.HasPrefix(ref, publicPrefix):
-		joined = strings.TrimPrefix(ref, publicPrefix)
-	case strings.HasPrefix(ref, "/"):
+	case strings.HasPrefix(pathRef, adminPrefix):
+		joined = strings.TrimPrefix(pathRef, adminPrefix)
+	case strings.HasPrefix(pathRef, publicPrefix):
+		joined = strings.TrimPrefix(pathRef, publicPrefix)
+	case strings.HasPrefix(pathRef, "/"):
 		return "", false
 	default:
 		baseDir := path.Dir(filepath.ToSlash(strings.TrimPrefix(pagePath, "/")))
 		if baseDir == "." {
-			joined = ref
+			joined = pathRef
 		} else {
-			joined = baseDir + "/" + ref
+			joined = baseDir + "/" + pathRef
 		}
 	}
 	cleaned := path.Clean("/" + joined)
