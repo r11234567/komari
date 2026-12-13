@@ -17,7 +17,7 @@ func ForwardTerminal(id string) {
 	}
 	auditlog.Log(session.RequesterIp, session.UserUUID, "established, terminal id:"+id, "terminal")
 	established_time := time.Now()
-	errChan := make(chan error, 1)
+	errChan := make(chan error, 2)
 
 	go func() {
 		for {

@@ -56,15 +56,27 @@ var errTooManyDroppedFrames = errors.New("too many frames dropped by plugin hook
 // maxConsecutiveDroppedFrames bounds the internal re-read loop.
 const maxConsecutiveDroppedFrames = 16
 
+// writeDeadline caps every frame write so a half-open peer (sleeping laptop,
+// dead reverse proxy) cannot block a writer goroutine forever on a full TCP
+// send buffer.
+const writeDeadline = 10 * time.Second
+
 // SafeConn wraps a websocket connection with a mutex so concurrent writes
 // cannot interleave frames, and funnels every frame through the optional
 // plugin interceptor when one is attached.
 type SafeConn struct {
-	conn   *websocket.Conn
-	mu     sync.Mutex
-	closed bool
-	ID     int64
+	conn *websocket.Conn
+	mu   sync.Mutex
+	ID   int64
 
+	// closeOnce / closeDone decouple Close from the write mutex: closing the
+	// underlying socket must never wait for a writer blocked on a half-open
+	// connection, otherwise a stuck write would deadlock every cleanup path.
+	closeOnce sync.Once
+	closeDone chan struct{}
+
+	// hookMu only protects the interceptor attachment, never socket I/O.
+	hookMu      sync.Mutex
 	interceptor FrameInterceptor
 	info        *ConnInfo
 }
@@ -77,9 +89,10 @@ var (
 
 func NewSafeConn(conn *websocket.Conn) *SafeConn {
 	sc := &SafeConn{
-		conn: conn,
-		mu:   sync.Mutex{},
-		ID:   time.Now().UnixNano() + nextConnID.Add(1),
+		conn:      conn,
+		mu:        sync.Mutex{},
+		ID:        time.Now().UnixNano() + nextConnID.Add(1),
+		closeDone: make(chan struct{}),
 	}
 	activeMu.Lock()
 	activeConns[sc] = struct{}{}
@@ -108,10 +121,16 @@ func CloseAll() {
 // SetInterceptor attaches the hook provider and the connection identity. It
 // must be called before any frame is read or written.
 func (sc *SafeConn) SetInterceptor(info *ConnInfo, interceptor FrameInterceptor) {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
+	sc.hookMu.Lock()
+	defer sc.hookMu.Unlock()
 	sc.info = info
 	sc.interceptor = interceptor
+}
+
+func (sc *SafeConn) hookState() (FrameInterceptor, *ConnInfo) {
+	sc.hookMu.Lock()
+	defer sc.hookMu.Unlock()
+	return sc.interceptor, sc.info
 }
 
 // readFrame reads one frame and runs the wsMessage hook chain. Frames
@@ -123,9 +142,7 @@ func (sc *SafeConn) readFrame() (int, []byte, error) {
 		if err != nil {
 			return 0, nil, err
 		}
-		sc.mu.Lock()
-		interceptor, info := sc.interceptor, sc.info
-		sc.mu.Unlock()
+		interceptor, info := sc.hookState()
 		if interceptor == nil || info == nil {
 			return messageType, data, nil
 		}
@@ -141,17 +158,29 @@ func (sc *SafeConn) readFrame() (int, []byte, error) {
 
 // writeFrame runs the wsSend hook chain then writes one frame. A dropped
 // frame is silently skipped; a nil interceptor writes through immediately.
+// Every write carries writeDeadline so a half-open peer fails fast instead of
+// pinning sc.mu behind an unresponsive socket.
 func (sc *SafeConn) writeFrame(messageType int, data []byte) error {
+	interceptor, info := sc.hookState()
+	newType, newData := messageType, data
+	if interceptor != nil && info != nil {
+		var drop bool
+		newType, newData, drop = interceptor.OnSend(info, messageType, data)
+		if drop {
+			return nil
+		}
+	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if sc.interceptor == nil || sc.info == nil {
-		return sc.conn.WriteMessage(messageType, data)
+	return sc.writeFrameLocked(newType, newData)
+}
+
+func (sc *SafeConn) writeFrameLocked(messageType int, data []byte) error {
+	deadline := time.Now().Add(writeDeadline)
+	if err := sc.conn.SetWriteDeadline(deadline); err != nil {
+		return err
 	}
-	newType, newData, drop := sc.interceptor.OnSend(sc.info, messageType, data)
-	if drop {
-		return nil
-	}
-	return sc.conn.WriteMessage(newType, newData)
+	return sc.conn.WriteMessage(messageType, data)
 }
 
 func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {
@@ -168,21 +197,26 @@ func (sc *SafeConn) WriteJSON(v interface{}) error {
 	return sc.writeFrame(websocket.TextMessage, buf.Bytes())
 }
 
+// Close shuts the underlying socket immediately without waiting for the write
+// mutex. A data write blocked in the kernel on a half-open peer must never
+// deadlock cleanup: closing the socket interrupts that write, after which the
+// writer releases sc.mu on its own. OnClose runs exactly once.
 func (sc *SafeConn) Close() error {
 	activeMu.Lock()
 	delete(activeConns, sc)
 	activeMu.Unlock()
 
-	sc.mu.Lock()
-	if sc.closed {
-		sc.mu.Unlock()
-		return nil
-	}
-	sc.closed = true
-	interceptor, info := sc.interceptor, sc.info
-	sc.interceptor = nil // run OnClose exactly once
-	err := sc.conn.Close()
-	sc.mu.Unlock()
+	var err error
+	var interceptor FrameInterceptor
+	var info *ConnInfo
+	sc.closeOnce.Do(func() {
+		close(sc.closeDone)
+		sc.hookMu.Lock()
+		interceptor, info = sc.interceptor, sc.info
+		sc.interceptor = nil // run OnClose exactly once
+		sc.hookMu.Unlock()
+		err = sc.conn.Close()
+	})
 	if interceptor != nil && info != nil {
 		interceptor.OnClose(info)
 	}
@@ -219,13 +253,27 @@ func (sc *SafeConn) SetPongHandler(handler func(string) error) {
 	sc.conn.SetPongHandler(handler)
 }
 
+// WriteControl sends a control frame after the wsSend hook chain. gorilla
+// serializes control-frame writes through its own channel lock independently
+// of the data writer state, so this path neither takes sc.mu nor spawns a
+// helper goroutine. A zero deadline defaults to writeDeadline.
 func (sc *SafeConn) WriteControl(messageType int, data []byte, deadline time.Time) error {
-	return sc.conn.WriteControl(messageType, data, deadline)
+	interceptor, info := sc.hookState()
+	newType, newData := messageType, data
+	if interceptor != nil && info != nil {
+		var drop bool
+		newType, newData, drop = interceptor.OnSend(info, messageType, data)
+		if drop {
+			return nil
+		}
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(writeDeadline)
+	}
+	return sc.conn.WriteControl(newType, newData, deadline)
 }
 
 func (sc *SafeConn) GetConn() *websocket.Conn {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
 	return sc.conn
 }
 
