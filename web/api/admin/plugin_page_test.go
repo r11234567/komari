@@ -394,15 +394,20 @@ func TestServePluginPageInlinesSiblingAssetsSafely(t *testing.T) {
 		"komari-plugin.json": `{"name":"GFW Assets","short":"gfw-assets","version":"1.0.0","pages":[{"file":"pages/overview.html","title":"Overview","visibility":"admin"}]}`,
 		"script.js":          `function load(){}`,
 		"pages/overview.html": `<!doctype html><html><head>` +
+			`<!-- <script src="./debug.js"></script> -->` +
 			`<link rel="stylesheet" href="./style.css">` +
+			`<script>window.__FAKE_BODY = "</body>"; window.__FAKE_TAG = '<script src="./fake.js"></script>';</script>` +
 			`<script src="./app.js"></script>` +
 			`<script defer src="./later.js"></script>` +
 			`<script src="../script.js"></script>` +
 			`<script src="https://cdn.example.com/external.js"></script>` +
 			`</head><body><h1>GFW</h1></body></html>`,
-		"pages/style.css": `body { color: rgb(1, 2, 3); } /* </style> */`,
-		"pages/app.js":    `window.__APP_READY = "</script><!--ok-->";`,
+		"pages/style.css": `@import "./base.css"; body { color: rgb(1, 2, 3); } /* </style> */`,
+		"pages/base.css":  `h1 { font-weight: 700; }`,
+		"pages/app.js":    `window.__APP_READY = "</script><!--ok-->"; window.__ANNEX_B = (1 <!-- 0 ? 1 : 0);`,
 		"pages/later.js":  `window.__DEFERRED_READY = true;`,
+		"pages/debug.js":  `window.__SHOULD_NOT_INLINE = true;`,
+		"pages/fake.js":   `window.__SHOULD_NOT_INLINE_FAKE = true;`,
 	} {
 		entry, err := zw.Create(name)
 		require.NoError(t, err)
@@ -427,14 +432,22 @@ func TestServePluginPageInlinesSiblingAssetsSafely(t *testing.T) {
 	require.Contains(t, rec.Header().Get("Content-Security-Policy"), "sandbox")
 	require.NotContains(t, rec.Header().Get("Content-Security-Policy"), "allow-same-origin")
 	htmlBody := rec.Body.String()
-	require.Contains(t, htmlBody, "<style>\nbody { color: rgb(1, 2, 3); }")
+	require.Contains(t, htmlBody, "<style>\nh1 { font-weight: 700; } body { color: rgb(1, 2, 3); }")
 	require.Contains(t, htmlBody, `<\/style>`)
-	require.Contains(t, htmlBody, `window.__APP_READY = "<\/script><\!--ok-->";`)
+	require.Contains(t, htmlBody, `window.__APP_READY = "<\/script><!--ok-->";`)
+	require.Contains(t, htmlBody, `window.__ANNEX_B = (1 <!-- 0 ? 1 : 0);`)
+	require.Contains(t, htmlBody, `<!-- <script src="./debug.js"></script> -->`)
+	require.Contains(t, htmlBody, `window.__FAKE_BODY = "</body>"; window.__FAKE_TAG = '<script src="./fake.js"></script>';`)
+	require.NotContains(t, htmlBody, `window.__SHOULD_NOT_INLINE`)
 	require.NotContains(t, htmlBody, `href="./style.css"`)
 	require.NotContains(t, htmlBody, `src="./app.js"`)
 	require.Contains(t, htmlBody, `<script src="../script.js"></script>`)
 	require.NotContains(t, htmlBody, `function load(){}`)
 	require.Contains(t, htmlBody, `<script src="https://cdn.example.com/external.js"></script>`)
-	// Deferred script must land after body content.
-	require.Greater(t, strings.Index(htmlBody, "window.__DEFERRED_READY = true;"), strings.Index(htmlBody, "<h1>GFW</h1>"))
+	// Deferred script must land before the real </body>, never inside window.__FAKE_BODY.
+	deferIdx := strings.Index(htmlBody, "window.__DEFERRED_READY = true;")
+	fakeBodyIdx := strings.Index(htmlBody, "window.__FAKE_BODY")
+	realBodyCloseIdx := strings.LastIndex(htmlBody, "</body>")
+	require.Greater(t, deferIdx, fakeBodyIdx)
+	require.Less(t, deferIdx, realBodyCloseIdx)
 }

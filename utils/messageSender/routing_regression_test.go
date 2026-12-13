@@ -86,7 +86,8 @@ func TestPluginNotificationRoutesAndUpgradedFallback(t *testing.T) {
 		})
 	})
 
-	// Upgraded install without explicit "plugin" route falls back to active routes.
+	// Upgraded install without explicit "plugin" route backfills a single primary channel (never broadcasting union)
+	// and persists it for the admin settings UI so saving other alert rows keeps plugin routes intact.
 	require.NoError(t, SaveSettings(map[string]any{
 		config.NotificationMethodKey: "none",
 		config.NotificationRoutesKey: map[string][]string{
@@ -97,7 +98,13 @@ func TestPluginNotificationRoutesAndUpgradedFallback(t *testing.T) {
 	}))
 	channels, err := PluginNotificationChannels()
 	require.NoError(t, err)
-	require.Equal(t, []string{"email", "telegram"}, channels)
+	require.Equal(t, []string{"telegram"}, channels)
+
+	persistedRoutes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
+	require.NoError(t, err)
+	persistedPlugin, hasPlugin := persistedRoutes[KindPlugin]
+	require.True(t, hasPlugin)
+	require.Equal(t, []string{"telegram"}, persistedPlugin)
 
 	// Explicit "plugin" route overrides fallback, including explicit empty disable.
 	require.NoError(t, SaveSettings(map[string]any{

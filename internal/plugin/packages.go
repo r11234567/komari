@@ -287,9 +287,11 @@ func migrateLegacyReview(p *PackageReview) bool {
 }
 
 // recheckLegacyPackageReview re-evaluates an already-stored V1 package review
-// against its installed entrypoint on disk when static classification rules
-// become more accurate (for example dropping false-positive SDK schema matches
-// or raising a network command from Tier 0 to Tier 1).
+// when static classification rules improve (for example clearing SDK schema
+// false positives, raising an overlooked command, or downgrading a resolved
+// false-positive tier). When the signed/content-addressed .zip archive is still
+// retained in .packages/, full archive extraction verifies multi-module require()
+// dependencies rather than only checking EntrySHA256 on disk.
 func recheckLegacyPackageReview(p *PackageReview) bool {
 	if p == nil || p.Plugin.APIVersion >= 2 || !p.Plugin.Permissions.AllowSystemRPC || p.EntrySHA256 == "" {
 		return false
@@ -298,8 +300,21 @@ func recheckLegacyPackageReview(p *PackageReview) bool {
 	if !filepath.IsLocal(entry) {
 		return false
 	}
-	pluginDir := filepath.Join(datadir.Resolve(DataDir), p.Plugin.Short)
-	root, err := os.OpenRoot(pluginDir)
+
+	var reviewDir string
+	if zipPath := packagePath(p.Digest, ".zip"); validDigest(p.Digest) {
+		if actualDigest, err := digestFile(zipPath); err == nil && actualDigest == p.Digest {
+			if _, unpackedDir, err := unpackPackage(zipPath); err == nil {
+				reviewDir = unpackedDir
+				defer os.RemoveAll(unpackedDir)
+			}
+		}
+	}
+	if reviewDir == "" {
+		reviewDir = filepath.Join(datadir.Resolve(DataDir), p.Plugin.Short)
+	}
+
+	root, err := os.OpenRoot(reviewDir)
 	if err != nil {
 		return false
 	}
@@ -313,18 +328,22 @@ func recheckLegacyPackageReview(p *PackageReview) bool {
 	if err != nil || len(source) > 4<<20 || scriptSHA256(source) != p.EntrySHA256 {
 		return false
 	}
-	_, exports, rec := reviewedLegacyExec(pluginDir, p.Plugin.Entry, source)
+	_, exports, rec := reviewedLegacyExec(reviewDir, p.Plugin.Entry, source)
 	changed := false
-	if rec == ExecutionTierUnspecified && p.RecommendedExecutionTier != ExecutionTierUnspecified {
-		p.RecommendedExecutionTier = ExecutionTierUnspecified
-		p.ApprovedExecutionTier = ExecutionTierUnspecified
-		p.LegacyExportNames = nil
-		changed = true
-	} else if rec > p.RecommendedExecutionTier {
+	if rec != p.RecommendedExecutionTier {
 		p.RecommendedExecutionTier = rec
 		changed = true
 	}
-	if len(exports) > 0 && len(p.LegacyExportNames) == 0 && rec != ExecutionTierUnspecified {
+	if rec == ExecutionTierUnspecified {
+		if p.ApprovedExecutionTier != ExecutionTierUnspecified {
+			p.ApprovedExecutionTier = ExecutionTierUnspecified
+			changed = true
+		}
+		if len(p.LegacyExportNames) > 0 {
+			p.LegacyExportNames = nil
+			changed = true
+		}
+	} else if len(exports) > 0 && len(p.LegacyExportNames) == 0 {
 		p.LegacyExportNames = exports
 		changed = true
 	}
@@ -358,7 +377,7 @@ func migrateLegacyPackages() error {
 			continue
 		}
 		changed := migrateLegacyReview(&stored)
-		if recheckLegacyPackageReview(&stored) {
+		if !changed && recheckLegacyPackageReview(&stored) {
 			changed = true
 		}
 		if changed {

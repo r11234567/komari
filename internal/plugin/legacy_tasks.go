@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -102,34 +103,195 @@ func collectObjectPropertyStringKeys(script syntax.Node) map[*syntax.StringLit]b
 	return keys
 }
 
+const commandPosPrefix = `(?:^|[\n;|&('"` + "`" + `]|\$\(|&&|\|\|)\s*(?:(?:sudo|env\s+[A-Za-z_][A-Za-z0-9_]*=\S+|command|builtin|timeout\s+\S+)\s+)*`
+
+var (
+	reTier2Command = regexp.MustCompile(`(?i)` + commandPosPrefix + `(?:` +
+		`systemctl(?:\s|$)|` +
+		`service\s+[a-z0-9_.@-]+\s+(?:start|stop|restart|reload|force-reload|status|enable|disable|mask|unmask)(?:\s|$)|` +
+		`apt-get(?:\s|$)|apt\s+(?:install|remove|purge|autoremove|update|upgrade|full-upgrade|dist-upgrade|edit-sources)(?:\s|$)|aptitude\s+(?:install|remove|purge|safe-upgrade)(?:\s|$)|` +
+		`(?:yum|dnf)\s+(?:install|remove|update|upgrade|erase|reinstall)(?:\s|$)|apk\s+(?:add|del|upgrade)(?:\s|$)|pacman\s+-[su]|zypper\s+(?:in|install|rm|remove|up|update)(?:\s|$)|` +
+		`(?:iptables|ip6tables|ebtables|arptables|firewall-cmd)(?:\s|$)|nft\s+(?:list|add|delete|flush|table|chain|rule)(?:\s|$)|ufw\s+(?:allow|deny|reject|enable|disable|status|reset|reload|delete)(?:\s|$)|` +
+		`sysctl\s+-w(?:\s|$)|crontab(?:\s|$)|useradd(?:\s|$)|usermod(?:\s|$)|userdel(?:\s|$)|groupadd(?:\s|$)|passwd(?:\s|$)|chpasswd(?:\s|$)|` +
+		`(?:nohup|setsid)\s+\S+` +
+		`)`)
+	reTier2HostPath = regexp.MustCompile(`(?i)(?:/etc/(?:systemd/|init\.d/|cron\.|crontab\b|sudoers(?:\.d/)?|ssh/sshd_config|nginx/|caddy/|apache2/|sysctl(?:\.conf|\.d/))|/usr/local/bin/)`)
+	reTier2EtcWrite = regexp.MustCompile(`(?i)(?:(?:>|>>)\s*|\b(?:tee\s+(?:-a\s+)?|rm\s+(?:-[a-zA-Z]+\s+)*|mkdir\s+(?:-p\s+)?|chmod\s+(?:-[a-zA-Z]+(?:\s+)?)*\S+\s+|chown\s+(?:-[a-zA-Z]+\s+)*\S+\s+|sed\s+-i[^\n]*\s+|(?:cp|mv|ln|install)\s+[^\n]*\s+))/etc/[a-z0-9_.-]`)
+
+	reTier1DirectTool = regexp.MustCompile(`(?i)(?:\b(?:mediaunlocktest|unlock-test|speedtest-cli|speedtest|iperf3?)\b|bash\s+<\s*\(\s*curl\b)`)
+	reTier1Command    = regexp.MustCompile(`(?i)` + commandPosPrefix + `(?:` +
+		`(?:curl|wget)\s+\S+|` +
+		`ping6?\s+(?:-[0-9a-zA-Z]+|[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+)|` +
+		`(?:nc|ncat|netcat|socat)\s+(?:-[a-zA-Z]+\s+)*\S+\s+\d+|` +
+		`(?:dig|nslookup|traceroute6?|tracepath|mtr)\s+\S+` +
+		`)`)
+)
+
 func containsTier2HostMarker(text string) bool {
-	lower := " " + strings.ToLower(text) + " "
-	for _, marker := range []string{
-		"systemctl", "service ", "/etc/systemd/",
-		"apt-get", "apt ", "yum ", "dnf ", "apk add",
-		"iptables", "nft ", "ufw ", "sysctl -w",
-		"crontab", "/usr/local/bin/", "/etc/",
-		"nohup ", "useradd", "usermod", "passwd",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
+	return reTier2Command.MatchString(text) || reTier2HostPath.MatchString(text) || reTier2EtcWrite.MatchString(text)
 }
 
 func containsTier1NetworkMarker(text string) bool {
-	lower := " " + strings.ToLower(text) + " "
-	for _, marker := range []string{
-		"curl ", "wget ", "bash <(curl", "ping ", "nc ", "netcat ",
-		"dig ", "nslookup ", "traceroute ", "mtr ",
-		"speedtest", "iperf", "mediaunlocktest", "unlock-test",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
+	return reTier1DirectTool.MatchString(text) || reTier1Command.MatchString(text)
+}
+
+type localStringBindings struct {
+	byBinding map[*syntax.Binding][]syntax.Expr
+	byName    map[string][]syntax.Expr
+}
+
+func collectLocalStringBindings(script syntax.Node) localStringBindings {
+	bindings := localStringBindings{
+		byBinding: make(map[*syntax.Binding][]syntax.Expr),
+		byName:    make(map[string][]syntax.Expr),
 	}
-	return false
+	record := func(target syntax.Pattern, val syntax.Expr) {
+		if val == nil {
+			return
+		}
+		id, ok := target.(*syntax.Ident)
+		if !ok {
+			return
+		}
+		if id.Binding != nil {
+			bindings.byBinding[id.Binding] = append(bindings.byBinding[id.Binding], val)
+		}
+		bindings.byName[id.Name] = append(bindings.byName[id.Name], val)
+	}
+	syntax.Inspect(script, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.VarDecl:
+			for _, d := range n.Decls {
+				record(d.Target, d.Init)
+			}
+		case *syntax.AssignExpr:
+			if n.Op == syntax.Assign || n.Op == syntax.AddAssign {
+				record(n.Target, n.Value)
+			}
+		}
+		return true
+	})
+	return bindings
+}
+
+func resolveCommandTexts(expr syntax.Expr, bindings localStringBindings, visiting map[*syntax.Ident]bool, depth int) []string {
+	if expr == nil || depth > 8 {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *syntax.StringLit:
+		return []string{e.Value}
+	case *syntax.TemplateLit:
+		var parts []string
+		for i, q := range e.Quasis {
+			if q.Cooked != "" {
+				parts = append(parts, q.Cooked)
+			}
+			if i < len(e.Exprs) {
+				if sub := resolveCommandTexts(e.Exprs[i], bindings, visiting, depth+1); len(sub) > 0 {
+					parts = append(parts, sub[0])
+				} else {
+					parts = append(parts, " ")
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return []string{strings.Join(parts, "")}
+	case *syntax.BinaryExpr:
+		if e.Op != syntax.Plus {
+			return nil
+		}
+		left := resolveCommandTexts(e.X, bindings, visiting, depth+1)
+		right := resolveCommandTexts(e.Y, bindings, visiting, depth+1)
+		if len(left) == 0 {
+			return right
+		}
+		if len(right) == 0 {
+			return left
+		}
+		out := make([]string, 0, len(left)*len(right))
+		for _, l := range left {
+			for _, r := range right {
+				out = append(out, l+r)
+			}
+		}
+		return out
+	case *syntax.ArrayLit:
+		var parts []string
+		for _, el := range e.Elems {
+			if sub := resolveCommandTexts(el, bindings, visiting, depth+1); len(sub) > 0 {
+				parts = append(parts, sub[0])
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return []string{strings.Join(parts, " ")}
+	case *syntax.CallExpr:
+		mem, ok := e.Callee.(*syntax.MemberExpr)
+		if !ok || mem.Computed {
+			return nil
+		}
+		prop, ok := mem.Prop.(*syntax.Ident)
+		if !ok || prop.Name != "join" {
+			return nil
+		}
+		arr, ok := mem.Object.(*syntax.ArrayLit)
+		if !ok {
+			return nil
+		}
+		sep := ","
+		if len(e.Args) > 0 {
+			if args := resolveCommandTexts(e.Args[0], bindings, visiting, depth+1); len(args) > 0 {
+				sep = args[0]
+			}
+		}
+		var parts []string
+		for _, el := range arr.Elems {
+			if sub := resolveCommandTexts(el, bindings, visiting, depth+1); len(sub) > 0 {
+				parts = append(parts, sub[0])
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return []string{strings.Join(parts, sep)}
+	case *syntax.Ident:
+		if visiting[e] {
+			return nil
+		}
+		visiting[e] = true
+		defer delete(visiting, e)
+		var exprs []syntax.Expr
+		if e.Binding != nil {
+			exprs = bindings.byBinding[e.Binding]
+		}
+		if len(exprs) == 0 {
+			exprs = bindings.byName[e.Name]
+		}
+		var out []string
+		for _, rhs := range exprs {
+			out = append(out, resolveCommandTexts(rhs, bindings, visiting, depth+1)...)
+		}
+		return out
+	}
+	return nil
+}
+
+func objectPropName(prop *syntax.Property) string {
+	if prop == nil || prop.Computed {
+		return ""
+	}
+	switch k := prop.Key.(type) {
+	case *syntax.Ident:
+		return k.Name
+	case *syntax.StringLit:
+		return k.Value
+	default:
+		return ""
+	}
 }
 
 func callReferencesAdminExec(call *syntax.CallExpr) bool {
@@ -204,6 +366,32 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 			continue
 		}
 		propKeys := collectObjectPropertyStringKeys(script)
+		bindings := collectLocalStringBindings(script)
+		visiting := make(map[*syntax.Ident]bool)
+		classifyExpr := func(expr syntax.Expr, inExec bool) {
+			for _, resolved := range resolveCommandTexts(expr, bindings, visiting, 0) {
+				if tier := classifyCommandTextTier(resolved, inExec); tier > highestTier {
+					highestTier = tier
+				}
+			}
+			syntax.Inspect(expr, func(inner syntax.Node) bool {
+				switch lit := inner.(type) {
+				case *syntax.StringLit:
+					if !propKeys[lit] {
+						if tier := classifyCommandTextTier(lit.Value, inExec); tier > highestTier {
+							highestTier = tier
+						}
+					}
+				case *syntax.TemplateLit:
+					for _, text := range lit.Quasis {
+						if tier := classifyCommandTextTier(text.Cooked, inExec); tier > highestTier {
+							highestTier = tier
+						}
+					}
+				}
+				return true
+			})
+		}
 		syntax.Inspect(script, func(node syntax.Node) bool {
 			switch node := node.(type) {
 			case *syntax.StringLit:
@@ -233,23 +421,26 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 					}
 				}
 				if callReferencesAdminExec(node) {
-					syntax.Inspect(node, func(inner syntax.Node) bool {
-						switch lit := inner.(type) {
-						case *syntax.StringLit:
-							if !propKeys[lit] {
-								if tier := classifyCommandTextTier(lit.Value, true); tier > highestTier {
-									highestTier = tier
+					for _, arg := range node.Args {
+						if obj, ok := arg.(*syntax.ObjectLit); ok {
+							inspectedNamed := false
+							for _, prop := range obj.Props {
+								if name := objectPropName(prop); name == "command" || name == "cmd" || name == "script" {
+									inspectedNamed = true
+									classifyExpr(prop.Value, true)
 								}
 							}
-						case *syntax.TemplateLit:
-							for _, text := range lit.Quasis {
-								if tier := classifyCommandTextTier(text.Cooked, true); tier > highestTier {
-									highestTier = tier
+							if !inspectedNamed {
+								for _, prop := range obj.Props {
+									if objectPropName(prop) != "clients" && prop.Value != nil {
+										classifyExpr(prop.Value, true)
+									}
 								}
 							}
+							continue
 						}
-						return true
-					})
+						classifyExpr(arg, true)
+					}
 				}
 			}
 			return true
