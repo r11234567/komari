@@ -842,6 +842,26 @@ func (m *Manager) list() []Info {
 	return infos
 }
 
+func instanceHasDeclaredAdminPage(info models.Plugin) bool {
+	for _, page := range info.Pages {
+		if page.Type == models.PageTypeIframe && page.Visibility == models.PageVisibilityAdmin {
+			return true
+		}
+	}
+	if items, ok := info.Configuration.Data.([]any); ok {
+		for _, raw := range items {
+			item, ok := raw.(map[string]any)
+			if !ok || !strings.EqualFold(strings.TrimSpace(asString(item["type"])), "textbox") {
+				continue
+			}
+			if _, ok := parseConfigTextboxAdminPageFile(info.Short, item["name"]); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func instanceSplitOriginRouteScope(short string, inst *Instance) (checked bool, splitOrigin bool) {
 	if inst == nil || !inst.running() {
 		return false, false
@@ -851,12 +871,21 @@ func instanceSplitOriginRouteScope(short string, inst *Instance) (checked bool, 
 	if len(inst.statics) > 0 {
 		return true, true
 	}
-	prefix := publicPluginRoutePrefix + short + "/"
+	hasAdminPage := instanceHasDeclaredAdminPage(inst.info)
+	publicPrefix := publicPluginRoutePrefix + short + "/"
+	shortPrefix := "/" + short + "/"
 	for key := range inst.handlers {
 		method, path, ok := strings.Cut(key, " ")
-		if !ok || !isPublicPluginRoute(method, path) || !strings.HasPrefix(path, prefix) {
+		if !ok {
 			return true, true
 		}
+		if isPublicPluginRoute(method, path) && strings.HasPrefix(path, publicPrefix) {
+			continue
+		}
+		if hasAdminPage && (isScopedAdminPluginRoute(short, path) || (strings.HasPrefix(path, shortPrefix) && bridgeRoutePatternForPlugin(short, path))) {
+			continue
+		}
+		return true, true
 	}
 	return true, false
 }

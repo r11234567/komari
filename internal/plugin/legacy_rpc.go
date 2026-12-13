@@ -58,6 +58,13 @@ var legacyOperations = map[string]legacyOperation{
 		for k, v := range values {
 			out[k] = v
 		}
+		method, _ := out[config.NotificationMethodKey].(string)
+		method = strings.TrimSpace(method)
+		if method == "" || method == "none" || method == "empty" {
+			if channels, err := messageSender.PluginNotificationChannels(); err == nil && len(channels) > 0 {
+				out[config.NotificationMethodKey] = channels[0]
+			}
+		}
 		out["metric_table_prefix"] = "metric_"
 		return out, nil
 	},
@@ -276,7 +283,15 @@ func (b *legacyNotificationBudget) send(ctx context.Context, req *rpc.JsonRpcReq
 		return rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	impliedKind := messageSender.KindForEvent(event.Event)
-	if strings.EqualFold(strings.TrimSpace(event.Event), "login") || (event.Kind != "" && event.Kind != impliedKind) {
+	if strings.EqualFold(strings.TrimSpace(event.Event), "login") {
+		return rpc.MakeError(rpc.PermissionDenied, "notification kind unavailable to plugins", nil)
+	}
+	if impliedKind == "" {
+		if event.Kind != "" && event.Kind != messageSender.KindPlugin {
+			return rpc.MakeError(rpc.PermissionDenied, "notification kind unavailable to plugins", nil)
+		}
+		event.Kind = messageSender.KindPlugin
+	} else if event.Kind != "" && event.Kind != impliedKind {
 		return rpc.MakeError(rpc.PermissionDenied, "notification kind unavailable to plugins", nil)
 	}
 	if len(event.Event) > 128 || len(event.Message) > 24<<10 || len(event.Emoji) > 64 || len(event.Clients) > 64 {
