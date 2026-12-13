@@ -373,3 +373,68 @@ func TestOriginalV1AdminPagesUseOnlyTheirApprovedBridgeMethods(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+func TestServePluginPageInlinesSiblingAssetsSafely(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, plugin.CloseAll())
+	oldDir, oldStorage := plugin.DataDir, plugin.StorageDir
+	plugin.DataDir = t.TempDir()
+	plugin.StorageDir = t.TempDir()
+	t.Cleanup(func() {
+		_ = plugin.CloseAll()
+		plugin.DataDir = oldDir
+		plugin.StorageDir = oldStorage
+	})
+
+	zipPath := filepath.Join(t.TempDir(), "gfw-assets.zip")
+	f, err := os.Create(zipPath)
+	require.NoError(t, err)
+	zw := zip.NewWriter(f)
+	for name, body := range map[string]string{
+		"komari-plugin.json": `{"name":"GFW Assets","short":"gfw-assets","version":"1.0.0","pages":[{"file":"pages/overview.html","title":"Overview","visibility":"admin"}]}`,
+		"script.js":          `function load(){}`,
+		"pages/overview.html": `<!doctype html><html><head>` +
+			`<link rel="stylesheet" href="./style.css">` +
+			`<script src="./app.js"></script>` +
+			`<script defer src="./later.js"></script>` +
+			`<script src="../script.js"></script>` +
+			`<script src="https://cdn.example.com/external.js"></script>` +
+			`</head><body><h1>GFW</h1></body></html>`,
+		"pages/style.css": `body { color: rgb(1, 2, 3); } /* </style> */`,
+		"pages/app.js":    `window.__APP_READY = "</script><!--ok-->";`,
+		"pages/later.js":  `window.__DEFERRED_READY = true;`,
+	} {
+		entry, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = entry.Write([]byte(body))
+		require.NoError(t, err)
+	}
+	require.NoError(t, zw.Close())
+	require.NoError(t, f.Close())
+
+	plugin.Init(gin.New())
+	_, err = plugin.InstallZip(zipPath)
+	require.NoError(t, err)
+	require.NoError(t, plugin.SetEnabled("gfw-assets", true, true))
+
+	r := gin.New()
+	r.GET("/api/admin/plugin/:short/*filepath", ServePluginFile)
+
+	// Without an admin cookie, ServePluginFile falls back to ServeSandboxedPluginPage.
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/admin/plugin/gfw-assets/pages/overview.html", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Header().Get("Content-Security-Policy"), "sandbox")
+	require.NotContains(t, rec.Header().Get("Content-Security-Policy"), "allow-same-origin")
+	htmlBody := rec.Body.String()
+	require.Contains(t, htmlBody, "<style>\nbody { color: rgb(1, 2, 3); }")
+	require.Contains(t, htmlBody, `<\/style>`)
+	require.Contains(t, htmlBody, `window.__APP_READY = "<\/script><\!--ok-->";`)
+	require.NotContains(t, htmlBody, `href="./style.css"`)
+	require.NotContains(t, htmlBody, `src="./app.js"`)
+	require.Contains(t, htmlBody, `<script src="../script.js"></script>`)
+	require.NotContains(t, htmlBody, `function load(){}`)
+	require.Contains(t, htmlBody, `<script src="https://cdn.example.com/external.js"></script>`)
+	// Deferred script must land after body content.
+	require.Greater(t, strings.Index(htmlBody, "window.__DEFERRED_READY = true;"), strings.Index(htmlBody, "<h1>GFW</h1>"))
+}

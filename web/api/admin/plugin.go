@@ -168,6 +168,7 @@ func serveLegacyBridgedPage(c *gin.Context, short, name, session string) bool {
 		c.Status(http.StatusBadRequest)
 		return true
 	}
+	document = security.InlineSandboxedPageAssets(short, name, document, plugin.OpenAdminPageFile)
 	// Keep the original doctype ahead of the compatibility script.
 	index := 0
 	if first := bytes.IndexByte(document, '>'); first >= 0 && strings.EqualFold(strings.TrimSpace(string(document[:first])), "<!doctype html") {

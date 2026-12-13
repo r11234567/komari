@@ -73,3 +73,50 @@ func TestDigestWindowValidationAndFlushRechecksPolicy(t *testing.T) {
 	require.True(t, enabled)
 	require.Equal(t, 5*time.Second, window)
 }
+
+func TestPluginNotificationRoutesAndUpgradedFallback(t *testing.T) {
+	oldRoutes, _ := config.GetAs[map[string][]string](config.NotificationRoutesKey, map[string][]string{})
+	oldMigrated, _ := config.GetAs[bool](config.NotificationRoutesMigratedKey, false)
+	oldMethod, _ := config.GetAs[string](config.NotificationMethodKey, "none")
+	t.Cleanup(func() {
+		_ = config.SetMany(map[string]any{
+			config.NotificationRoutesKey:         oldRoutes,
+			config.NotificationRoutesMigratedKey: oldMigrated,
+			config.NotificationMethodKey:         oldMethod,
+		})
+	})
+
+	// Upgraded install without explicit "plugin" route falls back to active routes.
+	require.NoError(t, SaveSettings(map[string]any{
+		config.NotificationMethodKey: "none",
+		config.NotificationRoutesKey: map[string][]string{
+			KindOffline: {"telegram"},
+			KindOnline:  {"email"},
+		},
+		config.NotificationRoutesMigratedKey: true,
+	}))
+	channels, err := PluginNotificationChannels()
+	require.NoError(t, err)
+	require.Equal(t, []string{"email", "telegram"}, channels)
+
+	// Explicit "plugin" route overrides fallback, including explicit empty disable.
+	require.NoError(t, SaveSettings(map[string]any{
+		config.NotificationRoutesKey: map[string][]string{
+			KindOffline: {"telegram"},
+			KindPlugin:  {"email"},
+		},
+	}))
+	channels, err = PluginNotificationChannels()
+	require.NoError(t, err)
+	require.Equal(t, []string{"email"}, channels)
+
+	require.NoError(t, SaveSettings(map[string]any{
+		config.NotificationRoutesKey: map[string][]string{
+			KindOffline: {"telegram"},
+			KindPlugin:  {},
+		},
+	}))
+	channels, err = PluginNotificationChannels()
+	require.NoError(t, err)
+	require.Empty(t, channels)
+}

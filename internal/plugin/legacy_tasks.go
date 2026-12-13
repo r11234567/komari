@@ -89,6 +89,82 @@ func containsIPQAMarker(text string) bool {
 		strings.Contains(text, "/exports/ipqa")
 }
 
+func collectObjectPropertyStringKeys(script syntax.Node) map[*syntax.StringLit]bool {
+	keys := make(map[*syntax.StringLit]bool)
+	syntax.Inspect(script, func(node syntax.Node) bool {
+		if prop, ok := node.(*syntax.Property); ok && !prop.Computed {
+			if keyLit, ok := prop.Key.(*syntax.StringLit); ok {
+				keys[keyLit] = true
+			}
+		}
+		return true
+	})
+	return keys
+}
+
+func containsTier2HostMarker(text string) bool {
+	lower := " " + strings.ToLower(text) + " "
+	for _, marker := range []string{
+		"systemctl", "service ", "/etc/systemd/",
+		"apt-get", "apt ", "yum ", "dnf ", "apk add",
+		"iptables", "nft ", "ufw ", "sysctl -w",
+		"crontab", "/usr/local/bin/", "/etc/",
+		"nohup ", "useradd", "usermod", "passwd",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsTier1NetworkMarker(text string) bool {
+	lower := " " + strings.ToLower(text) + " "
+	for _, marker := range []string{
+		"curl ", "wget ", "bash <(curl", "ping ", "nc ", "netcat ",
+		"dig ", "nslookup ", "traceroute ", "mtr ",
+		"speedtest", "iperf", "mediaunlocktest", "unlock-test",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func callReferencesAdminExec(call *syntax.CallExpr) bool {
+	matched := false
+	for _, arg := range call.Args {
+		switch a := arg.(type) {
+		case *syntax.StringLit:
+			if a.Value == "admin:exec" {
+				matched = true
+			}
+		case *syntax.TemplateLit:
+			if len(a.Quasis) == 1 && a.Quasis[0].Cooked == "admin:exec" {
+				matched = true
+			}
+		}
+	}
+	return matched
+}
+
+func classifyCommandTextTier(text string, inExecCall bool) uint32 {
+	if containsTier2HostMarker(text) {
+		return ExecutionTierHostUnsandboxed
+	}
+	if containsTier1NetworkMarker(text) {
+		return ExecutionTierSandboxNetwork
+	}
+	if inExecCall {
+		lower := strings.ToLower(text)
+		if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
+			return ExecutionTierSandboxNetwork
+		}
+	}
+	return ExecutionTierUnspecified
+}
+
 func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, uint32) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -100,6 +176,7 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 	const maxReviewModules = 48
 	seenExec := false
 	seenIPQA := false
+	highestTier := ExecutionTierUnspecified
 	seen := map[string]bool{filepath.Clean(entry): true}
 	pending := []string{filepath.Clean(entry)}
 	budget := maxReviewBytes
@@ -126,17 +203,27 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 		if err != nil {
 			continue
 		}
+		propKeys := collectObjectPropertyStringKeys(script)
 		syntax.Inspect(script, func(node syntax.Node) bool {
 			switch node := node.(type) {
 			case *syntax.StringLit:
+				if propKeys[node] {
+					return true
+				}
 				seenExec = seenExec || node.Value == "admin:exec"
 				seenIPQA = seenIPQA || containsIPQAMarker(node.Value)
+				if tier := classifyCommandTextTier(node.Value, false); tier > highestTier {
+					highestTier = tier
+				}
 			case *syntax.TemplateLit:
 				if len(node.Quasis) == 1 && node.Quasis[0].Cooked == "admin:exec" {
 					seenExec = true
 				}
 				for _, text := range node.Quasis {
 					seenIPQA = seenIPQA || containsIPQAMarker(text.Cooked)
+					if tier := classifyCommandTextTier(text.Cooked, false); tier > highestTier {
+						highestTier = tier
+					}
 				}
 			case *syntax.CallExpr:
 				for _, module := range legacyRequiredModules(file, node) {
@@ -144,6 +231,25 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 						seen[module] = true
 						pending = append(pending, module)
 					}
+				}
+				if callReferencesAdminExec(node) {
+					syntax.Inspect(node, func(inner syntax.Node) bool {
+						switch lit := inner.(type) {
+						case *syntax.StringLit:
+							if !propKeys[lit] {
+								if tier := classifyCommandTextTier(lit.Value, true); tier > highestTier {
+									highestTier = tier
+								}
+							}
+						case *syntax.TemplateLit:
+							for _, text := range lit.Quasis {
+								if tier := classifyCommandTextTier(text.Cooked, true); tier > highestTier {
+									highestTier = tier
+								}
+							}
+						}
+						return true
+					})
 				}
 			}
 			return true
@@ -154,7 +260,10 @@ func reviewedLegacyExec(dir, entry string, source []byte) ([]string, []string, u
 		if seenIPQA {
 			legacyExports = []string{"ipqa"}
 		}
-		return []string{}, legacyExports, ExecutionTierSandboxOffline
+		if highestTier == ExecutionTierUnspecified {
+			highestTier = ExecutionTierSandboxOffline
+		}
+		return []string{}, legacyExports, highestTier
 	}
 	return []string{}, nil, ExecutionTierUnspecified
 }

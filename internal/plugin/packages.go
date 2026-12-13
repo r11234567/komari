@@ -286,6 +286,51 @@ func migrateLegacyReview(p *PackageReview) bool {
 	return true
 }
 
+// recheckLegacyPackageReview re-evaluates an already-stored V1 package review
+// against its installed entrypoint on disk when static classification rules
+// become more accurate (for example dropping false-positive SDK schema matches
+// or raising a network command from Tier 0 to Tier 1).
+func recheckLegacyPackageReview(p *PackageReview) bool {
+	if p == nil || p.Plugin.APIVersion >= 2 || !p.Plugin.Permissions.AllowSystemRPC || p.EntrySHA256 == "" {
+		return false
+	}
+	entry := filepath.Clean(strings.TrimPrefix(p.Plugin.Entry, "/"))
+	if !filepath.IsLocal(entry) {
+		return false
+	}
+	pluginDir := filepath.Join(datadir.Resolve(DataDir), p.Plugin.Short)
+	root, err := os.OpenRoot(pluginDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	f, err := root.Open(entry)
+	if err != nil {
+		return false
+	}
+	source, err := io.ReadAll(io.LimitReader(f, (4<<20)+1))
+	_ = f.Close()
+	if err != nil || len(source) > 4<<20 || scriptSHA256(source) != p.EntrySHA256 {
+		return false
+	}
+	_, exports, rec := reviewedLegacyExec(pluginDir, p.Plugin.Entry, source)
+	changed := false
+	if rec == ExecutionTierUnspecified && p.RecommendedExecutionTier != ExecutionTierUnspecified {
+		p.RecommendedExecutionTier = ExecutionTierUnspecified
+		p.ApprovedExecutionTier = ExecutionTierUnspecified
+		p.LegacyExportNames = nil
+		changed = true
+	} else if rec > p.RecommendedExecutionTier {
+		p.RecommendedExecutionTier = rec
+		changed = true
+	}
+	if len(exports) > 0 && len(p.LegacyExportNames) == 0 && rec != ExecutionTierUnspecified {
+		p.LegacyExportNames = exports
+		changed = true
+	}
+	return changed
+}
+
 func migrateLegacyPackages() error {
 	entries, err := os.ReadDir(packageDir())
 	if err != nil {
@@ -312,7 +357,11 @@ func migrateLegacyPackages() error {
 			stored.PermissionsHash != packagePermissions(stored.Plugin.Permissions) {
 			continue
 		}
-		if migrateLegacyReview(&stored) {
+		changed := migrateLegacyReview(&stored)
+		if recheckLegacyPackageReview(&stored) {
+			changed = true
+		}
+		if changed {
 			if err := savePackage(stored); err != nil {
 				errs = append(errs, err)
 			}

@@ -3,6 +3,7 @@ package messageSender
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -44,6 +45,7 @@ const (
 	KindTrafficReportMonthly = "traffic_report_monthly"
 	KindReturnRoute          = "return_route"
 	KindMainlandReachability = "mainland_reachability"
+	KindPlugin               = "plugin"
 )
 
 // Kinds is the stable order shown in the admin notification settings.
@@ -64,6 +66,7 @@ var Kinds = []string{
 	KindTrafficReportMonthly,
 	KindReturnRoute,
 	KindMainlandReachability,
+	KindPlugin,
 }
 
 // SeedRoutes copies the previous single channel onto every kind. none and
@@ -293,7 +296,54 @@ func normalizeChannels(channels []string) ([]string, error) {
 	return out, nil
 }
 
+// PluginNotificationChannels returns the configured notification channels for
+// plugin-originated alerts. When an existing installation predates the "plugin"
+// route key, it falls back cleanly to the active legacy method or configured channels
+// while still honoring an explicit empty route saved by an administrator.
+func PluginNotificationChannels() ([]string, error) {
+	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := EnsureRoutes(); err != nil {
+			return nil, err
+		}
+		routes, err = config.GetAs[map[string][]string](config.NotificationRoutesKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if channels, ok := routes[KindPlugin]; ok {
+		return append([]string(nil), channels...), nil
+	}
+	method, err := config.GetAs[string](config.NotificationMethodKey, "none")
+	if err == nil {
+		method = strings.TrimSpace(method)
+		if method != "" && method != "none" && method != "empty" {
+			return []string{method}, nil
+		}
+	}
+	seen := make(map[string]struct{})
+	var fallback []string
+	for _, list := range routes {
+		for _, ch := range list {
+			ch = strings.TrimSpace(ch)
+			if ch == "" || ch == "none" || ch == "empty" {
+				continue
+			}
+			if _, ok := seen[ch]; ok {
+				continue
+			}
+			seen[ch] = struct{}{}
+			fallback = append(fallback, ch)
+		}
+	}
+	sort.Strings(fallback)
+	return fallback, nil
+}
+
 func storedChannels(kind string) ([]string, error) {
+	if kind == KindPlugin {
+		return PluginNotificationChannels()
+	}
 	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if err := EnsureRoutes(); err != nil {

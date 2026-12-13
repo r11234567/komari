@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -16,6 +18,7 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/komari-monitor/komari/utils/messageSender"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -290,4 +293,104 @@ func TestLegacyPluginSafeSettingsPingTasksAndSpecificResult(t *testing.T) {
 	})
 	require.NotNil(t, rpcErr)
 	require.False(t, strings.Contains(rpcErr.Message, "Linux ok"))
+}
+
+type testPluginNotifyChannel struct {
+	mu       sync.Mutex
+	received []messageSender.Notification
+}
+
+func (c *testPluginNotifyChannel) Send(_ context.Context, note messageSender.Notification, _ map[string]any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.received = append(c.received, note)
+	return nil
+}
+
+func (c *testPluginNotifyChannel) Unload() error { return nil }
+
+func TestLegacyPluginNotificationRoutingDDNSAndGFW(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+
+	channelID := "plugin-notify-test-ch"
+	ch := &testPluginNotifyChannel{}
+	require.NoError(t, messageSender.RegisterNotificationChannel(channelID, models.Configuration{}, ch))
+	t.Cleanup(func() { _ = messageSender.UnregisterNotificationChannel(channelID) })
+
+	oldEnabled, _ := config.GetAs[bool](config.NotificationEnabledKey, false)
+	oldMethod, _ := config.GetAs[string](config.NotificationMethodKey, "none")
+	oldTemplate, _ := config.GetAs[string](config.NotificationTemplateKey, "{{message}}")
+	oldRoutes, _ := config.GetAs[map[string][]string](config.NotificationRoutesKey, map[string][]string{})
+	oldMigrated, _ := config.GetAs[bool](config.NotificationRoutesMigratedKey, false)
+	t.Cleanup(func() {
+		_ = config.SetMany(map[string]any{
+			config.NotificationEnabledKey:        oldEnabled,
+			config.NotificationMethodKey:         oldMethod,
+			config.NotificationTemplateKey:       oldTemplate,
+			config.NotificationRoutesKey:         oldRoutes,
+			config.NotificationRoutesMigratedKey: oldMigrated,
+		})
+	})
+
+	require.NoError(t, messageSender.SaveSettings(map[string]any{
+		config.NotificationEnabledKey:        true,
+		config.NotificationMethodKey:         "none",
+		config.NotificationTemplateKey:       "{{event}}: {{message}}",
+		config.NotificationRoutesKey:         map[string][]string{messageSender.KindPlugin: {channelID}},
+		config.NotificationRoutesMigratedKey: true,
+	}))
+
+	db := dbcore.GetDBInstance()
+	require.NoError(t, db.Create(&models.Client{UUID: "ddns-node", Name: "Edge Node", Token: "tok-ddns"}).Error)
+	t.Cleanup(func() { _ = db.Delete(&models.Client{}, "uuid = ?", "ddns-node").Error })
+
+	pkgZip := writePluginZip(t, map[string]string{
+		manifestFile: `{"name":"NotifyTest","short":"notify-test","version":"1","permissions":{"allowSystemRPC":true}}`,
+		defaultEntry: `function load(){}`,
+	})
+	pkg, err := InstallOrStageZip(pkgZip, "upload", "", "", "test")
+	require.NoError(t, err)
+	require.NoError(t, DecidePackage(pkg.Short, pkg.Digest, "", "activate", "test", func(PackageReview) error { return nil }))
+	t.Cleanup(func() { _ = SetEnabled(pkg.Short, false, false) })
+	inst := global.instanceFor(pkg.Short)
+
+	// admin:getSettings surfaces the active plugin route channel so plugins checking
+	// notification_method do not report "未选择通知渠道" when using notification_routes.
+	settingsAny, rpcErr := global.callPluginHost(context.Background(), inst, "admin:getSettings", nil)
+	require.Nil(t, rpcErr)
+	settings := settingsAny.(map[string]any)
+	require.Equal(t, channelID, settings[config.NotificationMethodKey])
+
+	// Komari DDNS exact notification shape.
+	_, rpcErr = global.callPluginHost(context.Background(), inst, "admin:sendNotification", map[string]any{
+		"event": map[string]any{
+			"event":   "DDNS",
+			"emoji":   "🌐",
+			"message": "DDNS 更新：home.example.com → 203.0.113.10（节点 Edge Node）",
+			"time":    time.Now().UTC().Format(time.RFC3339),
+			"clients": []map[string]any{{"uuid": "ddns-node"}},
+		},
+	})
+	require.Nil(t, rpcErr)
+
+	// Komari GFW exact test notification shape (empty clients slice).
+	_, rpcErr = global.callPluginHost(context.Background(), inst, "admin:sendNotification", map[string]any{
+		"event": map[string]any{
+			"event":   "被墙检测测试通知",
+			"emoji":   "",
+			"message": "被墙检测通知通道测试。",
+			"time":    time.Now().UTC().Format(time.RFC3339),
+			"clients": []any{},
+		},
+	})
+	require.Nil(t, rpcErr)
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	require.Len(t, ch.received, 2)
+	require.Equal(t, "DDNS", ch.received[0].Event.Event)
+	require.Equal(t, messageSender.KindPlugin, ch.received[0].Event.Kind)
+	require.Equal(t, "被墙检测测试通知", ch.received[1].Event.Event)
+	require.Equal(t, messageSender.KindPlugin, ch.received[1].Event.Kind)
 }

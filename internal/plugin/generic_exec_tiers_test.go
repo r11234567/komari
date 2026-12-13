@@ -25,28 +25,39 @@ func TestReviewedLegacyExecClassifiesTiersAndCPUZeroSSH(t *testing.T) {
 	Init(gin.New())
 
 	for _, tc := range []struct {
-		short string
-		code  string
+		short    string
+		code     string
+		wantTier uint32
 	}{
 		{
-			short: "v1-tier0",
-			code:  `function ui() { return "See https://example.com/docs"; } function run(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+			short:    "v1-tier0",
+			code:     `function ui() { return "See https://example.com/docs"; } function run(c) { return admin.rpc("admin:exec", { command: "uname -a", clients: [c] }); }`,
+			wantTier: ExecutionTierSandboxOffline,
 		},
 		{
-			short: "v1-mixed",
-			code:  `function check(c) { admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); return admin.rpc("admin:exec", { command: "uname -m", clients: [c] }); }`,
+			short:    "v1-mixed",
+			code:     `function check(c) { admin.rpc("admin:exec", { command: ` + strconv.Quote(legacyCPUCommand) + `, clients: [c] }); return admin.rpc("admin:exec", { command: "uname -m", clients: [c] }); }`,
+			wantTier: ExecutionTierSandboxOffline,
 		},
 		{
-			short: "v1-ping",
-			code:  `function run(c) { return admin.rpc("admin:exec", { command: "ping -c 1 1.1.1.1", clients: [c] }); }`,
+			short:    "v1-ping",
+			code:     `function run(c) { return admin.rpc("admin:exec", { command: "ping -c 1 1.1.1.1", clients: [c] }); }`,
+			wantTier: ExecutionTierSandboxNetwork,
 		},
 		{
-			short: "v1-curl",
-			code:  `function run(c) { return admin.rpc("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`,
+			short:    "v1-curl",
+			code:     `function run(c) { return admin.rpc("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`,
+			wantTier: ExecutionTierSandboxNetwork,
 		},
 		{
-			short: "v1-systemd",
-			code:  `function run(c) { return admin.rpc("admin:exec", { command: "systemctl status komari-agent", clients: [c] }); }`,
+			short:    "v1-systemd",
+			code:     `function run(c) { return admin.rpc("admin:exec", { command: "systemctl status komari-agent", clients: [c] }); }`,
+			wantTier: ExecutionTierHostUnsandboxed,
+		},
+		{
+			short:    "v1-sdk-schema",
+			code:     `const RpcMethodSchemas = { "common:getNodes": { params: "none" }, "admin:exec": { params: "ExecParams" } }; function load() { return server.call("common:getNodes"); }`,
+			wantTier: ExecutionTierUnspecified,
 		},
 	} {
 		pkgZip := writePluginZip(t, map[string]string{
@@ -66,7 +77,7 @@ func TestReviewedLegacyExecClassifiesTiersAndCPUZeroSSH(t *testing.T) {
 				legacyTasks = r.LegacyAgentTasks
 			}
 		}
-		require.Equal(t, ExecutionTierSandboxOffline, rec, tc.short)
+		require.Equal(t, tc.wantTier, rec, tc.short)
 		require.Empty(t, legacyTasks, tc.short)
 	}
 
@@ -269,6 +280,61 @@ func TestSinglePortReadOnlyPublicRoutesSuppressSplitOriginWarning(t *testing.T) 
 
 	inst.handlers["POST /api/plugin/read-only-plugin/mutate"] = nil
 	checked, splitOrigin = instanceSplitOriginRouteScope("read-only-plugin", inst)
+	require.True(t, checked)
+	require.True(t, splitOrigin)
+
+	// Admin-page plugins with bridged routes under /<short>/* (like cf-ddns) or
+	// /api/admin/plugins/<short>/* (like komari-gfw) do not require split origin.
+	ddnsInst := &Instance{
+		info: models.Plugin{
+			Short: "cf-ddns",
+			Pages: []models.PluginPage{{File: "admin.html", Type: models.PageTypeIframe, Visibility: models.PageVisibilityAdmin}},
+		},
+		ctx:     context.Background(),
+		runtime: stubExecTestRuntime{},
+		handlers: map[string]pluginRouteCallback{
+			"GET /cf-ddns/status":  nil,
+			"PUT /cf-ddns/records": nil,
+		},
+		statics: map[string]*staticConfig{},
+	}
+	checked, splitOrigin = instanceSplitOriginRouteScope("cf-ddns", ddnsInst)
+	require.True(t, checked)
+	require.False(t, splitOrigin)
+
+	gfwInst := &Instance{
+		info: models.Plugin{
+			Short: "komari-gfw",
+			Configuration: models.Configuration{
+				Data: []any{map[string]any{"type": "textbox", "name": `<iframe src="/api/admin/plugin/komari-gfw/pages/settings.html"></iframe>`}},
+			},
+		},
+		ctx:     context.Background(),
+		runtime: stubExecTestRuntime{},
+		handlers: map[string]pluginRouteCallback{
+			"GET /api/admin/plugins/komari-gfw/overview":  nil,
+			"POST /api/admin/plugins/komari-gfw/settings": nil,
+		},
+		statics: map[string]*staticConfig{},
+	}
+	checked, splitOrigin = instanceSplitOriginRouteScope("komari-gfw", gfwInst)
+	require.True(t, checked)
+	require.False(t, splitOrigin)
+
+	// Unscoped external routes such as /api/kns/sub still require split origin.
+	knsInst := &Instance{
+		info: models.Plugin{
+			Short: "onebox-bridge",
+			Pages: []models.PluginPage{{File: "pages/admin.html", Type: models.PageTypeIframe, Visibility: models.PageVisibilityAdmin}},
+		},
+		ctx:     context.Background(),
+		runtime: stubExecTestRuntime{},
+		handlers: map[string]pluginRouteCallback{
+			"GET /api/kns/sub": nil,
+		},
+		statics: map[string]*staticConfig{},
+	}
+	checked, splitOrigin = instanceSplitOriginRouteScope("onebox-bridge", knsInst)
 	require.True(t, checked)
 	require.True(t, splitOrigin)
 }
@@ -604,6 +670,59 @@ func TestMigrateLegacyPackagesDeterministic(t *testing.T) {
 	params, ok := job.task.Parameters(job.Lease)
 	require.True(t, ok)
 	require.Equal(t, []string{"ipqa"}, params.(*pluginjobv1.SandboxExecRequest).ExportNames)
+}
+
+func TestMigrateLegacyPackagesHealsStaleSDKTierClassification(t *testing.T) {
+	withTempDataDir(t)
+	Init(gin.New())
+
+	ddnsCode := []byte(`const schemas = { "admin:exec": { params: "ExecParams" } }; function load() { server.call("common:getNodes"); }`)
+	ddnsDir := filepath.Join(datadir.Resolve(DataDir), "cf-ddns")
+	require.NoError(t, os.MkdirAll(ddnsDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(ddnsDir, "script.js"), ddnsCode, 0600))
+	ddnsPerms := models.PluginPermissions{AllowSystemRPC: true, AllowRoutes: true}
+	ddnsDigest := strings.Repeat("c", 64)
+	require.NoError(t, savePackage(PackageReview{
+		Plugin:                   models.Plugin{Name: "Komari DDNS", Short: "cf-ddns", Version: "0.3.0", Entry: "script.js", Permissions: ddnsPerms},
+		Digest:                   ddnsDigest,
+		EntrySHA256:              scriptSHA256(ddnsCode),
+		LegacyAgentTasks:         []string{},
+		RecommendedExecutionTier: ExecutionTierSandboxOffline,
+		ApprovedExecutionTier:    ExecutionTierSandboxOffline,
+		PermissionsHash:          packagePermissions(ddnsPerms),
+		Status:                   "approved",
+	}))
+
+	netCode := []byte(`function probe(c) { return server.call("admin:exec", { command: "curl -s https://example.com", clients: [c] }); }`)
+	netDir := filepath.Join(datadir.Resolve(DataDir), "net-probe")
+	require.NoError(t, os.MkdirAll(netDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(netDir, "script.js"), netCode, 0600))
+	netPerms := models.PluginPermissions{AllowSystemRPC: true}
+	netDigest := strings.Repeat("d", 64)
+	require.NoError(t, savePackage(PackageReview{
+		Plugin:                   models.Plugin{Name: "NetProbe", Short: "net-probe", Version: "1.0.0", Entry: "script.js", Permissions: netPerms},
+		Digest:                   netDigest,
+		EntrySHA256:              scriptSHA256(netCode),
+		LegacyAgentTasks:         []string{},
+		RecommendedExecutionTier: ExecutionTierSandboxOffline,
+		ApprovedExecutionTier:    ExecutionTierSandboxOffline,
+		PermissionsHash:          packagePermissions(netPerms),
+		Status:                   "approved",
+	}))
+
+	require.NoError(t, migrateLegacyPackages())
+
+	ddnsRev, err := readPackage(ddnsDigest)
+	require.NoError(t, err)
+	require.Equal(t, ExecutionTierUnspecified, ddnsRev.RecommendedExecutionTier)
+	require.Equal(t, ExecutionTierUnspecified, ddnsRev.ApprovedExecutionTier)
+	require.False(t, supportsPluginJobs("cf-ddns", ddnsDigest))
+
+	netRev, err := readPackage(netDigest)
+	require.NoError(t, err)
+	require.Equal(t, ExecutionTierSandboxNetwork, netRev.RecommendedExecutionTier)
+	// Existing approval stays intact so currently enabled plugins are not bricked.
+	require.Equal(t, ExecutionTierSandboxOffline, netRev.ApprovedExecutionTier)
 }
 
 func TestTier0AllReadyAutoDispatchAndZero2FASwitching(t *testing.T) {
