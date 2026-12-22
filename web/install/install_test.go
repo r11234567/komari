@@ -40,20 +40,23 @@ func setupInstallRouter(t *testing.T) (*gin.Engine, *gorm.DB, *Controller) {
 	return r, db, controller
 }
 
-func performJSON(r http.Handler, method, path string, body any) *httptest.ResponseRecorder {
+func performJSON(r http.Handler, method, path string, body any, token ...string) *httptest.ResponseRecorder {
 	encoded, _ := json.Marshal(body)
 	request := httptest.NewRequest(method, path, bytes.NewReader(encoded))
 	request.Header.Set("Content-Type", "application/json")
+	if len(token) > 0 && token[0] != "" {
+		request.Header.Set(TokenHeader, token[0])
+	}
 	response := httptest.NewRecorder()
 	r.ServeHTTP(response, request)
 	return response
 }
 
 func TestInstallRejectsInvalidInputWithoutCreatingAccount(t *testing.T) {
-	r, db, _ := setupInstallRouter(t)
+	r, db, controller := setupInstallRouter(t)
 	response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username: "admin", Password: "short", Sitename: "Komari",
-	})
+	}, controller.Token())
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid install status = %d, want %d: %s", response.Code, http.StatusBadRequest, response.Body.String())
 	}
@@ -64,10 +67,10 @@ func TestInstallRejectsInvalidInputWithoutCreatingAccount(t *testing.T) {
 }
 
 func TestInstallRejectsWeakPasswordWithoutCreatingAccount(t *testing.T) {
-	r, db, _ := setupInstallRouter(t)
+	r, db, controller := setupInstallRouter(t)
 	response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username: "admin", Password: "lowercaseonly1", Sitename: "Komari", MetricDSN: "./data/metrics.db",
-	})
+	}, controller.Token())
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("weak password status = %d, want %d: %s", response.Code, http.StatusBadRequest, response.Body.String())
 	}
@@ -78,7 +81,7 @@ func TestInstallRejectsWeakPasswordWithoutCreatingAccount(t *testing.T) {
 }
 
 func TestInstallCompletesAndPersistsSettings(t *testing.T) {
-	r, db, _ := setupInstallRouter(t)
+	r, db, controller := setupInstallRouter(t)
 	metricDSN := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "metrics.db")) + "?mode=rwc"
 	response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username:    "owner",
@@ -86,7 +89,7 @@ func TestInstallCompletesAndPersistsSettings(t *testing.T) {
 		Sitename:    "My Komari",
 		Description: "Private monitoring",
 		MetricDSN:   metricDSN,
-	})
+	}, controller.Token())
 	if response.Code != http.StatusOK {
 		t.Fatalf("complete install status = %d: %s", response.Code, response.Body.String())
 	}
@@ -112,18 +115,18 @@ func TestInstallCompletesAndPersistsSettings(t *testing.T) {
 
 	repeat := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username: "other", Password: "Another-password1", Sitename: "Other", MetricDSN: "./data/metrics.db",
-	})
+	}, controller.Token())
 	if repeat.Code != http.StatusConflict {
 		t.Fatalf("repeat install status = %d, want %d", repeat.Code, http.StatusConflict)
 	}
 }
 
 func TestInstallRejectsUnknownDSN(t *testing.T) {
-	r, db, _ := setupInstallRouter(t)
+	r, db, controller := setupInstallRouter(t)
 	response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username: "admin", Password: "Strong-password1", Sitename: "Komari",
 		MetricDSN: "not-a-recognized-dsn",
-	})
+	}, controller.Token())
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("unknown DSN status = %d, want %d: %s", response.Code, http.StatusBadRequest, response.Body.String())
 	}
@@ -165,5 +168,35 @@ func TestCompletedInstallationRoutesCannotRunAgain(t *testing.T) {
 		if !strings.Contains(response.Body.String(), "installation is already completed") {
 			t.Fatalf("repeat request %s returned unexpected body: %s", endpoint, response.Body.String())
 		}
+	}
+}
+
+func TestInstallRequiresValidTokenAndSupportsEnvOverride(t *testing.T) {
+	t.Setenv(TokenEnvKey, "custom-bootstrap-token")
+	r, db, controller := setupInstallRouter(t)
+	if controller.Token() != "custom-bootstrap-token" {
+		t.Fatalf("token = %q, want env override", controller.Token())
+	}
+
+	statusResp := httptest.NewRecorder()
+	r.ServeHTTP(statusResp, httptest.NewRequest(http.MethodGet, APIPath+"/status", nil))
+	if statusResp.Code != http.StatusOK || !strings.Contains(statusResp.Body.String(), `"token_required":true`) {
+		t.Fatalf("status response = %d %s, want 200 with token_required:true", statusResp.Code, statusResp.Body.String())
+	}
+
+	for _, endpoint := range []string{"/complete", "/restore"} {
+		for _, tok := range []string{"", "wrong-token"} {
+			resp := performJSON(r, http.MethodPost, APIPath+endpoint, completeRequest{
+				Username: "admin", Password: "Strong-password1", Sitename: "Komari", MetricDSN: "./data/metrics.db",
+			}, tok)
+			if resp.Code != http.StatusUnauthorized {
+				t.Fatalf("%s with token=%q status = %d, want 401: %s", endpoint, tok, resp.Code, resp.Body.String())
+			}
+		}
+	}
+
+	var count int64
+	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("unauthorized install requests created users: count=%d err=%v", count, err)
 	}
 }

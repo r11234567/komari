@@ -112,8 +112,13 @@ func validPreflight(r *http.Request) bool {
 
 // Middleware 返回读取当前控制器状态的 gin 中间件。
 func (ctrl *CorsController) Middleware() gin.HandlerFunc {
+	return ctrl.MiddlewareFor(IsAPIPath)
+}
+
+// MiddlewareFor 返回仅对 match 匹配的请求路径执行 CORS 校验的 gin 中间件。
+func (ctrl *CorsController) MiddlewareFor(match func(string) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !isAPIRequestPath(c.Request.URL.Path) {
+		if match == nil || !match(c.Request.URL.Path) {
 			c.Next()
 			return
 		}
@@ -179,6 +184,18 @@ func (ctrl *CorsController) Middleware() gin.HandlerFunc {
 	}
 }
 
-func isAPIRequestPath(path string) bool {
+// IsAPIPath reports whether path belongs to the HTTP REST or Connect API surface.
+func IsAPIPath(path string) bool {
 	return path == "/api" || strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/komari.")
+}
+
+// IsPrivilegedAPIPath reports whether path belongs to administrative, auth,
+// bootstrap, or RPC surfaces that must not use a mutable public CORS allowlist.
+func IsPrivilegedAPIPath(path string) bool {
+	return path == "/api/admin" || strings.HasPrefix(path, "/api/admin/") ||
+		strings.HasPrefix(path, "/komari.") ||
+		path == "/api/login" || path == "/api/logout" ||
+		path == "/api/oauth" || strings.HasPrefix(path, "/api/oauth/") || strings.HasPrefix(path, "/api/oauth_") ||
+		path == "/api/install" || strings.HasPrefix(path, "/api/install/") ||
+		path == "/api/upgrade" || strings.HasPrefix(path, "/api/upgrade/")
 }

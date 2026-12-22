@@ -9,11 +9,36 @@ import (
 	"os"
 	"path/filepath" // 新增导入，用于处理文件路径
 	"sync"
+	"time"
 
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/internal/datadir"
+	"github.com/komari-monitor/komari/internal/outboundpolicy"
 	"github.com/oschwald/maxminddb-golang"
 )
+
+const (
+	maxGeoIPDBBytes  = 64 << 20
+	geoIPHTTPTimeout = 30 * time.Second
+)
+
+var newGeoIPHTTPClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = outboundpolicy.DialPublic
+	return &http.Client{
+		Timeout:   geoIPHTTPTimeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("unsupported redirect scheme: %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
 
 // GeoIpUrl 是 MaxMind 数据库的下载地址。
 var GeoIpUrl = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/GeoLite2-Country.mmdb"
@@ -55,7 +80,7 @@ func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
 	}
 
 	// 确保数据目录存在
-	if err := os.MkdirAll(filepath.Dir(dbFilePath), os.ModePerm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbFilePath), 0o700); err != nil {
 		auditlog.Log("", "", "Failed to create data directory for MaxMind database: "+err.Error(), "error")
 		return nil, fmt.Errorf("failed to create data directory for MaxMind database: %w", err)
 	}
@@ -133,9 +158,7 @@ func (s *MaxMindGeoIPService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 // UpdateDatabase 实现了 GeoIPService 接口的 UpdateDatabase 方法。
 // 它会下载最新的 GeoLite2-Country.mmdb 文件并重新加载数据库。
 func (s *MaxMindGeoIPService) UpdateDatabase() error {
-	s.mu.Lock() // 获取写锁，确保更新过程的互斥性
-
-	resp, err := http.Get(GeoIpUrl) // GeoIpUrl 是预定义的 MaxMind 数据库下载地址
+	resp, err := newGeoIPHTTPClient().Get(GeoIpUrl)
 	if err != nil {
 		return fmt.Errorf("failed to initiate MaxMind database download: %w", err)
 	}
@@ -145,24 +168,67 @@ func (s *MaxMindGeoIPService) UpdateDatabase() error {
 		return fmt.Errorf("failed to download MaxMind database: HTTP status %s", resp.Status)
 	}
 
+	dir := filepath.Dir(s.dbFilePath)
 	// 确保数据目录存在（NewMaxMindGeoIPService 已处理，但这里再次确保以防直接调用）
-	if err := os.MkdirAll(filepath.Dir(s.dbFilePath), os.ModePerm); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory for MaxMind database update: %w", err)
 	}
 
-	out, err := os.Create(s.dbFilePath) // 创建或覆盖本地数据库文件
+	tmp, err := os.CreateTemp(dir, ".geoip-*.mmdb.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to create MaxMind database file at %s: %w", s.dbFilePath, err)
+		return fmt.Errorf("failed to create temp MaxMind database file: %w", err)
 	}
-	defer out.Close()
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to set temp MaxMind database permissions: %w", err)
+	}
 
-	_, err = io.Copy(out, resp.Body) // 将下载内容写入文件
+	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxGeoIPDBBytes+1))
 	if err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("failed to write MaxMind database file: %w", err)
 	}
-	s.mu.Unlock() // initialize 方法需要在解锁后调用，以避免死锁
-	// 重新加载数据库以使用新下载的文件
-	return s.initialize()
+	if written > maxGeoIPDBBytes {
+		_ = tmp.Close()
+		return fmt.Errorf("MaxMind database download exceeded maximum size of %d bytes", maxGeoIPDBBytes)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close temp MaxMind database file: %w", err)
+	}
+
+	// Validate the downloaded database before replacing the active file.
+	probe, err := maxminddb.Open(tmpPath)
+	if err != nil {
+		return fmt.Errorf("downloaded MaxMind database is invalid: %w", err)
+	}
+	_ = probe.Close()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxMindDBReader != nil {
+		_ = s.maxMindDBReader.Close()
+		s.maxMindDBReader = nil
+	}
+	if err := os.Rename(tmpPath, s.dbFilePath); err != nil {
+		if oldReader, openErr := maxminddb.Open(s.dbFilePath); openErr == nil {
+			s.maxMindDBReader = oldReader
+		}
+		return fmt.Errorf("failed to replace MaxMind database file: %w", err)
+	}
+	renamed = true
+	reader, err := maxminddb.Open(s.dbFilePath)
+	if err != nil {
+		return fmt.Errorf("error opening MaxMind database at %s: %w", s.dbFilePath, err)
+	}
+	s.maxMindDBReader = reader
+	return nil
 }
 
 // Close 实现了 GeoIPService 接口的 Close 方法。

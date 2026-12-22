@@ -483,3 +483,61 @@ func TestUpgradeCorsControllerIsolatesSplitPanelMode(t *testing.T) {
 		t.Fatalf("single-listener upgrade public origin status = %d, want 200", recPublic.Code)
 	}
 }
+
+func TestSingleListenerHostWhitelistAndPrivilegedCORS(t *testing.T) {
+	if os.Getenv("KOMARI_TEST_SINGLE_LISTENER") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(os.Environ(), "KOMARI_TEST_SINGLE_LISTENER=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("single listener subprocess failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	gin.SetMode(gin.TestMode)
+	origListen, origPanel, origPanelOrigin, origPublicOrigin, origDBFile, origDBType := flags.Listen, flags.PanelListen, flags.PanelOrigin, flags.PublicOrigin, flags.DatabaseFile, flags.DatabaseType
+	t.Cleanup(func() {
+		flags.Listen, flags.PanelListen, flags.PanelOrigin, flags.PublicOrigin, flags.DatabaseFile, flags.DatabaseType = origListen, origPanel, origPanelOrigin, origPublicOrigin, origDBFile, origDBType
+	})
+	flags.DatabaseType = "sqlite"
+	flags.DatabaseFile = "./data/komari.db"
+	flags.Listen = "127.0.0.1:0"
+	flags.PanelListen = ""
+	flags.PublicOrigin = "https://panel.example"
+	flags.PanelOrigin = ""
+
+	app := NewApp()
+	require.NoError(t, app.Bootstrap())
+	t.Cleanup(func() { _ = app.Shutdown() })
+	app.settings.CorsOriginCheckEnabled = false
+	app.settings.CorsAllowedOrigins = "https://evil.example"
+	require.NoError(t, app.BuildRouter())
+
+	// Spoofed Host must be rejected with 404 when origin is configured.
+	spoofed := httptest.NewRequest(http.MethodGet, "https://evil.example/api/public/info", nil)
+	spoofed.Host = "evil.example"
+	spoofedRec := httptest.NewRecorder()
+	app.engine.ServeHTTP(spoofedRec, spoofed)
+	require.Equal(t, http.StatusNotFound, spoofedRec.Code)
+
+	// /ping bypasses Host whitelist for health checks.
+	ping := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/ping", nil)
+	ping.Host = "127.0.0.1"
+	pingRec := httptest.NewRecorder()
+	app.engine.ServeHTTP(pingRec, ping)
+	require.NotEqual(t, http.StatusNotFound, pingRec.Code)
+
+	// Privileged routes reject foreign Origin even when DB CORS check is disabled.
+	for _, path := range []string{"/api/admin/settings/", "/api/login", "/komari.browser.v1.BrowserService/GetPublicInfo"} {
+		req := httptest.NewRequest(http.MethodPost, "https://panel.example"+path, nil)
+		req.Host = "panel.example"
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		app.engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code, "path=%s", path)
+	}
+}

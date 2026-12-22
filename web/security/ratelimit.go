@@ -187,7 +187,7 @@ func (ctrl *RateLimitController) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Set("komari_request_limiter", ctrl)
 		_, _, ceremony := ceremonyBudget(c.Request.URL.Path)
-		if (!ctrl.snapshotEnabled() && !ceremony) || !isAPIRequestPath(c.Request.URL.Path) ||
+		if (!ctrl.snapshotEnabled() && !ceremony) || !IsAPIPath(c.Request.URL.Path) ||
 			c.Request.Method == http.MethodOptions {
 			c.Next()
 			return

@@ -203,3 +203,33 @@ func TestSessionCookieIsAlwaysSecure(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyLoginAccountLockout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	user, err := accounts.CreateAccount("lockout-user", "Synthetic-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = accounts.DeleteAccountByUsername(user.Username) })
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	for i := 0; i < 10; i++ {
+		body, _ := json.Marshal(LoginRequest{Username: user.Username, Password: "wrong-password"})
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+		req.RemoteAddr = "198.51.100.77:12345"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+
+	body, _ := json.Marshal(LoginRequest{Username: user.Username, Password: "Synthetic-password-123"})
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	req.RemoteAddr = "198.51.100.77:12345"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+}
