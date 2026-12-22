@@ -308,12 +308,12 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 	return fmt.Sprintf("%s %s：%s", name, suffix, strings.Join(parts, "，"))
 }
 
-// Use the same binary units (1024-based) as the dashboard and Traffic Monitoring.
+// Use the same decimal units as the dashboard and Traffic Monitoring.
 func trafficReportBytes(value int64) string {
 	for _, tier := range [...]struct {
 		divisor int64
 		unit    string
-	}{{1 << 40, "TiB"}, {1 << 30, "GiB"}, {1 << 20, "MiB"}, {1 << 10, "KiB"}} {
+	}{{1_000_000_000_000, "TB"}, {1_000_000_000, "GB"}, {1_000_000, "MB"}, {1_000, "kB"}} {
 		if value >= tier.divisor {
 			return fmt.Sprintf("%.2f %s", float64(value)/float64(tier.divisor), tier.unit)
 		}
