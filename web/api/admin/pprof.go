@@ -7,15 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	runtimepprof "runtime/pprof"
 	"runtime/trace"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/security"
 )
 
 const (
@@ -99,10 +103,28 @@ var runtimeProfileNames = []string{
 // protected route group. It deliberately uses runtime/pprof directly instead
 // of net/http/pprof, which would register unauthenticated /debug/pprof routes
 // on http.DefaultServeMux as a package side effect.
+func isPprofEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KOMARI_PPROF_ENABLED"))) {
+	case "true", "1":
+		return true
+	default:
+		return false
+	}
+}
+
+func requirePprofEnabled(c *gin.Context) {
+	if !isPprofEnabled() {
+		api.RespondError(c, http.StatusForbidden, "pprof profiling is disabled; set KOMARI_PPROF_ENABLED=true to enable")
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 func RegisterPprofRoutes(group *gin.RouterGroup) {
 	group.GET("/diagnostics", diagnosticsHandler)
 	group.GET("/diagnostics/storage", storageDiagnosticsHandler)
-	pprofGroup := group.Group("/pprof")
+	pprofGroup := group.Group("/pprof", requirePprofEnabled)
 	pprofGroup.GET("/summary", pprofSummaryHandler)
 	pprofGroup.GET("/profile", downloadCPUProfile)
 	pprofGroup.GET("/trace", downloadTrace)
@@ -203,6 +225,7 @@ func downloadRuntimeProfile(name string) gin.HandlerFunc {
 }
 
 func downloadPprofTarget(c *gin.Context, target pprofTarget) {
+	auditlog.Log(security.AuthSourceIP(c), c.GetString("uuid"), fmt.Sprintf("pprof %s downloaded", target.Name), "info")
 	preparePprofResponse(c, pprofFilename(target), 0)
 	if err := collectPprof(c.Request.Context(), target, c.Writer, 0); err != nil && !c.Writer.Written() {
 		respondPprofCollectionError(c, err)
@@ -210,6 +233,7 @@ func downloadPprofTarget(c *gin.Context, target pprofTarget) {
 }
 
 func previewPprofTarget(c *gin.Context, target pprofTarget) {
+	auditlog.Log(security.AuthSourceIP(c), c.GetString("uuid"), fmt.Sprintf("pprof %s previewed", target.Name), "info")
 	buffer := &pprofPreviewBuffer{limit: maxPprofPreviewBytes}
 	if err := collectPprof(c.Request.Context(), target, buffer, 1); err != nil {
 		respondPprofCollectionError(c, err)

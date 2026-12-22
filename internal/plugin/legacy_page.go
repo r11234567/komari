@@ -218,7 +218,16 @@ func bridgeRoutePatternForPlugin(short, pattern string) bool {
 	return bridgeRoutePathForPlugin(short, strings.Join(parts, "/"))
 }
 
-func isSafeLegacyBridgeRequestHeader(name string) bool {
+func isOwnPluginKomariHeader(key, short string) bool {
+	normalizedShort := strings.ToLower(strings.TrimSpace(short))
+	if normalizedShort == "" {
+		return false
+	}
+	prefix := "x-" + normalizedShort
+	return key == prefix || strings.HasPrefix(key, prefix+"-")
+}
+
+func isSafeLegacyBridgeRequestHeader(short, name string) bool {
 	key := strings.ToLower(strings.TrimSpace(name))
 	if !strings.HasPrefix(key, "x-") || len(key) <= 2 || len(key) > 64 {
 		return false
@@ -235,8 +244,10 @@ func isSafeLegacyBridgeRequestHeader(name string) bool {
 		strings.HasPrefix(key, "x-2fa-") || strings.HasPrefix(key, "x-two-factor-") ||
 		strings.HasPrefix(key, "x-otp") || strings.HasPrefix(key, "x-csrf-") ||
 		strings.HasPrefix(key, "x-xsrf-") || key == "x-bind-ticket" ||
-		key == "x-install-token" || strings.HasPrefix(key, "x-komari-pq") ||
-		strings.HasPrefix(key, "x-komari-stream-") {
+		key == "x-install-token" {
+		return false
+	}
+	if strings.HasPrefix(key, "x-komari-") && !isOwnPluginKomariHeader(key, short) {
 		return false
 	}
 	return true
@@ -371,7 +382,7 @@ func ServeLegacyAdminPageHTTP(c *gin.Context, short, file, session string, gener
 		return
 	}
 	for rawKey, rawVal := range input.Headers {
-		if !isSafeLegacyBridgeRequestHeader(rawKey) || len(rawVal) > 256 || strings.ContainsAny(rawVal, "\r\n\x00") {
+		if !isSafeLegacyBridgeRequestHeader(short, rawKey) || len(rawVal) > 256 || strings.ContainsAny(rawVal, "\r\n\x00") {
 			c.Status(http.StatusBadRequest)
 			return
 		}

@@ -125,7 +125,7 @@ func TestScopedAdminPluginRoutesAndConfigIframeBridge(t *testing.T) {
 	for _, blockedHeader := range []string{
 		"x-forwarded-for", "x-komari-workspace-grant", "x-komari-session",
 		"x-2fa-code", "x-two-factor-code", "x-komari-credential-authorization",
-		"x-csrf-token", "x-install-token",
+		"x-csrf-token", "x-install-token", "x-komari-future-internal",
 	} {
 		badHdrRec := httptest.NewRecorder()
 		cBadHdr, _ := gin.CreateTestContext(badHdrRec)

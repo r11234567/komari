@@ -175,7 +175,7 @@ func serveLegacyBridgedPage(c *gin.Context, short, name, session string) bool {
 		index = first + 1
 	}
 	bootstrap := `<script data-generation="` + strconv.FormatUint(generation, 10) + `" data-session="` + token +
-		`" data-routes="` + html.EscapeString(strings.Join(routes, "\n")) + `">` + legacyPageBootstrap + `</script>`
+		`" data-routes="` + html.EscapeString(strings.Join(routes, "\n")) + `" data-short="` + html.EscapeString(short) + `">` + legacyPageBootstrap + `</script>`
 	page := bytes.Join([][]byte{document[:index], []byte(bootstrap), document[index:]}, nil)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("X-Frame-Options", "SAMEORIGIN")
