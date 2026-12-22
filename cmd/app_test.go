@@ -532,7 +532,7 @@ func TestSingleListenerHostWhitelistAndPrivilegedCORS(t *testing.T) {
 	require.NotEqual(t, http.StatusNotFound, pingRec.Code)
 
 	// Privileged routes reject foreign Origin even when DB CORS check is disabled.
-	for _, path := range []string{"/api/admin/settings", "/komari.browser.v1.BrowserService/GetPublicInfo"} {
+	for _, path := range []string{"/api/admin/settings/", "/api/login", "/komari.browser.v1.BrowserService/GetPublicInfo"} {
 		req := httptest.NewRequest(http.MethodPost, "https://panel.example"+path, nil)
 		req.Host = "panel.example"
 		req.Header.Set("Origin", "https://evil.example")
