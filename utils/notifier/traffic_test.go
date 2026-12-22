@@ -5,7 +5,10 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
+	cache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/assert"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func intPointer(value int) *int {
@@ -92,5 +95,85 @@ func TestCurrentTrafficUsageSkipsInactiveQuota(t *testing.T) {
 		{TrafficLimitType: "max", TrafficResetAllowance: 50, TrafficResetDay: intPointer(26), TrafficResetCycle: "2026-07-26"},
 	} {
 		assert.Empty(t, currentTrafficUsage(client, 50, 60, now))
+	}
+}
+
+func TestTrafficAlertRestart(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+		trafficCache.Flush()
+	})
+	if err := db.AutoMigrate(&models.Client{}); err != nil {
+		t.Fatal(err)
+	}
+	const uuid = "restart-node"
+	c := models.Client{UUID: uuid, Token: "test"}
+	if err := db.Create(&c).Error; err != nil {
+		t.Fatal(err)
+	}
+	step85 := trafficReminderState{Step: 85, Limit: 100, Type: "sum"}
+	step90 := trafficReminderState{Step: 90, Limit: 100, Type: "sum"}
+
+	if !advanceTrafficAlert(uuid, "agent", step85, time.Hour) || advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
+		t.Fatal("expected a single in-flight notification")
+	}
+	finishTrafficAlert(db, uuid, "agent", step85, time.Hour, false)
+	if !advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
+		t.Fatal("failed notification should be retried")
+	}
+	finishTrafficAlert(db, uuid, "agent", step85, time.Hour, true)
+	now := time.Now()
+	if err := restoreTrafficAlerts(db, now); err != nil {
+		t.Fatal(err)
+	}
+	if advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
+		t.Fatal("duplicate alert after restart")
+	}
+	if !advanceTrafficAlert(uuid, "agent", step90, time.Hour) {
+		t.Fatal("higher threshold suppressed")
+	}
+	if advanceTrafficAlert(uuid, "agent", trafficReminderState{}, time.Hour) || !advanceTrafficAlert(uuid, "agent", step90, time.Hour) {
+		t.Fatal("reset must rearm alerts")
+	}
+	if !advanceTrafficAlert(uuid, "new-cycle", step90, time.Hour) {
+		t.Fatal("new cycle must rearm alerts")
+	}
+	if err := restoreTrafficAlerts(db, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if !advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
+		t.Fatal("expired marker retained")
+	}
+	if err := saveTrafficAlert(db, uuid, "manual", step90, cache.NoExpiration); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreTrafficAlerts(db, now.Add(100*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if advanceTrafficAlert(uuid, "manual", step90, cache.NoExpiration) {
+		t.Fatal("manual cycle expired")
+	}
+	if err := saveTrafficAlert(db, uuid, "", trafficReminderState{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreTrafficAlerts(db, now); err != nil {
+		t.Fatal(err)
+	}
+	if trafficCache.ItemCount() != 0 {
+		t.Fatal("reset persisted across restart")
+	}
+	trafficCache.Set(trafficAlertCacheKey(uuid, "agent"), step85, time.Hour)
+	ResetTrafficAlertState(uuid)
+	if trafficCache.ItemCount() != 0 {
+		t.Fatal("ResetTrafficAlertState left cached entry")
 	}
 }

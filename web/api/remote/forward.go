@@ -22,21 +22,22 @@ func forwardSession(session *remoteSession) {
 	}
 	auditlog.Log(session.RequesterIP, session.UserUUID, "established remote session, client:"+session.UUID, "terminal")
 	errCh := make(chan error, 2)
-	setAlive := func(conn *connection.SafeConn) {
+	setAlive := func(conn *connection.SafeConn, browserHop bool) {
 		_ = conn.SetReadDeadline(time.Now().Add(remoteIdleTimeout))
 		conn.SetPongHandler(func(string) error {
-			session.touch(time.Now())
-			return conn.SetReadDeadline(time.Now().Add(remoteIdleTimeout))
+			now := time.Now()
+			session.recordHopTraffic(browserHop, now)
+			return conn.SetReadDeadline(now.Add(remoteIdleTimeout))
 		})
 	}
-	setAlive(browser)
-	setAlive(agent)
+	setAlive(browser, true)
+	setAlive(agent, false)
 	forward := func(source, target *connection.SafeConn, auditFileWrites bool, browserSource bool) {
 		for {
 			messageType, data, err := source.ReadMessage()
 			if err == nil {
 				now := time.Now()
-				session.touch(now)
+				session.recordHopTraffic(browserSource, now)
 				_ = source.SetReadDeadline(now.Add(remoteIdleTimeout))
 				if browserSource && isRemoteHeartbeat(messageType, data) {
 					continue
@@ -47,6 +48,9 @@ func forwardSession(session *remoteSession) {
 					}
 				}
 				err = target.WriteMessage(messageType, data)
+				if err == nil {
+					session.recordHopTraffic(!browserSource, now)
+				}
 			}
 			if err != nil {
 				select {
@@ -70,13 +74,16 @@ func forwardSession(session *remoteSession) {
 		case <-timer.C:
 			waiting = false
 		case now := <-pingTicker.C:
-			deadline := now.Add(5 * time.Second)
-			if err := browser.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				waiting = false
-				continue
+			if !session.hopHasRecentTraffic(true, now) {
+				if err := writeRemotePing(browser, now); pingWriteErrorEndsSession(err) {
+					waiting = false
+					continue
+				}
 			}
-			if err := agent.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				waiting = false
+			if !session.hopHasRecentTraffic(false, now) {
+				if err := writeRemotePing(agent, now); pingWriteErrorEndsSession(err) {
+					waiting = false
+				}
 			}
 		}
 	}

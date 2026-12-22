@@ -2,8 +2,11 @@ package notifier
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/komari-monitor/komari/database/clients"
@@ -15,11 +18,15 @@ import (
 	"github.com/komari-monitor/komari/utils/messageSender"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 	cache "github.com/patrickmn/go-cache"
+	"gorm.io/gorm"
 )
 
-// trafficCache 用于记录每个客户端已触发的阈值步进，避免重复提醒
-// key: "traffic:"+clientUUID, value: trafficReminderState
-var trafficCache = cache.New(30*24*time.Hour, time.Hour) // 30天缓存，1小时清理
+// trafficCache 用于记录每个客户端在当前流量周期内已触发的阈值步进，避免重复提醒
+// key: "traffic:"+clientUUID+":"+cycle, value: trafficReminderState
+const defaultAlertTTL = 30 * 24 * time.Hour
+
+var trafficCache = cache.New(defaultAlertTTL, time.Hour)
+var trafficAlertMu sync.Mutex
 
 type trafficUsageSnapshot struct {
 	Used  int64
@@ -31,6 +38,154 @@ type trafficReminderState struct {
 	Step  int
 	Limit int64
 	Type  string
+}
+
+type savedTrafficAlert struct {
+	Cycle     string `json:"cycle"`
+	Step      int    `json:"step"`
+	Limit     int64  `json:"limit,omitempty"`
+	Type      string `json:"type,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+}
+
+func trafficAlertCacheKey(uuid, cycle string) string {
+	return "traffic:" + uuid + ":" + cycle
+}
+
+func trafficAlertCycle(c models.Client, now time.Time) (string, time.Duration) {
+	if _, cycleKey, err := trafficledger.CurrentTrafficCycleFor(c, now); err == nil && cycleKey != "" {
+		next := trafficledger.DisplayTrafficSchedule(c).Next(now)
+		if !next.IsZero() {
+			ttl := next.Sub(now) + time.Minute
+			if ttl < time.Minute {
+				ttl = time.Minute
+			}
+			return cycleKey, ttl
+		}
+		return cycleKey, defaultAlertTTL
+	}
+	return "agent", defaultAlertTTL
+}
+
+// RestoreTrafficAlerts runs once before the scheduler starts. The column is
+// read-only on Client so ordinary node edits cannot overwrite the marker.
+func RestoreTrafficAlerts() error {
+	return restoreTrafficAlerts(dbcore.GetDBInstance(), time.Now())
+}
+
+func restoreTrafficAlerts(db *gorm.DB, now time.Time) error {
+	trafficAlertMu.Lock()
+	defer trafficAlertMu.Unlock()
+	var rows []models.Client
+	if err := db.Select("uuid", "traffic_alert_state").Where("traffic_alert_state IS NOT NULL AND traffic_alert_state != ''").Find(&rows).Error; err != nil {
+		return err
+	}
+	trafficCache.Flush()
+	for _, row := range rows {
+		var a savedTrafficAlert
+		if json.Unmarshal([]byte(row.TrafficAlertState), &a) != nil || a.Step <= 0 || a.Cycle == "" {
+			continue
+		}
+		ttl := cache.NoExpiration
+		if a.ExpiresAt > 0 {
+			ttl = time.UnixMilli(a.ExpiresAt).Sub(now)
+			if ttl <= 0 {
+				continue
+			}
+		}
+		trafficCache.Set(trafficAlertCacheKey(row.UUID, a.Cycle), trafficReminderState{
+			Step:  a.Step,
+			Limit: a.Limit,
+			Type:  a.Type,
+		}, ttl)
+	}
+	return nil
+}
+
+// The client row owns its marker, so deletion needs no separate cleanup.
+// Only transitions write to SQLite, never periodic checks at the same step.
+func saveTrafficAlert(db *gorm.DB, uuid, cycle string, state trafficReminderState, ttl time.Duration) error {
+	if db == nil {
+		return nil
+	}
+	var value any
+	if state.Step > 0 {
+		if ttl == cache.DefaultExpiration {
+			ttl = defaultAlertTTL
+		}
+		marker := savedTrafficAlert{
+			Cycle: cycle,
+			Step:  state.Step,
+			Limit: state.Limit,
+			Type:  state.Type,
+		}
+		if ttl > 0 {
+			marker.ExpiresAt = time.Now().Add(ttl).UnixMilli()
+		}
+		encoded, err := json.Marshal(marker)
+		if err != nil {
+			return err
+		}
+		value = string(encoded)
+	}
+	return db.Table("clients").Where("uuid = ?", uuid).UpdateColumn("traffic_alert_state", value).Error
+}
+
+func advanceTrafficAlert(uuid, cycle string, state trafficReminderState, ttl time.Duration) bool {
+	trafficAlertMu.Lock()
+	defer trafficAlertMu.Unlock()
+	key := trafficAlertCacheKey(uuid, cycle)
+	raw, found := trafficCache.Get(key)
+	prev, _ := raw.(trafficReminderState)
+	if state.Step <= 0 {
+		if found && prev.Step > 0 {
+			trafficCache.Delete(key)
+			if err := saveTrafficAlert(dbcore.GetDBInstanceIfInitialized(), uuid, cycle, trafficReminderState{}, 0); err != nil {
+				logger.Errorf("notifier", "clear traffic alert for %s: %v", uuid, err)
+			}
+		}
+		return false
+	}
+	if found && prev == state {
+		return false
+	}
+	// Reserve this step while delivery is in flight. A restart should only
+	// restore alerts that were actually delivered or explicitly suppressed.
+	trafficCache.Set(key, state, ttl)
+	return true
+}
+
+func finishTrafficAlert(db *gorm.DB, uuid, cycle string, state trafficReminderState, ttl time.Duration, delivered bool) {
+	trafficAlertMu.Lock()
+	defer trafficAlertMu.Unlock()
+	key := trafficAlertCacheKey(uuid, cycle)
+	raw, ok := trafficCache.Get(key)
+	recorded, _ := raw.(trafficReminderState)
+	if !ok || recorded != state {
+		return // reset or recalibrated while the sender was running
+	}
+	if !delivered {
+		trafficCache.Delete(key)
+		return
+	}
+	if err := saveTrafficAlert(db, uuid, cycle, state, ttl); err != nil {
+		logger.Errorf("notifier", "persist traffic alert for %s: %v", uuid, err)
+	}
+}
+
+// ResetTrafficAlertState clears all cached and persisted threshold steps for one client.
+func ResetTrafficAlertState(uuid string) {
+	trafficAlertMu.Lock()
+	defer trafficAlertMu.Unlock()
+	prefix := "traffic:" + uuid + ":"
+	for key := range trafficCache.Items() {
+		if strings.HasPrefix(key, prefix) {
+			trafficCache.Delete(key)
+		}
+	}
+	if err := saveTrafficAlert(dbcore.GetDBInstanceIfInitialized(), uuid, "", trafficReminderState{}, 0); err != nil {
+		logger.Errorf("notifier", "clear traffic alert for %s: %v", uuid, err)
+	}
 }
 
 func currentTrafficUsage(client models.Client, up, down int64, now time.Time) trafficUsageSnapshot {
@@ -56,6 +211,15 @@ func CheckTraffic() {
 	}
 
 	if cfg <= 0 {
+		return
+	}
+
+	channels, _, err := messageSender.TrafficDeliveryRoute(messageSender.KindTraffic)
+	if err != nil {
+		logger.Error("notifier", "failed to read traffic notification route", "error", err)
+		return
+	}
+	if len(channels) == 0 {
 		return
 	}
 
@@ -91,43 +255,27 @@ func CheckTraffic() {
 			up, down = value.Up, value.Down
 		}
 		usage := currentTrafficUsage(c, up, down, now)
-		if usage.Limit <= 0 || usage.Used <= 0 {
+		if usage.Limit <= 0 {
 			continue
 		}
 
-		pct := float64(usage.Used) / float64(usage.Limit) * 100.0
-		key := "traffic:" + c.UUID
-		last, _ := trafficCache.Get(key)
-		state, _ := last.(trafficReminderState)
-		if state.Limit != usage.Limit || state.Type != usage.Type {
-			state = trafficReminderState{Limit: usage.Limit, Type: usage.Type}
-			trafficCache.SetDefault(key, state)
-		}
-		if pct < startThreshold {
-			continue
-		}
-
-		// 当前所在阈值步进（5%的倍数）
-		curStep := int(math.Floor(pct/5.0) * 5.0)
-		if curStep < baseStep {
-			curStep = baseStep
-		}
-		// if curStep > 100 {
-		// 	curStep = 100
-		// }
-
-		// 修复：当检测到当前进度小于历史记录时，说明流量已重置，将基准归零
-		if curStep < state.Step {
-			state.Step = 0
+		cycle, ttl := trafficAlertCycle(c, now)
+		curStep := 0
+		if usage.Used > 0 {
+			pct := float64(usage.Used) / float64(usage.Limit) * 100.0
+			if pct >= startThreshold {
+				// 当前所在阈值步进（5%的倍数）
+				curStep = int(math.Floor(pct/5.0) * 5.0)
+				if curStep < baseStep {
+					curStep = baseStep
+				}
+			}
 		}
 
-		if curStep > state.Step { // 只在进入新步进时提醒一次
-			state.Step = curStep
-			trafficCache.SetDefault(key, state)
-
+		nextState := trafficReminderState{Step: curStep, Limit: usage.Limit, Type: usage.Type}
+		if advanceTrafficAlert(c.UUID, cycle, nextState, ttl) {
 			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(usage.Used), humanBytes(usage.Limit), usage.Type)
-			// 发送通知（内部会检查 NotificationEnabled）
-			_ = messageSender.SendEvent(models.EventMessage{
+			err := messageSender.SendEvent(models.EventMessage{
 				Kind:    messageSender.KindTraffic,
 				Event:   "Traffic",
 				Clients: []models.Client{c},
@@ -135,6 +283,7 @@ func CheckTraffic() {
 				Emoji:   "⚠️",
 				Message: msg,
 			})
+			finishTrafficAlert(dbcore.GetDBInstance(), c.UUID, cycle, nextState, ttl, err == nil)
 		}
 	}
 }

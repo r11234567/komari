@@ -61,6 +61,9 @@ type Client struct {
 	DeploymentStatus       string     `json:"deployment_status" gorm:"-"`
 	CreatedAt              time.Time  `json:"created_at"`
 	UpdatedAt              time.Time  `json:"updated_at"`
+
+	// Last notified threshold. Only the notifier writes this column.
+	TrafficAlertState string `json:"-" gorm:"->;type:text"`
 }
 
 // ClientDeploymentProfile stores private per-node installation preferences.

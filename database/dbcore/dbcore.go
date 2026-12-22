@@ -159,6 +159,7 @@ func Initialize() error {
 		if initErr != nil {
 			closeDataOwner()
 		} else {
+			initializedInstance.Store(instance)
 			if pool, err := instance.DB(); err == nil {
 				diagnosticPool.Store(pool)
 			}
@@ -167,7 +168,16 @@ func Initialize() error {
 	return initErr
 }
 
-var diagnosticPool atomic.Pointer[sql.DB]
+var (
+	diagnosticPool      atomic.Pointer[sql.DB]
+	initializedInstance atomic.Pointer[gorm.DB]
+)
+
+// GetDBInstanceIfInitialized returns the primary database handle if it has
+// already been initialized, without triggering lazy initialization or exiting.
+func GetDBInstanceIfInitialized() *gorm.DB {
+	return initializedInstance.Load()
+}
 
 // DiagnosticPool reads only database/sql's counters, without initializing or
 // acquiring a database connection. It remains usable during pool contention.
@@ -220,6 +230,7 @@ func CloseContext(ctx context.Context) error {
 		return err
 	}
 	diagnosticPool.Store(nil)
+	initializedInstance.Store(nil)
 	if flags.IsSQLite() {
 		err = checkpointSQLiteWAL(ctx, sqlDB)
 	}

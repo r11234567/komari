@@ -274,3 +274,21 @@ func TestRemoteSessionCannotBeReleasedByAnotherLogin(t *testing.T) {
 		t.Fatal("unauthorized release removed the remote session")
 	}
 }
+
+func TestRecentTerminalTrafficSkipsProtocolPing(t *testing.T) {
+	now := time.Now()
+	if !remoteHasRecentTraffic(now.Add(-time.Second), now) {
+		t.Fatal("a session that just forwarded output was treated as idle")
+	}
+	if remoteHasRecentTraffic(now.Add(-remotePingInterval-time.Second), now) {
+		t.Fatal("a quiet session was treated as busy enough to skip keepalive pings")
+	}
+	if remoteHasRecentTraffic(time.Time{}, now) {
+		t.Fatal("a session with no activity skipped keepalive pings")
+	}
+	session := &remoteSession{}
+	session.recordHopTraffic(true, now)
+	if session.hopHasRecentTraffic(false, now) {
+		t.Fatal("browser heartbeat was treated as agent traffic")
+	}
+}

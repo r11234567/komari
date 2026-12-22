@@ -47,6 +47,7 @@ import (
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	"github.com/komari-monitor/komari/utils/notifier"
+	"github.com/komari-monitor/komari/utils/tcplisten"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/backup"
 	connectapi "github.com/komari-monitor/komari/web/connect"
@@ -452,7 +453,7 @@ func (a *App) RunInstallGuide() (bool, error) {
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "First-run installation guide is available on %s", listenAddr)
 	go func() {
-		if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
 	}()
@@ -538,7 +539,7 @@ func (a *App) RunLegacyUpgrade(summary migrations.LegacyMonitoringSummary) (bool
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "Legacy monitoring data requires the 1.2.7 upgrade wizard on %s", listenAddr)
 	go func() {
-		if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
 	}()
@@ -621,7 +622,7 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "Metric storage upgrade progress is available on %s", listenAddr)
 	go func() {
-		if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
 	}()
@@ -648,8 +649,23 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 	}
 }
 
+func serveHTTP(server *http.Server) error {
+	addr := server.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	listener, err := tcplisten.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return server.Serve(listener)
+}
+
 // StartBackground 启动后台工作：定时任务。
 func (a *App) StartBackground() error {
+	if err := notifier.RestoreTrafficAlerts(); err != nil {
+		logger.Errorf("notifier", "restore traffic alerts: %v", err)
+	}
 	a.expiryOnce.Do(a.startExpiryWorkers)
 
 	stopReturnRouteRules := tasks.StartReturnRouteRuleWatcher()
@@ -907,7 +923,7 @@ func (a *App) Run() error {
 		if err != nil {
 			return fmt.Errorf("Agent TLS: %w", err)
 		}
-		agentLn, err = net.Listen("tcp", agentAddr)
+		agentLn, err = tcplisten.Listen("tcp", agentAddr)
 		if err != nil {
 			return fmt.Errorf("listen Agent TLS (%s): %w", agentAddr, err)
 		}
@@ -952,7 +968,7 @@ func (a *App) Run() error {
 		return httpsserver.Default.Shutdown(ctx)
 	})
 
-	publicLn, err := net.Listen("tcp", flags.Listen)
+	publicLn, err := tcplisten.Listen("tcp", flags.Listen)
 	if err != nil {
 		a.onFatal(err)
 		return fmt.Errorf("listen public (%s): %w", flags.Listen, err)
@@ -961,7 +977,7 @@ func (a *App) Run() error {
 	var panelLn net.Listener
 	if a.panelEngine != nil {
 		panelAddr := flags.EffectivePanelListen()
-		panelLn, err = net.Listen("tcp", panelAddr)
+		panelLn, err = tcplisten.Listen("tcp", panelAddr)
 		if err != nil {
 			_ = publicLn.Close()
 			a.onFatal(err)
