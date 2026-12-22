@@ -3,7 +3,6 @@ package jsonrpc
 import (
 	"context"
 	"errors"
-	"net"
 
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -11,6 +10,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/httpsserver"
+	"github.com/komari-monitor/komari/utils/tcplisten"
 )
 
 func parseDashboardIsolation(raw any) (flags.DashboardIsolation, error) {
@@ -46,7 +46,7 @@ func saveDashboardIsolation(ctx context.Context, raw any) (any, *rpc.JsonRpcErro
 			return nil, rpc.MakeError(rpc.InvalidParams, "the management listener conflicts with a configured HTTPS or Agent listener", nil)
 		}
 		if addr != flags.EffectivePanelListen() {
-			listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+			listener, err := tcplisten.ListenContext(ctx, "tcp", addr)
 			if err != nil {
 				return nil, rpc.MakeError(rpc.InvalidParams, "the management listener address cannot be bound: "+err.Error(), nil)
 			}

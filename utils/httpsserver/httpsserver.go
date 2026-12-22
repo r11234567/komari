@@ -24,6 +24,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/config"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/requestscheme"
+	"github.com/komari-monitor/komari/utils/tcplisten"
 )
 
 type Settings struct {
@@ -461,7 +462,7 @@ func (m *Manager) Apply(settings Settings) error {
 		return nil
 	}
 
-	listener, err := net.Listen("tcp", normalized.Listen)
+	listener, err := tcplisten.Listen("tcp", normalized.Listen)
 	if err != nil {
 		err = fmt.Errorf("listen on %s: %w", normalized.Listen, err)
 		m.setError(normalized, err)
@@ -627,7 +628,7 @@ func listenerFamilyAvailabilityFromIPs(ips []net.IP) (bool, bool) {
 }
 
 func protocolStackAvailable(network, address string) bool {
-	listener, err := net.Listen(network, address)
+	listener, err := tcplisten.Listen(network, address)
 	if err != nil {
 		return false
 	}

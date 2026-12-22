@@ -11,31 +11,34 @@ import (
 )
 
 const (
-	pendingSessionTTL  = 45 * time.Second
-	remoteIdleTimeout  = 45 * time.Second
-	remotePingInterval = 15 * time.Second
-	remoteMaxDuration  = 2 * time.Hour
-	remoteReadLimit    = 2 << 20
-	maxRemoteSessions  = 64
+	pendingSessionTTL      = 45 * time.Second
+	remoteIdleTimeout      = 45 * time.Second
+	remotePingInterval     = 15 * time.Second
+	remotePingWriteTimeout = 5 * time.Second
+	remoteMaxDuration      = 2 * time.Hour
+	remoteReadLimit        = 2 << 20
+	maxRemoteSessions      = 64
 )
 
 type remoteSession struct {
-	mu            sync.Mutex
-	forwardOnce   sync.Once
-	ID            string
-	UUID          string
-	UserUUID      string
-	LoginSession  string
-	RequesterIP   string
-	BrowserTicket string
-	AgentTicket   string
-	Browser       *connection.SafeConn
-	Agent         *connection.SafeConn
-	CreatedAt     time.Time
-	ExpiresAt     time.Time
-	StartedAt     time.Time
-	LastActivity  time.Time
-	closed        bool
+	mu                 sync.Mutex
+	forwardOnce        sync.Once
+	ID                 string
+	UUID               string
+	UserUUID           string
+	LoginSession       string
+	RequesterIP        string
+	BrowserTicket      string
+	AgentTicket        string
+	Browser            *connection.SafeConn
+	Agent              *connection.SafeConn
+	CreatedAt          time.Time
+	ExpiresAt          time.Time
+	StartedAt          time.Time
+	LastActivity       time.Time
+	lastBrowserTraffic time.Time
+	lastAgentTraffic   time.Time
+	closed             bool
 }
 
 var errRemoteSessionLimit = errors.New("too many active remote sessions")
@@ -75,11 +78,31 @@ func (session *remoteSession) attachAgent(clientUUID, ticket string, connection 
 }
 
 func (session *remoteSession) touch(now time.Time) {
+	session.recordHopTraffic(false, now)
+}
+
+func (session *remoteSession) recordHopTraffic(browserHop bool, now time.Time) {
 	session.mu.Lock()
-	if !session.closed {
-		session.LastActivity = now
+	defer session.mu.Unlock()
+	if session.closed {
+		return
 	}
-	session.mu.Unlock()
+	session.LastActivity = now
+	if browserHop {
+		session.lastBrowserTraffic = now
+		return
+	}
+	session.lastAgentTraffic = now
+}
+
+func (session *remoteSession) hopHasRecentTraffic(browserHop bool, now time.Time) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	last := session.lastAgentTraffic
+	if browserHop {
+		last = session.lastBrowserTraffic
+	}
+	return remoteHasRecentTraffic(last, now)
 }
 
 func (session *remoteSession) stale(now time.Time) bool {

@@ -31,6 +31,7 @@ RUN chmod +x /app/komari && \
 ENV GIN_MODE=release
 ENV KOMARI_LISTEN=0.0.0.0:25774
 ENV KOMARI_DEPLOYMENT=docker
+ENV GODEBUG=disablethp=1
 
 EXPOSE 25774 35938
 
