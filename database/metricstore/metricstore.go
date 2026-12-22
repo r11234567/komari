@@ -524,11 +524,7 @@ func TestConnection(ctx context.Context, cfg *MetricStoreConfig) error {
 	}
 	defer s.Close()
 
-	err = s.Ping(ctx)
-	if metricCfg.Driver == metric.DriverSQLite {
-		datadir.TightenSQLitePermissions(metricCfg.DSN)
-	}
-	return err
+	return s.Ping(ctx)
 }
 
 // InitializeStore 初始化 metric store（启动时调用，可在失败或关闭后重试）。

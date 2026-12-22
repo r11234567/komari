@@ -13,7 +13,7 @@ func TestTightenSQLitePermissions(t *testing.T) {
 		t.Skip("POSIX file permissions are not enforced on Windows")
 	}
 
-	// Plain filesystem path
+	// Plain filesystem path outside Root: files tightened to 0600, parent dir left unchanged.
 	dir1 := filepath.Join(t.TempDir(), "plain")
 	if err := os.MkdirAll(dir1, 0o755); err != nil {
 		t.Fatal(err)
@@ -25,13 +25,22 @@ func TestTightenSQLitePermissions(t *testing.T) {
 		}
 	}
 	TightenSQLitePermissions(db1)
-	assertMode(t, dir1, 0o700)
+	assertMode(t, dir1, 0o755)
 	for _, path := range []string{db1, db1 + "-wal", db1 + "-shm"} {
 		assertMode(t, path, 0o600)
 	}
 
-	// file: URI DSN with query parameters
-	dir2 := filepath.Join(t.TempDir(), "uri")
+	// file: URI DSN inside datadir.Root: both directory (0700) and files (0600) tightened.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := t.TempDir()
+	if err := os.Chdir(tmpRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	dir2 := filepath.Join(tmpRoot, "data")
 	if err := os.MkdirAll(dir2, 0o755); err != nil {
 		t.Fatal(err)
 	}
