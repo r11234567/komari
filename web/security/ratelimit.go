@@ -195,14 +195,20 @@ func (ctrl *RateLimitController) evictLocked(incoming string, now time.Time) boo
 	return true
 }
 
+func (ctrl *RateLimitController) agentDiscoveryLimiter() *RateLimitController {
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.agentDiscovery == nil {
+		ctrl.agentDiscovery = &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)}
+	}
+	return ctrl.agentDiscovery
+}
+
 func (ctrl *RateLimitController) AllowAgentKeyDiscovery(w http.ResponseWriter, r *http.Request) bool {
 	now := time.Now()
 	ok, wait := ctrl.allow(RateLimitIPKey(requestmeta.ClientIP(r)), 4, 16, now)
 	if ok {
-		if ctrl.agentDiscovery == nil {
-			ctrl.agentDiscovery = &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)}
-		}
-		ok, wait = ctrl.agentDiscovery.allow("agent-key-discovery", 64, 128, now)
+		ok, wait = ctrl.agentDiscoveryLimiter().allow("agent-key-discovery", 64, 128, now)
 	}
 	if !ok {
 		w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second), 10))

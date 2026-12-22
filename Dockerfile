@@ -1,12 +1,8 @@
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS downloader
 
-WORKDIR /app
-
-# Docker buildx 会在构建时自动填充这些变量
-ARG TARGETOS
 ARG TARGETARCH
 
-RUN apk add --no-cache bubblewrap ca-certificates curl tzdata
+RUN apk add --no-cache curl
 
 COPY deploy/cloudflared/VERSION deploy/cloudflared/SHA256SUMS /tmp/cloudflared-release/
 RUN set -eux; \
@@ -19,13 +15,29 @@ RUN set -eux; \
     curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset}" -o "${asset}"; \
     awk -v asset="$asset" '$2 == asset { print; found++ } END { exit(found != 1) }' SHA256SUMS > selected; \
     sha256sum -c selected; \
-    install -m 0755 "${asset}" /usr/local/bin/cloudflared; \
+    mkdir -p /out; \
+    install -m 0755 "${asset}" /out/cloudflared; \
     rm -f "${asset}" selected VERSION SHA256SUMS
 
-COPY komari-${TARGETOS}-${TARGETARCH} /app/komari
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-RUN chmod +x /app/komari && \
-    /usr/bin/bwrap --version && \
+WORKDIR /app
+
+# Docker buildx 会在构建时自动填充这些变量
+ARG TARGETOS
+ARG TARGETARCH
+
+RUN apk add --no-cache bubblewrap ca-certificates tzdata && \
+    addgroup -S komari && \
+    adduser -S -D -H -h /app -s /sbin/nologin -G komari komari && \
+    mkdir -p /app/data && \
+    chmod 0700 /app/data && \
+    chown -R komari:komari /app
+
+COPY --from=downloader --chmod=755 /out/cloudflared /usr/local/bin/cloudflared
+COPY --chmod=755 --chown=komari:komari komari-${TARGETOS}-${TARGETARCH} /app/komari
+
+RUN /usr/bin/bwrap --version && \
     /app/komari plugin-sandbox-files /usr/share/komari-plugin-sandbox
 
 ENV GIN_MODE=release
@@ -34,5 +46,10 @@ ENV KOMARI_DEPLOYMENT=docker
 ENV GODEBUG=disablethp=1
 
 EXPOSE 25774 35938
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:25774/ping >/dev/null || exit 1
+
+USER komari
 
 CMD ["/app/komari", "server"]

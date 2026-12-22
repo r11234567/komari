@@ -1,5 +1,6 @@
 (() => {
   const nonce = new URLSearchParams(location.hash.slice(1)).get("komariBridge");
+  const pluginShort = String(document.currentScript.dataset.short || "").trim().toLowerCase();
   const generation = document.currentScript.dataset.generation;
   const token = document.currentScript.dataset.session;
   const routes = (document.currentScript.dataset.routes || "").split("\n").filter(Boolean).map((key) => {
@@ -67,23 +68,21 @@
     }
   }
 
-  const blockedHeaders = new Set([
-    "x-real-ip", "x-bind-ticket", "x-install-token",
+  const reservedKomariHeaders = new Set([
     "x-komari-step-up", "x-komari-principal", "x-komari-signature",
     "x-komari-timestamp", "x-komari-nonce", "x-komari-body-mode",
     "x-komari-session",
   ]);
+  const blockedHeaders = new Set(["x-real-ip", "x-bind-ticket", "x-install-token"]);
   const blockedHeaderPrefixes = [
     "x-forwarded-", "x-original-", "x-auth-", "x-api-key",
     "x-2fa-", "x-two-factor-", "x-otp", "x-csrf-", "x-xsrf-",
-    "x-komari-workspace-", "x-komari-credential-", "x-komari-agent-",
-    "x-komari-remote-", "x-komari-terminal-", "x-komari-transfer-",
-    "x-komari-upload-", "x-komari-plugin-", "x-komari-session-",
-    "x-komari-file-", "x-komari-rescue-", "x-komari-ssh-",
-    "x-komari-storage-", "x-komari-auth", "x-komari-token",
-    "x-komari-api-key", "x-komari-secret", "x-komari-csrf",
-    "x-komari-2fa", "x-komari-pq", "x-komari-stream-",
   ];
+  function isOwnPluginKomariHeader(lower) {
+    if (!pluginShort || !/^[a-z0-9-]+$/.test(pluginShort)) return false;
+    const prefix = "x-" + pluginShort;
+    return lower === prefix || lower.startsWith(prefix + "-");
+  }
   function collectSafeHeaders(src) {
     const out = {};
     let count = 0;
@@ -91,7 +90,9 @@
     src.forEach((value, key) => {
       const lower = String(key).trim().toLowerCase();
       if (!/^x-[a-z0-9-]{1,62}$/.test(lower)) return;
-      if (blockedHeaders.has(lower) || blockedHeaderPrefixes.some((p) => lower.startsWith(p))) return;
+      if (blockedHeaders.has(lower) || reservedKomariHeaders.has(lower) ||
+          blockedHeaderPrefixes.some((p) => lower.startsWith(p))) return;
+      if (lower.startsWith("x-komari-") && !isOwnPluginKomariHeader(lower)) return;
       if (count >= 16) return;
       out[lower] = String(value).slice(0, 256);
       count += 1;
