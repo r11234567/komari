@@ -120,7 +120,7 @@ func EnsureRoutes() error {
 				if err != nil {
 					return err
 				}
-				cloned := make(map[string][]string, len(routes)+1)
+				cloned := make(map[string][]string, len(routes))
 				for k, v := range routes {
 					cloned[k] = append([]string(nil), v...)
 				}

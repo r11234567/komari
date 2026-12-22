@@ -54,7 +54,7 @@ var legacyOperations = map[string]legacyOperation{
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "failed to load safe site settings", nil)
 		}
-		out := make(map[string]any, len(values)+1)
+		out := make(map[string]any, 7)
 		for k, v := range values {
 			out[k] = v
 		}
