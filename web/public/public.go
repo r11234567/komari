@@ -77,8 +77,9 @@ func renderPublicDescription(document string, value any) string {
 // adds the dedicated third-party password-to-factor verification page;
 // Version 15 removes raw-only history and unsupported scalar aggregations;
 // Version 16 unifies traffic billing/display/quota/calibration units to binary GiB;
+// Version 17 restores decimal GB formatting and explicit GB/GiB quota separation;
 // existing installations must receive the matching frontend bundle.
-const currentThemeBundleMigration = 16
+const currentThemeBundleMigration = 17
 
 const themeChangeReloadScript = `<script>(()=>{window.addEventListener("storage",(event)=>{if(event.key==="komari-active-theme-changed"){window.location.reload();}});})();</script>`
 

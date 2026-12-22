@@ -302,8 +302,8 @@ func humanBytes(b int64) string {
 		div *= unit
 		exp++
 	}
-	// KiB/MiB/GiB/TiB/PiB/EiB
-	prefixes := []string{"Ki", "Mi", "Gi", "Ti", "Pi", "Ei"}
+	// KMGTPE
+	prefixes := []string{"K", "M", "G", "T", "P", "E"}
 	if exp >= len(prefixes) {
 		exp = len(prefixes) - 1
 	}
