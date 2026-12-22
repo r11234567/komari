@@ -215,7 +215,12 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 		if err := optimizeSQLite(ctx, s.db); err != nil {
 			return err
 		}
-		return sqliteCheckpoint(ctx, s.db)
+		err := sqliteCheckpoint(ctx, s.db)
+		_, _ = s.db.ExecContext(ctx, "PRAGMA shrink_memory")
+		if s.readDB != nil {
+			_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+		}
+		return err
 	case DriverMySQL:
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
 		if err != nil {

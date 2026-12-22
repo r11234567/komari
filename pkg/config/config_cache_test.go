@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"gorm.io/driver/sqlite"
@@ -82,5 +84,36 @@ func TestConfigWriteThroughCache(t *testing.T) {
 	openTestConfigDB(t)
 	if _, err := GetAs[string]("sitename"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("fresh DB leaked cached key: %v", err)
+	}
+}
+
+func TestConfigWriteThroughConcurrentSetConsistency(t *testing.T) {
+	gdb := openTestConfigDB(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if err := Set("concurrent_key", fmt.Sprintf("w%d-%d", worker, j)); err != nil {
+					t.Errorf("Set failed: %v", err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	cachedVal, err := GetAs[string]("concurrent_key")
+	if err != nil {
+		t.Fatalf("GetAs failed: %v", err)
+	}
+	var item ConfigItem
+	if err := gdb.First(&item, "key = ?", "concurrent_key").Error; err != nil {
+		t.Fatalf("DB lookup failed: %v", err)
+	}
+	want := fmt.Sprintf("%q", cachedVal)
+	if item.Value != want {
+		t.Fatalf("cache/DB diverged: cache=%s db=%s", want, item.Value)
 	}
 }

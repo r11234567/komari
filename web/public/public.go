@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/cmd/flags"
@@ -221,6 +222,64 @@ func embeddedFileContent(root, relativePath string) ([]byte, string, bool) {
 	return content, contentTypeForPath(cleanPath), true
 }
 
+func serveEmbeddedFile(c *gin.Context, root, relativePath string, beforeWrite func()) bool {
+	cleanPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(relativePath), "/"))
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+		return false
+	}
+	file, err := PublicFS.Open(path.Join(root, cleanPath))
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	rs, ok := file.(io.ReadSeeker)
+	if !ok {
+		return false
+	}
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	if mimeType := contentTypeForPath(cleanPath); mimeType != "" {
+		c.Header("Content-Type", mimeType)
+	}
+	http.ServeContent(c.Writer, c.Request, path.Base(cleanPath), time.Time{}, rs)
+	return true
+}
+
+func serveLocalThemeFile(c *gin.Context, themeID, relativePath string, beforeWrite func()) bool {
+	if !validThemeID(themeID) {
+		return false
+	}
+	themeBasePath := filepath.Join(datadir.Resolve(DataDir), ThemesDir, themeID)
+	themeRoot, err := os.OpenRoot(themeBasePath)
+	if err != nil {
+		return false
+	}
+	defer themeRoot.Close()
+	cleanPath := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(relativePath, "/")))
+	file, err := themeRoot.Open(cleanPath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	if mimeType := contentTypeForPath(cleanPath); mimeType != "" {
+		c.Header("Content-Type", mimeType)
+	}
+	http.ServeContent(c.Writer, c.Request, filepath.Base(cleanPath), time.Time{}, file)
+	return true
+}
+
 func contentTypeForPath(filePath string) string {
 	if strings.EqualFold(filepath.Ext(filePath), ".ico") {
 		return "image/x-icon"
@@ -408,6 +467,23 @@ func installedThemeFileContent(themeID, relativePath string) ([]byte, string, bo
 	return nil, "", false
 }
 
+func servePublicThemeFile(c *gin.Context, themeID, relativePath string, beforeWrite func()) bool {
+	if IsLocalThemeUsable(themeID) {
+		return serveInstalledThemeFile(c, themeID, relativePath, beforeWrite)
+	}
+	return serveEmbeddedFile(c, defaultThemeBundle, relativePath, beforeWrite)
+}
+
+func serveInstalledThemeFile(c *gin.Context, themeID, relativePath string, beforeWrite func()) bool {
+	if serveLocalThemeFile(c, themeID, relativePath, beforeWrite) {
+		return true
+	}
+	if fallback := legacyThemeImagePath(relativePath); fallback != "" {
+		return serveEmbeddedFile(c, defaultThemeBundle, fallback, beforeWrite)
+	}
+	return false
+}
+
 var (
 	legacyImageIndexOnce sync.Once
 	legacyFlagImages     map[string]string
@@ -566,6 +642,15 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 		}
 		return embeddedFileContent(defaultThemeBundle, relativePath)
 	}
+	servePublicFile := func(c *gin.Context, relativePath string, beforeWrite func()) bool {
+		if c.GetHeader("Service-Worker") != "script" && sharedThemes() {
+			themeID, _ := config.GetAs[string](config.ThemeKey, DefaultTheme)
+			if themeID != DefaultTheme && IsLocalThemeUsable(themeID) {
+				return serveInstalledThemeFile(c, themeID, relativePath, beforeWrite)
+			}
+		}
+		return serveEmbeddedFile(c, defaultThemeBundle, relativePath, beforeWrite)
+	}
 
 	// 核心逻辑：渲染 Index.html
 	serveIndex := func(c *gin.Context) {
@@ -625,17 +710,13 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 		}
 
 		themeFaviconPath := path.Join(DistDir, FaviconFile)
-		content, mimeType, exists := getPublicFile(c, themeFaviconPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if servePublicFile(c, themeFaviconPath, nil) {
 			return
 		}
 
 		// Fresh installations and themes without their own favicon use the
 		// system UI icon instead of returning a broken image.
-		content, mimeType, exists = embeddedFileContent("systemUI", themeFaviconPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if serveEmbeddedFile(c, "systemUI", themeFaviconPath, nil) {
 			return
 		}
 
@@ -645,13 +726,11 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 	// System application assets are immutable and independent from public themes.
 	r.GET("/system-assets/*path", func(c *gin.Context) {
 		filePath := path.Join(DistDir, c.Param("path"))
-		content, mimeType, exists := embeddedFileContent("systemUI", filePath)
-		if !exists {
+		if !serveEmbeddedFile(c, "systemUI", filePath, func() {
+			setStaticCacheHeaders(c, c.Request.URL.Path)
+		}) {
 			c.Status(http.StatusNotFound)
-			return
 		}
-		setStaticCacheHeaders(c, c.Request.URL.Path)
-		c.Data(http.StatusOK, mimeType, content)
 	})
 
 	noRoute(func(c *gin.Context) {
@@ -671,17 +750,11 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), share
 
 		distPath := path.Join(DistDir, reqPath)
 
-		var content []byte
-		var mimeType string
-		var exists bool
-		if !isPrivateApplicationPath(reqPath) {
-			content, mimeType, exists = getPublicFile(c, distPath)
-		}
-		if exists {
+		if !isPrivateApplicationPath(reqPath) && servePublicFile(c, distPath, func() {
 			// Public theme assets can change with the active theme and the
 			// shared-origin policy. Always revalidate these paths.
 			setNoStoreHeaders(c)
-			c.Data(http.StatusOK, mimeType, content)
+		}) {
 			return
 		}
 
@@ -798,12 +871,10 @@ func StaticPublic(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc),
 		cfg := getConfig()
 		themeName, _ := cfg[config.ThemeKey].(string)
 		themeFaviconPath := path.Join(DistDir, FaviconFile)
-		if content, mimeType, exists := publicThemeFileContent(themeName, themeFaviconPath); exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if servePublicThemeFile(c, themeName, themeFaviconPath, nil) {
 			return
 		}
-		if content, mimeType, exists := embeddedFileContent("systemUI", themeFaviconPath); exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if serveEmbeddedFile(c, "systemUI", themeFaviconPath, nil) {
 			return
 		}
 		c.Status(http.StatusNotFound)
@@ -811,15 +882,13 @@ func StaticPublic(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc),
 
 	r.GET("/themes/:id/*path", func(c *gin.Context) {
 		relPath := c.Param("path")
-		content, mimeType, exists := installedThemeFileContent(c.Param("id"), relPath)
-		if !exists {
+		if !serveInstalledThemeFile(c, c.Param("id"), relPath, func() {
+			if legacyThemeImagePath(relPath) != "" {
+				setNoStoreHeaders(c)
+			}
+		}) {
 			c.Status(http.StatusNotFound)
-			return
 		}
-		if legacyThemeImagePath(relPath) != "" {
-			setNoStoreHeaders(c)
-		}
-		c.Data(http.StatusOK, mimeType, content)
 	})
 
 	noRoute(func(c *gin.Context) {
@@ -841,14 +910,14 @@ func StaticPublic(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc),
 			return
 		}
 		themeName, _ := cfg[config.ThemeKey].(string)
-		if content, mimeType, exists := publicThemeFileContent(themeName, path.Join(DistDir, reqPath)); exists {
+		if servePublicThemeFile(c, themeName, path.Join(DistDir, reqPath), func() {
 			// Built-in image fallbacks can be replaced by a theme update.
 			if legacyThemeImagePath(path.Join(DistDir, reqPath)) != "" {
 				setNoStoreHeaders(c)
 			} else {
 				setStaticCacheHeaders(c, reqPath)
 			}
-			c.Data(http.StatusOK, mimeType, content)
+		}) {
 			return
 		}
 		if ext := filepath.Ext(reqPath); ext != "" && ext != ".html" {
@@ -885,8 +954,7 @@ func StaticPanel(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) 
 			c.File(localFavicon)
 			return
 		}
-		if content, mimeType, exists := embeddedFileContent("systemUI", path.Join(DistDir, FaviconFile)); exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if serveEmbeddedFile(c, "systemUI", path.Join(DistDir, FaviconFile), nil) {
 			return
 		}
 		c.Status(http.StatusNotFound)
@@ -894,13 +962,11 @@ func StaticPanel(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) 
 
 	r.GET("/system-assets/*path", func(c *gin.Context) {
 		filePath := path.Join(DistDir, c.Param("path"))
-		content, mimeType, exists := embeddedFileContent("systemUI", filePath)
-		if !exists {
+		if !serveEmbeddedFile(c, "systemUI", filePath, func() {
+			setStaticCacheHeaders(c, c.Request.URL.Path)
+		}) {
 			c.Status(http.StatusNotFound)
-			return
 		}
-		setStaticCacheHeaders(c, c.Request.URL.Path)
-		c.Data(http.StatusOK, mimeType, content)
 	})
 
 	noRoute(func(c *gin.Context) {

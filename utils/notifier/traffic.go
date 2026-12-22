@@ -146,7 +146,7 @@ func advanceTrafficAlert(uuid, cycle string, state trafficReminderState, ttl tim
 		}
 		return false
 	}
-	if found && prev == state {
+	if found && prev.Limit == state.Limit && prev.Type == state.Type && state.Step <= prev.Step {
 		return false
 	}
 	// Reserve this step while delivery is in flight. A restart should only

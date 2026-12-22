@@ -19,7 +19,11 @@ func (s *Store) IncrementalReclaim(ctx context.Context) (int64, error) {
 	if s.cfg.Driver != DriverSQLite {
 		return 0, nil
 	}
-	return s.sqliteMaintenance.Reclaim(ctx, s.db)
+	reclaimed, err := s.sqliteMaintenance.Reclaim(ctx, s.db)
+	if s.readDB != nil {
+		_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+	}
+	return reclaimed, err
 }
 
 func (s *Store) SQLiteMaintenanceStatus(ctx context.Context) (*sqliteupkeep.Status, error) {

@@ -53,6 +53,7 @@ func PurgeRetiredSettings(gdb *gorm.DB) error {
 
 var (
 	db          *gorm.DB
+	writeMu     sync.Mutex
 	cacheMu     sync.RWMutex
 	cachedDB    *gorm.DB
 	cacheGen    uint64
@@ -559,8 +560,10 @@ func Set(key string, value any) error {
 		return fmt.Errorf("setting %q is retired", key)
 	}
 	oldVal := map[string]any{}
+	writeMu.Lock()
 	raw, found, currentDB, err := getCachedRaw(key)
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
 	if found {
@@ -572,6 +575,7 @@ func Set(key string, value any) error {
 
 	bytes, err := json.Marshal(value)
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
 
@@ -585,10 +589,12 @@ func Set(key string, value any) error {
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&item).Error
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
 
 	putCachedWrite(currentDB, []ConfigItem{item})
+	writeMu.Unlock()
 	newVal := map[string]any{key: value}
 	publishEvent(oldVal, newVal)
 	return nil
@@ -625,8 +631,10 @@ func SetMany(cst map[string]any) error {
 		}
 	}
 
+	writeMu.Lock()
 	rawOld, currentDB, _, err := getCachedManyRaw(keys)
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
 	oldVal := map[string]any{}
@@ -642,10 +650,12 @@ func SetMany(cst map[string]any) error {
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&items).Error
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
 
 	putCachedWrite(currentDB, items)
+	writeMu.Unlock()
 	publishEvent(oldVal, newVal)
 	return nil
 }
@@ -657,6 +667,8 @@ func Delete(key string) error {
 	if strings.TrimSpace(key) == "" {
 		return nil
 	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	cacheMu.RLock()
 	currentDB := db
 	cacheMu.RUnlock()
