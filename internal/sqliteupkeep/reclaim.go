@@ -120,5 +120,6 @@ func Reclaim(ctx context.Context, db *sql.DB) (bytes int64, err error) {
 	if _, err = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
 		return 0, err
 	}
+	_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
 	return max(0, pages-after) * size, nil
 }

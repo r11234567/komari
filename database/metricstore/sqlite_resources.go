@@ -22,7 +22,10 @@ func ConfigurePanelMemoryLimit() {
 	}
 }
 
-const gib = int64(1024 * 1024 * 1024)
+const (
+	mib = int64(1024 * 1024)
+	gib = 1024 * mib
+)
 
 type sqliteResourceProfile struct {
 	MemoryBytes         int64
@@ -50,30 +53,32 @@ func sqliteResourceProfileFor(memoryBytes int64, cpuCount int) sqliteResourcePro
 		cpuCount = 1
 	}
 
+	// Keep mmap disabled so SQLite pages are never double-resident in both the
+	// SQLite page cache and OS page-cache mappings on low-memory containers.
 	profile := sqliteResourceProfile{
 		MemoryBytes:         memoryBytes,
 		CPUCount:            cpuCount,
-		WriterCacheKB:       12 * 1024,
-		ReaderCacheKB:       10 * 1024,
+		WriterCacheKB:       6 * 1024,
+		ReaderCacheKB:       4 * 1024,
 		ReadPoolSize:        2,
 		HeavyReadConcurrent: 2,
-		MMapBytes:           128 * 1024 * 1024,
+		MMapBytes:           0,
 	}
 	switch {
-	case memoryBytes <= 512*1024*1024:
-		profile.WriterCacheKB = 8 * 1024
-		profile.ReaderCacheKB = 8 * 1024
-		profile.MMapBytes = 64 * 1024 * 1024
+	case memoryBytes <= 256*mib:
+		profile.WriterCacheKB = 2 * 1024
+		profile.ReaderCacheKB = 1 * 1024
+	case memoryBytes <= 512*mib:
+		profile.WriterCacheKB = 4 * 1024
+		profile.ReaderCacheKB = 2 * 1024
 	case memoryBytes <= gib:
-		// The defaults above keep total SQLite heap/cache usage around 32-48 MiB.
+		// Defaults above: 6 MiB writer / 4 MiB reader on 1 GiB hosts.
 	case memoryBytes <= 2*gib:
-		profile.WriterCacheKB = 16 * 1024
-		profile.ReaderCacheKB = 12 * 1024
-		profile.MMapBytes = 192 * 1024 * 1024
+		profile.WriterCacheKB = 8 * 1024
+		profile.ReaderCacheKB = 4 * 1024
 	default:
-		profile.WriterCacheKB = 20 * 1024
-		profile.ReaderCacheKB = 16 * 1024
-		profile.MMapBytes = 256 * 1024 * 1024
+		profile.WriterCacheKB = 12 * 1024
+		profile.ReaderCacheKB = 6 * 1024
 	}
 
 	switch {
@@ -88,7 +93,7 @@ func sqliteResourceProfileFor(memoryBytes int64, cpuCount int) sqliteResourcePro
 		profile.HeavyReadConcurrent = 3
 	}
 	// A small memory limit always wins over a large CPU allocation.
-	if memoryBytes <= 512*1024*1024 {
+	if memoryBytes <= 512*mib {
 		profile.ReadPoolSize = 1
 		profile.HeavyReadConcurrent = 1
 	}
