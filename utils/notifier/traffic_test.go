@@ -120,6 +120,7 @@ func TestTrafficAlertRestart(t *testing.T) {
 	if err := db.Create(&c).Error; err != nil {
 		t.Fatal(err)
 	}
+	step80 := trafficReminderState{Step: 80, Limit: 100, Type: "sum"}
 	step85 := trafficReminderState{Step: 85, Limit: 100, Type: "sum"}
 	step90 := trafficReminderState{Step: 90, Limit: 100, Type: "sum"}
 
@@ -137,6 +138,9 @@ func TestTrafficAlertRestart(t *testing.T) {
 	}
 	if advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
 		t.Fatal("duplicate alert after restart")
+	}
+	if advanceTrafficAlert(uuid, "agent", step80, time.Hour) || advanceTrafficAlert(uuid, "agent", step85, time.Hour) {
+		t.Fatal("step rollback with same limit and type must not re-alert")
 	}
 	if !advanceTrafficAlert(uuid, "agent", step90, time.Hour) {
 		t.Fatal("higher threshold suppressed")
