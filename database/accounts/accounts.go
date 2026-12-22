@@ -17,6 +17,16 @@ import (
 
 const constantSalt = "06Wm4Jv1Hkxx"
 
+var dummyPasswordHash = mustDummyPasswordHash()
+
+func mustDummyPasswordHash() []byte {
+	hashed, err := bcrypt.GenerateFromPassword([]byte("komari-dummy-timing-password"), bcrypt.DefaultCost)
+	if err != nil {
+		panic(fmt.Sprintf("generate dummy password hash: %v", err))
+	}
+	return hashed
+}
+
 var allowedPreferenceLanguages = map[string]struct{}{
 	"en-US": {},
 	"zh-CN": {},
@@ -41,7 +51,8 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 	var user models.User
 	result := db.Where("username = ?", username).First(&user)
 	if result.Error != nil {
-		// 静默处理错误，不显示日志
+		// Equalize bcrypt work when the account does not exist to prevent timing enumeration.
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(passwd))
 		return "", false
 	}
 	if strings.HasPrefix(user.Passwd, "$2") {

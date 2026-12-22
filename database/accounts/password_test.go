@@ -21,3 +21,16 @@ func TestNewPasswordHashUsesBcrypt(t *testing.T) {
 		t.Fatal("bcrypt accepted an incorrect password")
 	}
 }
+
+func TestDummyPasswordHashMatchesDefaultCostAndMissingUserFails(t *testing.T) {
+	cost, err := bcrypt.Cost(dummyPasswordHash)
+	if err != nil {
+		t.Fatalf("dummyPasswordHash is not valid bcrypt: %v", err)
+	}
+	if cost != bcrypt.DefaultCost {
+		t.Fatalf("dummyPasswordHash cost = %d, want %d", cost, bcrypt.DefaultCost)
+	}
+	if uuid, ok := CheckPassword("nonexistent-user-timing-test", "any-pass"); ok || uuid != "" {
+		t.Fatalf("missing user check = (%q, %v), want (\"\", false)", uuid, ok)
+	}
+}

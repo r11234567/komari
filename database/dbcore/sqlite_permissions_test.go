@@ -12,7 +12,17 @@ func TestTightenSQLitePermissions(t *testing.T) {
 		t.Skip("POSIX file permissions are not enforced on Windows")
 	}
 
-	dir := filepath.Join(t.TempDir(), "data")
+	tmpRoot := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmpRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	dir := filepath.Join(tmpRoot, "data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

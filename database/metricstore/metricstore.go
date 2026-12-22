@@ -423,6 +423,9 @@ func openStoreWithDefaultRetentionAndProgress(ctx context.Context, cfg *MetricSt
 		s.Close()
 		return nil, fmt.Errorf("failed to create metric definitions: %w", err)
 	}
+	if metricCfg.Driver == metric.DriverSQLite {
+		datadir.TightenSQLitePermissions(metricCfg.DSN)
+	}
 
 	return s, nil
 }
