@@ -146,8 +146,8 @@ func nativePolicyFor(rp, effectivePanelOrigin string) (map[string]any, error) {
 		return nil, credential.ErrProviderUnavailable
 	}
 	parts := strings.FieldsFunc(combined, func(r rune) bool { return r == ',' || r == '\r' || r == '\n' })
-	normalized := make([]string, 0, len(parts)+1)
-	seen := make(map[string]bool, len(parts)+1)
+	normalized := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		if strings.TrimSpace(part) == "" {
 			continue
