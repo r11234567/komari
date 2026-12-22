@@ -411,6 +411,9 @@ func doInitialize() error {
 	if err := migrations.MigrateTrafficResetDayFromTags(instance); err != nil {
 		return fmt.Errorf("failed to migrate traffic reset days: %w", err)
 	}
+	if err := migrations.MigrateDecimalTrafficQuotasToBinary(instance); err != nil {
+		return fmt.Errorf("failed to migrate decimal traffic quotas: %w", err)
+	}
 	if err := instance.AutoMigrate(
 		&models.Session{},
 	); err != nil {

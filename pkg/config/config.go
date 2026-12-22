@@ -22,6 +22,21 @@ func (ConfigItem) TableName() string {
 	return "configs"
 }
 
+func (ConfigItem) AfterCreate(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
+func (ConfigItem) AfterUpdate(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
+func (ConfigItem) AfterDelete(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
 var retiredKeys = []string{RetiredAdminKey, "auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen", "plugin_private_targets", "js_sender_private_targets"}
 
 func isRetiredKey(key string) bool {
@@ -31,21 +46,163 @@ func isRetiredKey(key string) bool {
 // PurgeRetiredSettings removes obsolete rows from an existing key/value
 // config table. Startup migrations handle older wide config tables first.
 func PurgeRetiredSettings(gdb *gorm.DB) error {
-	return gdb.Where("key IN ?", retiredKeys).Delete(&ConfigItem{}).Error
+	err := gdb.Where("key IN ?", retiredKeys).Delete(&ConfigItem{}).Error
+	InvalidateCache()
+	return err
 }
 
 var (
-	db    *gorm.DB
+	db          *gorm.DB
+	cacheMu     sync.RWMutex
+	cachedDB    *gorm.DB
+	cacheGen    uint64
+	configCache map[string]string
+	cacheLoaded bool
+
 	SetDb = func(gdb *gorm.DB) {
+		cacheMu.Lock()
 		db = gdb
-		if err := db.AutoMigrate(&ConfigItem{}); err != nil {
+		cachedDB = gdb
+		cacheGen++
+		configCache = make(map[string]string)
+		cacheLoaded = false
+		cacheMu.Unlock()
+		if err := gdb.AutoMigrate(&ConfigItem{}); err != nil {
 			panic("failed to migrate config item table: " + err.Error())
 		}
-		if err := PurgeRetiredSettings(db); err != nil {
+		if err := PurgeRetiredSettings(gdb); err != nil {
 			panic("failed to purge retired settings: " + err.Error())
 		}
 	}
 )
+
+// InvalidateCache clears the in-memory configuration cache so subsequent reads
+// reload directly from the database (e.g. after raw SQL/GORM migrations).
+func InvalidateCache() {
+	cacheMu.Lock()
+	cacheGen++
+	configCache = nil
+	cacheLoaded = false
+	cacheMu.Unlock()
+}
+
+// CacheGeneration returns the monotonic generation counter of the config cache.
+func CacheGeneration() uint64 {
+	cacheMu.RLock()
+	gen := cacheGen
+	cacheMu.RUnlock()
+	return gen
+}
+
+func ensureConfigCacheLoaded() (*gorm.DB, error) {
+	cacheMu.RLock()
+	currentDB := db
+	if currentDB == nil {
+		cacheMu.RUnlock()
+		return nil, gorm.ErrRecordNotFound
+	}
+	if cachedDB == currentDB && cacheLoaded {
+		cacheMu.RUnlock()
+		return currentDB, nil
+	}
+	cacheMu.RUnlock()
+
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	currentDB = db
+	if currentDB == nil {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if cachedDB == currentDB && cacheLoaded {
+		return currentDB, nil
+	}
+	var items []ConfigItem
+	if err := currentDB.Find(&items).Error; err != nil {
+		return nil, err
+	}
+	fresh := make(map[string]string, len(items))
+	for _, item := range items {
+		fresh[item.Key] = item.Value
+	}
+	cachedDB = currentDB
+	configCache = fresh
+	cacheLoaded = true
+	return currentDB, nil
+}
+
+func getCachedRaw(key string) (string, bool, *gorm.DB, error) {
+	currentDB, err := ensureConfigCacheLoaded()
+	if err != nil {
+		return "", false, nil, err
+	}
+	cacheMu.RLock()
+	val, ok := configCache[key]
+	cacheMu.RUnlock()
+	return val, ok, currentDB, nil
+}
+
+func getCachedManyRaw(keys []string) (map[string]string, *gorm.DB, uint64, error) {
+	currentDB, err := ensureConfigCacheLoaded()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	cacheMu.RLock()
+	gen := cacheGen
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := configCache[k]; ok {
+			out[k] = v
+		}
+	}
+	cacheMu.RUnlock()
+	return out, currentDB, gen, nil
+}
+
+func getCachedAllRaw() (map[string]string, error) {
+	if _, err := ensureConfigCacheLoaded(); err != nil {
+		return nil, err
+	}
+	cacheMu.RLock()
+	out := make(map[string]string, len(configCache))
+	for k, v := range configCache {
+		out[k] = v
+	}
+	cacheMu.RUnlock()
+	return out, nil
+}
+
+func putCachedDefaultsIfGen(targetDB *gorm.DB, expectedGen uint64, items []ConfigItem) {
+	cacheMu.Lock()
+	if cachedDB == targetDB && cacheGen == expectedGen && cacheLoaded && configCache != nil {
+		cacheGen++
+		for _, item := range items {
+			if _, exists := configCache[item.Key]; !exists {
+				configCache[item.Key] = item.Value
+			}
+		}
+	}
+	cacheMu.Unlock()
+}
+
+func putCachedWrite(targetDB *gorm.DB, items []ConfigItem) {
+	cacheMu.Lock()
+	cacheGen++
+	if cachedDB == targetDB && cacheLoaded && configCache != nil {
+		for _, item := range items {
+			configCache[item.Key] = item.Value
+		}
+	}
+	cacheMu.Unlock()
+}
+
+func deleteCachedKey(targetDB *gorm.DB, key string) {
+	cacheMu.Lock()
+	cacheGen++
+	if cachedDB == targetDB && cacheLoaded && configCache != nil {
+		delete(configCache, key)
+	}
+	cacheMu.Unlock()
+}
 
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
 func GetAs[T any](key string, defaul ...any) (T, error) {
@@ -53,13 +210,11 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 	if isRetiredKey(key) {
 		return t, fmt.Errorf("setting %q is retired", key)
 	}
-	if db == nil {
-		return t, gorm.ErrRecordNotFound
-	}
-	var item ConfigItem
-
-	err := db.First(&item, "key = ?", key).Error
+	raw, found, _, err := getCachedRaw(key)
 	if err != nil {
+		return t, err
+	}
+	if !found {
 		if len(defaul) > 0 {
 			// 尝试直接类型断言
 			if v, ok := defaul[0].(T); ok {
@@ -74,14 +229,14 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 			err = Set(key, t)
 			return t, err
 		}
-		return t, err
+		return t, gorm.ErrRecordNotFound
 	}
 
 	// 先尝试直接反序列化
-	if err = json.Unmarshal([]byte(item.Value), &t); err != nil {
+	if err = json.Unmarshal([]byte(raw), &t); err != nil {
 		// 尝试通用解析后转换
 		var generic any
-		if err := json.Unmarshal([]byte(item.Value), &generic); err != nil {
+		if err := json.Unmarshal([]byte(raw), &generic); err != nil {
 			return t, err
 		}
 		val := reflect.ValueOf(&t).Elem()
@@ -96,7 +251,6 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 // 如果 defaultValue 为 nil，则数据库不存在时不写入
 // 如果 defaultValue 不为 nil，则数据库不存在时写入默认值
 func GetMany(keys map[string]any) (map[string]any, error) {
-	var items []ConfigItem
 	result := make(map[string]any)
 	keyList := make([]string, 0, len(keys))
 	for k := range keys {
@@ -108,16 +262,17 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 	if len(keyList) == 0 {
 		return result, nil
 	}
-	if err := db.Where("key IN ?", keyList).Find(&items).Error; err != nil {
+	rawItems, currentDB, gen, err := getCachedManyRaw(keyList)
+	if err != nil {
 		return nil, err
 	}
 
 	foundKeys := make(map[string]bool)
-	for _, item := range items {
+	for key, raw := range rawItems {
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
-			foundKeys[item.Key] = true
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			result[key] = parsed
+			foundKeys[key] = true
 		}
 	}
 
@@ -146,11 +301,13 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 
 	// 批量写入默认值到数据库
 	if len(toInsert) > 0 {
-		if err := db.Clauses(clause.OnConflict{
+		if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
 			logger.Warn("config", "batch insert default config failed", "error", err)
+		} else {
+			putCachedDefaultsIfGen(currentDB, gen, toInsert)
 		}
 	}
 
@@ -204,15 +361,9 @@ func GetManyAs[T any]() (*T, error) {
 		return &t, nil
 	}
 
-	var items []ConfigItem
-	if err := db.Where("key IN ?", keys).Find(&items).Error; err != nil {
+	foundItems, currentDB, gen, err := getCachedManyRaw(keys)
+	if err != nil {
 		return nil, err
-	}
-
-	// 建立数据库中存在的 key 映射
-	foundItems := make(map[string]string) // key -> value
-	for _, item := range items {
-		foundItems[item.Key] = item.Value
 	}
 
 	// 需要写入数据库的新配置项
@@ -251,11 +402,13 @@ func GetManyAs[T any]() (*T, error) {
 
 	// 批量写入默认值到数据库
 	if len(toInsert) > 0 {
-		if err := db.Clauses(clause.OnConflict{
+		if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
 			logger.Warn("config", "batch insert default config failed", "error", err)
+		} else {
+			putCachedDefaultsIfGen(currentDB, gen, toInsert)
 		}
 	}
 
@@ -383,16 +536,18 @@ func convertAndSet(val any, fieldVal reflect.Value) error {
 }
 
 func GetAll() (map[string]any, error) {
-	var items []ConfigItem
-	result := make(map[string]any)
-	if err := db.Where("key NOT IN ?", retiredKeys).Find(&items).Error; err != nil {
+	rawItems, err := getCachedAllRaw()
+	if err != nil {
 		return nil, err
 	}
-
-	for _, item := range items {
+	result := make(map[string]any, len(rawItems))
+	for key, raw := range rawItems {
+		if isRetiredKey(key) {
+			continue
+		}
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			result[key] = parsed
 		}
 	}
 	return result, nil
@@ -404,13 +559,14 @@ func Set(key string, value any) error {
 		return fmt.Errorf("setting %q is retired", key)
 	}
 	oldVal := map[string]any{}
-	{
-		var oldItem ConfigItem
-		if err := db.First(&oldItem, "key = ?", key).Error; err == nil {
-			var parsed any
-			if err := json.Unmarshal([]byte(oldItem.Value), &parsed); err == nil {
-				oldVal[key] = parsed
-			}
+	raw, found, currentDB, err := getCachedRaw(key)
+	if err != nil {
+		return err
+	}
+	if found {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			oldVal[key] = parsed
 		}
 	}
 
@@ -424,7 +580,7 @@ func Set(key string, value any) error {
 		Value: string(bytes),
 	}
 
-	err = db.Clauses(clause.OnConflict{
+	err = currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&item).Error
@@ -432,6 +588,7 @@ func Set(key string, value any) error {
 		return err
 	}
 
+	putCachedWrite(currentDB, []ConfigItem{item})
 	newVal := map[string]any{key: value}
 	publishEvent(oldVal, newVal)
 	return nil
@@ -468,20 +625,19 @@ func SetMany(cst map[string]any) error {
 		}
 	}
 
+	rawOld, currentDB, _, err := getCachedManyRaw(keys)
+	if err != nil {
+		return err
+	}
 	oldVal := map[string]any{}
-	if len(keys) > 0 {
-		var oldItems []ConfigItem
-		if err := db.Where("key IN ?", keys).Find(&oldItems).Error; err == nil {
-			for _, oi := range oldItems {
-				var parsed any
-				if err := json.Unmarshal([]byte(oi.Value), &parsed); err == nil {
-					oldVal[oi.Key] = parsed
-				}
-			}
+	for key, raw := range rawOld {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			oldVal[key] = parsed
 		}
 	}
 
-	err := db.Clauses(clause.OnConflict{
+	err = currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&items).Error
@@ -489,6 +645,7 @@ func SetMany(cst map[string]any) error {
 		return err
 	}
 
+	putCachedWrite(currentDB, items)
 	publishEvent(oldVal, newVal)
 	return nil
 }
@@ -500,7 +657,17 @@ func Delete(key string) error {
 	if strings.TrimSpace(key) == "" {
 		return nil
 	}
-	return db.Delete(&ConfigItem{}, "key = ?", key).Error
+	cacheMu.RLock()
+	currentDB := db
+	cacheMu.RUnlock()
+	if currentDB == nil {
+		return gorm.ErrRecordNotFound
+	}
+	if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Delete(&ConfigItem{}, "key = ?", key).Error; err != nil {
+		return err
+	}
+	deleteCachedKey(currentDB, key)
+	return nil
 }
 
 type ConfigEvent struct {

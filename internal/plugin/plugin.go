@@ -103,16 +103,27 @@ type Info struct {
 	LastError            string   `json:"last_error"`
 }
 
+type hookSnapshot struct {
+	request   []*hookEntry
+	response  []*hookEntry
+	wsConnect []*hookEntry
+	wsMessage []*hookEntry
+	wsSend    []*hookEntry
+	wsClose   []*hookEntry
+}
+
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
 // state, per-plugin logs, and the host engine used by server.route.
 type Manager struct {
-	mu        sync.RWMutex
-	worker    bool
-	engine    *gin.Engine
-	instances map[string]*Instance
-	routes    map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
-	hooks     []*hookEntry               // http request/response hooks in registration order
-	injects   []*injectEntry             // html head/body fragments in registration order
+	mu         sync.RWMutex
+	worker     bool
+	engine     *gin.Engine
+	instances  map[string]*Instance
+	routes     map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
+	hooks      []*hookEntry               // http request/response hooks in registration order
+	injects    []*injectEntry             // html head/body fragments in registration order
+	hookSnap   atomic.Pointer[hookSnapshot]
+	injectSnap atomic.Pointer[[]*injectEntry]
 
 	stateMu sync.Mutex
 	state   *State
@@ -180,6 +191,13 @@ func RuntimeGeneration(short string) uint64 {
 		return instance.generation
 	}
 	return 0
+}
+
+var emptyInjects []*injectEntry
+
+func init() {
+	global.hookSnap.Store(&hookSnapshot{})
+	global.injectSnap.Store(&emptyInjects)
 }
 
 // global is the process-wide plugin manager.
@@ -1147,17 +1165,66 @@ func OpenFile(short, name string) (*os.File, error) {
 	return file, nil
 }
 
-// hooksOf returns a snapshot of the hooks with the given kind.
+// hooksOf returns an immutable snapshot slice of the hooks with the given kind.
 func (m *Manager) hooksOf(kind hookKind) []*hookEntry {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make([]*hookEntry, 0, len(m.hooks))
+	snap := m.hookSnap.Load()
+	if snap == nil {
+		m.mu.RLock()
+		var out []*hookEntry
+		for _, hook := range m.hooks {
+			if hook.kind == kind {
+				out = append(out, hook)
+			}
+		}
+		m.mu.RUnlock()
+		return out
+	}
+	switch kind {
+	case hookRequest:
+		return snap.request
+	case hookResponse:
+		return snap.response
+	case hookWSConnect:
+		return snap.wsConnect
+	case hookWSMessage:
+		return snap.wsMessage
+	case hookWSSend:
+		return snap.wsSend
+	case hookWSClose:
+		return snap.wsClose
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) rebuildHookSnapLocked() {
+	snap := &hookSnapshot{}
 	for _, hook := range m.hooks {
-		if hook.kind == kind {
-			snapshot = append(snapshot, hook)
+		switch hook.kind {
+		case hookRequest:
+			snap.request = append(snap.request, hook)
+		case hookResponse:
+			snap.response = append(snap.response, hook)
+		case hookWSConnect:
+			snap.wsConnect = append(snap.wsConnect, hook)
+		case hookWSMessage:
+			snap.wsMessage = append(snap.wsMessage, hook)
+		case hookWSSend:
+			snap.wsSend = append(snap.wsSend, hook)
+		case hookWSClose:
+			snap.wsClose = append(snap.wsClose, hook)
 		}
 	}
-	return snapshot
+	m.hookSnap.Store(snap)
+}
+
+func (m *Manager) rebuildInjectSnapLocked() {
+	if len(m.injects) == 0 {
+		m.injectSnap.Store(&emptyInjects)
+		return
+	}
+	cloned := append([]*injectEntry(nil), m.injects...)
+	m.injectSnap.Store(&cloned)
 }
 
 // registerHook appends a hook. Called from the plugin's own event loop
@@ -1174,6 +1241,7 @@ func (m *Manager) registerHook(inst *Instance, kind hookKind, callback pluginHoo
 		short: inst.info.Short, kind: kind, handler: callback, ctx: inst.ctx,
 		matcher: matcher, bodyLimit: inst.info.Permissions.MaxHTTPBodyBytes,
 	})
+	m.rebuildHookSnapLocked()
 	return nil
 }
 
@@ -1186,14 +1254,22 @@ func (m *Manager) removeHooksLocked(short string) {
 			kept = append(kept, hook)
 		}
 	}
+	clear(m.hooks[len(kept):])
 	m.hooks = kept
+	m.rebuildHookSnapLocked()
 }
 
 // injectsSnapshot returns the registered HTML injection fragments in
 // registration order.
 func (m *Manager) injectsSnapshot() []*injectEntry {
+	if snap := m.injectSnap.Load(); snap != nil {
+		return *snap
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if len(m.injects) == 0 {
+		return nil
+	}
 	return append([]*injectEntry(nil), m.injects...)
 }
 
@@ -1208,6 +1284,7 @@ func (m *Manager) registerInject(inst *Instance, head, body string) error {
 		return errNotLoaded
 	}
 	m.injects = append(m.injects, &injectEntry{short: short, head: head, body: body})
+	m.rebuildInjectSnapLocked()
 	return nil
 }
 
@@ -1220,7 +1297,9 @@ func (m *Manager) removeInjectsLocked(short string) {
 			kept = append(kept, inject)
 		}
 	}
+	clear(m.injects[len(kept):])
 	m.injects = kept
+	m.rebuildInjectSnapLocked()
 }
 
 // validShort mirrors the theme short-name rule.

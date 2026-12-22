@@ -201,14 +201,28 @@ func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {
 	return sc.writeFrame(messageType, data)
 }
 
+const maxPooledJSONBufCap = 64 * 1024
+
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
 // WriteJSON encodes v then sends it as one text frame through the wsSend
 // hook chain.
 func (sc *SafeConn) WriteJSON(v interface{}) error {
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(v); err != nil {
-		return err
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	err := json.NewEncoder(buf).Encode(v)
+	if err == nil {
+		err = sc.writeFrame(websocket.TextMessage, buf.Bytes())
 	}
-	return sc.writeFrame(websocket.TextMessage, buf.Bytes())
+	if buf.Cap() <= maxPooledJSONBufCap {
+		buf.Reset()
+		jsonBufPool.Put(buf)
+	}
+	return err
 }
 
 // Close shuts the underlying socket immediately without waiting for the write
