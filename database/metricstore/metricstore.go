@@ -423,6 +423,9 @@ func openStoreWithDefaultRetentionAndProgress(ctx context.Context, cfg *MetricSt
 		s.Close()
 		return nil, fmt.Errorf("failed to create metric definitions: %w", err)
 	}
+	if metricCfg.Driver == metric.DriverSQLite {
+		datadir.TightenSQLitePermissions(metricCfg.DSN)
+	}
 
 	return s, nil
 }
@@ -521,7 +524,11 @@ func TestConnection(ctx context.Context, cfg *MetricStoreConfig) error {
 	}
 	defer s.Close()
 
-	return s.Ping(ctx)
+	err = s.Ping(ctx)
+	if metricCfg.Driver == metric.DriverSQLite {
+		datadir.TightenSQLitePermissions(metricCfg.DSN)
+	}
+	return err
 }
 
 // InitializeStore 初始化 metric store（启动时调用，可在失败或关闭后重试）。

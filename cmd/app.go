@@ -749,10 +749,10 @@ func configureBaseEngine(r *gin.Engine, canonicalOrigin string) error {
 	r.Use(diagnostics.Default.Middleware())
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
-	r.Use(security.SecurityHeadersMiddleware())
 	if err := security.ConfigureRequestMetadataForOrigin(r, canonicalOrigin); err != nil {
 		return fmt.Errorf("invalid request metadata policy: %w", err)
 	}
+	r.Use(security.SecurityHeadersMiddleware())
 	return nil
 }
 

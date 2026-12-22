@@ -241,11 +241,24 @@ func TestPrivilegedCORSSeparation(t *testing.T) {
 	r.Use(publicCors.MiddlewareFor(func(path string) bool {
 		return IsAPIPath(path) && !IsPrivilegedAPIPath(path)
 	}))
-	for _, path := range []string{"/api/admin/settings", "/komari.browser.v1.BrowserService/GetPublicInfo", "/api/login", "/api/public/info"} {
+	privilegedPaths := []string{
+		"/api/admin/settings",
+		"/komari.browser.v1.BrowserService/GetPublicInfo",
+		"/api/me",
+		"/api/login",
+		"/api/bind/ticket",
+		"/api/public/bind/ticket",
+		"/api/clients/report",
+		"/api/clients/transfer/1",
+		"/api/agent-pq/handshake",
+		"/api/agent-pq/public-key",
+	}
+	publicPaths := []string{"/api/public/info", "/api/clients"}
+	for _, path := range append(append([]string{}, privilegedPaths...), publicPaths...) {
 		r.GET(path, func(c *gin.Context) { c.Status(http.StatusOK) })
 	}
 
-	for _, path := range []string{"/api/admin/settings", "/komari.browser.v1.BrowserService/GetPublicInfo", "/api/login"} {
+	for _, path := range privilegedPaths {
 		if !IsPrivilegedAPIPath(path) {
 			t.Fatalf("expected %s to be privileged", path)
 		}
@@ -257,10 +270,12 @@ func TestPrivilegedCORSSeparation(t *testing.T) {
 		}
 	}
 
-	if IsPrivilegedAPIPath("/api/public/info") {
-		t.Fatal("expected /api/public/info to be non-privileged")
-	}
-	if rec := performCORSRequest(r, http.MethodGet, "https://panel.example/api/public/info", "panel.example", "https://evil.example"); rec.Code != http.StatusOK {
-		t.Fatalf("public path with CorsOriginCheckEnabled=false = %d, want 200", rec.Code)
+	for _, path := range publicPaths {
+		if IsPrivilegedAPIPath(path) {
+			t.Fatalf("expected %s to be non-privileged", path)
+		}
+		if rec := performCORSRequest(r, http.MethodGet, "https://panel.example"+path, "panel.example", "https://evil.example"); rec.Code != http.StatusOK {
+			t.Fatalf("public path %s with CorsOriginCheckEnabled=false = %d, want 200", path, rec.Code)
+		}
 	}
 }

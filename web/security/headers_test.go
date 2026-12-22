@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 )
 
 func TestSecurityHeadersMiddleware(t *testing.T) {
@@ -48,5 +49,37 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	r.ServeHTTP(iframeRec, iframeReq)
 	if got := iframeRec.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
 		t.Fatalf("iframe X-Frame-Options = %q, want SAMEORIGIN", got)
+	}
+}
+
+func TestSecurityHeadersHSTSRespectsTrustedProxyPolicy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origOverride := requestmeta.TrustedProxyOverride
+	t.Cleanup(func() { requestmeta.TrustedProxyOverride = origOverride })
+	requestmeta.TrustedProxyOverride = "10.0.0.1"
+
+	r := gin.New()
+	if err := ConfigureRequestMetadataForOrigin(r, "https://panel.example"); err != nil {
+		t.Fatalf("ConfigureRequestMetadataForOrigin: %v", err)
+	}
+	r.Use(SecurityHeadersMiddleware())
+	r.GET("/plain", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	trustedReq := httptest.NewRequest(http.MethodGet, "http://panel.example/plain", nil)
+	trustedReq.RemoteAddr = "10.0.0.1:43000"
+	trustedReq.Header.Set("X-Forwarded-Proto", "https")
+	trustedRec := httptest.NewRecorder()
+	r.ServeHTTP(trustedRec, trustedReq)
+	if got := trustedRec.Header().Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains" {
+		t.Fatalf("trusted proxy HSTS = %q, want max-age=31536000; includeSubDomains", got)
+	}
+
+	untrustedReq := httptest.NewRequest(http.MethodGet, "http://panel.example/plain", nil)
+	untrustedReq.RemoteAddr = "203.0.113.10:43000"
+	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
+	untrustedRec := httptest.NewRecorder()
+	r.ServeHTTP(untrustedRec, untrustedReq)
+	if got := untrustedRec.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("untrusted proxy unexpectedly received HSTS: %q", got)
 	}
 }

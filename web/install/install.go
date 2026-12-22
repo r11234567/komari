@@ -24,14 +24,19 @@ import (
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/backup"
+	"github.com/komari-monitor/komari/web/security"
 	"gorm.io/gorm"
 )
 
 const (
-	PagePath    = "/install"
-	APIPath     = "/api/install"
-	TokenHeader = "X-Install-Token"
-	TokenEnvKey = "KOMARI_INSTALL_TOKEN"
+	PagePath               = "/install"
+	APIPath                = "/api/install"
+	TokenHeader            = "X-Install-Token"
+	TokenEnvKey            = "KOMARI_INSTALL_TOKEN"
+	MinTokenLength         = 16
+	maxFailedTokenAttempts = 5
+	tokenLockoutWindow     = 10 * time.Minute
+	maxTrackedTokenIPs     = 1024
 )
 
 type Status struct {
@@ -48,18 +53,28 @@ type completeRequest struct {
 	MetricDSN   string `json:"metric_dsn"`
 }
 
+type tokenAttempt struct {
+	count   int
+	expires time.Time
+}
+
 type Controller struct {
-	db     *gorm.DB
-	token  string
-	active atomic.Bool
-	mu     sync.Mutex
-	state  string
-	done   chan struct{}
+	db        *gorm.DB
+	token     string
+	active    atomic.Bool
+	mu        sync.Mutex
+	state     string
+	done      chan struct{}
+	attemptMu sync.Mutex
+	attempts  map[string]tokenAttempt
 }
 
 func resolveInstallToken() string {
 	if configured := strings.TrimSpace(os.Getenv(TokenEnvKey)); configured != "" {
-		return configured
+		if len(configured) >= MinTokenLength {
+			return configured
+		}
+		logger.Warnf("install", "%s is shorter than %d characters; ignoring weak token and generating a random one", TokenEnvKey, MinTokenLength)
 	}
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -69,7 +84,13 @@ func resolveInstallToken() string {
 }
 
 func NewController(db *gorm.DB) *Controller {
-	return &Controller{db: db, token: resolveInstallToken(), state: "ready", done: make(chan struct{})}
+	return &Controller{
+		db:       db,
+		token:    resolveInstallToken(),
+		state:    "ready",
+		done:     make(chan struct{}),
+		attempts: make(map[string]tokenAttempt),
+	}
 }
 
 // Token returns the bootstrap token required by mutating first-run endpoints.
@@ -111,12 +132,39 @@ func (c *Controller) requireActive(ctx *gin.Context) {
 }
 
 func (c *Controller) requireToken(ctx *gin.Context) {
+	ip := security.AuthSourceIP(ctx)
+	now := time.Now()
+	c.attemptMu.Lock()
+	for k, v := range c.attempts {
+		if !now.Before(v.expires) {
+			delete(c.attempts, k)
+		}
+	}
+	if entry, ok := c.attempts[ip]; ok && entry.count >= maxFailedTokenAttempts {
+		c.attemptMu.Unlock()
+		api.RespondError(ctx, http.StatusTooManyRequests, "Too many failed installation token attempts")
+		ctx.Abort()
+		return
+	}
+	c.attemptMu.Unlock()
+
 	provided := strings.TrimSpace(ctx.GetHeader(TokenHeader))
 	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(c.token)) != 1 {
+		c.attemptMu.Lock()
+		if entry, ok := c.attempts[ip]; ok {
+			entry.count++
+			c.attempts[ip] = entry
+		} else if len(c.attempts) < maxTrackedTokenIPs {
+			c.attempts[ip] = tokenAttempt{count: 1, expires: now.Add(tokenLockoutWindow)}
+		}
+		c.attemptMu.Unlock()
 		api.RespondError(ctx, http.StatusUnauthorized, "Invalid or missing installation token")
 		ctx.Abort()
 		return
 	}
+	c.attemptMu.Lock()
+	delete(c.attempts, ip)
+	c.attemptMu.Unlock()
 	ctx.Next()
 }
 

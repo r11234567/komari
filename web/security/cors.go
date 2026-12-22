@@ -190,11 +190,16 @@ func IsAPIPath(path string) bool {
 }
 
 // IsPrivilegedAPIPath reports whether path belongs to administrative, auth,
-// bootstrap, or RPC surfaces that must not use a mutable public CORS allowlist.
+// bootstrap, session identity, agent plane, or RPC surfaces that must not use
+// a mutable public CORS allowlist.
 func IsPrivilegedAPIPath(path string) bool {
 	return path == "/api/admin" || strings.HasPrefix(path, "/api/admin/") ||
 		strings.HasPrefix(path, "/komari.") ||
+		path == "/api/me" ||
 		path == "/api/login" || path == "/api/logout" ||
+		path == "/api/bind/ticket" || path == "/api/public/bind/ticket" ||
+		strings.HasPrefix(path, "/api/clients/") ||
+		path == "/api/agent-pq" || strings.HasPrefix(path, "/api/agent-pq/") ||
 		path == "/api/oauth" || strings.HasPrefix(path, "/api/oauth/") || strings.HasPrefix(path, "/api/oauth_") ||
 		path == "/api/install" || strings.HasPrefix(path, "/api/install/") ||
 		path == "/api/upgrade" || strings.HasPrefix(path, "/api/upgrade/")

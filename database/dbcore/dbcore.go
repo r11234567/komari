@@ -17,7 +17,6 @@ import (
 	"gorm.io/gorm"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -434,27 +433,13 @@ func doInitialize() error {
 	if err := cleanupOrphanedClientData(instance); err != nil {
 		return fmt.Errorf("failed to clean orphaned client data: %w", err)
 	}
+	if flags.ApplyDatabaseTypeNormalization() == flags.DatabaseTypeSQLite {
+		tightenSQLitePermissions(resolveDatabaseFile())
+	}
 
 	return nil
 }
 
 func tightenSQLitePermissions(dbPath string) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	trimmed := strings.TrimSpace(dbPath)
-	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") {
-		return
-	}
-	dir := filepath.Dir(trimmed)
-	if dir != "" && dir != "." {
-		if err := os.Chmod(dir, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logger.Warnf("dbcore", "Failed to restrict database directory permissions on %s: %v", dir, err)
-		}
-	}
-	for _, candidate := range []string{trimmed, trimmed + "-wal", trimmed + "-shm"} {
-		if err := os.Chmod(candidate, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logger.Warnf("dbcore", "Failed to restrict database file permissions on %s: %v", candidate, err)
-		}
-	}
+	datadir.TightenSQLitePermissions(dbPath)
 }

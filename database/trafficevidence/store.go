@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/internal/sqliteupkeep"
 	_ "github.com/mattn/go-sqlite3"
 	metrics "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
@@ -148,6 +149,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	datadir.TightenSQLitePermissions(path)
 	if err := store.Prune(context.Background(), time.Now()); err != nil {
 		db.Close()
 		return nil, err

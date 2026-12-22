@@ -172,9 +172,9 @@ func TestCompletedInstallationRoutesCannotRunAgain(t *testing.T) {
 }
 
 func TestInstallRequiresValidTokenAndSupportsEnvOverride(t *testing.T) {
-	t.Setenv(TokenEnvKey, "custom-bootstrap-token")
+	t.Setenv(TokenEnvKey, "custom-bootstrap-token-123456")
 	r, db, controller := setupInstallRouter(t)
-	if controller.Token() != "custom-bootstrap-token" {
+	if controller.Token() != "custom-bootstrap-token-123456" {
 		t.Fatalf("token = %q, want env override", controller.Token())
 	}
 
@@ -198,5 +198,42 @@ func TestInstallRequiresValidTokenAndSupportsEnvOverride(t *testing.T) {
 	var count int64
 	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("unauthorized install requests created users: count=%d err=%v", count, err)
+	}
+}
+
+func TestInstallRejectsWeakEnvTokenAndRateLimitsFailures(t *testing.T) {
+	t.Setenv(TokenEnvKey, "1234")
+	r, _, controller := setupInstallRouter(t)
+	if controller.Token() == "1234" || len(controller.Token()) != 64 {
+		t.Fatalf("weak env token was accepted or not replaced: len=%d", len(controller.Token()))
+	}
+
+	for i := 0; i < maxFailedTokenAttempts; i++ {
+		encoded, _ := json.Marshal(completeRequest{
+			Username: "admin", Password: "Strong-password1", Sitename: "Komari", MetricDSN: "./data/metrics.db",
+		})
+		req := httptest.NewRequest(http.MethodPost, APIPath+"/complete", bytes.NewReader(encoded))
+		req.RemoteAddr = "198.51.100.42:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(TokenHeader, "wrong-token")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	// Sixth attempt from the same IP is locked out even with the valid token.
+	encoded, _ := json.Marshal(completeRequest{
+		Username: "admin", Password: "short", Sitename: "Komari", MetricDSN: "./data/metrics.db",
+	})
+	req := httptest.NewRequest(http.MethodPost, APIPath+"/complete", bytes.NewReader(encoded))
+	req.RemoteAddr = "198.51.100.42:12345"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(TokenHeader, controller.Token())
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("locked out attempt status = %d, want 429: %s", rec.Code, rec.Body.String())
 	}
 }
