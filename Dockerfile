@@ -28,8 +28,8 @@ ARG TARGETOS
 ARG TARGETARCH
 
 RUN apk add --no-cache bubblewrap ca-certificates tzdata && \
-    addgroup -S komari && \
-    adduser -S -D -H -h /app -s /sbin/nologin -G komari komari && \
+    addgroup -g 1000 komari && \
+    adduser -u 1000 -D -H -h /app -s /sbin/nologin -G komari komari && \
     mkdir -p /app/data && \
     chmod 0700 /app/data && \
     chown -R komari:komari /app
@@ -48,8 +48,8 @@ ENV GODEBUG=disablethp=1
 EXPOSE 25774 35938
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:25774/ping >/dev/null || exit 1
+  CMD sh -c 'port="${KOMARI_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${port:-25774}/ping" >/dev/null || exit 1'
 
-USER komari
+USER 1000:1000
 
 CMD ["/app/komari", "server"]
