@@ -865,6 +865,9 @@ func CompleteRegistration(ctx context.Context, b credential.Binding, user models
 		return tx.Omit("User").Create(&models.PasskeyCounter{UserUUID: b.UserID, KeyDigest: keyDigest(key.ID, key.PublicKey), Counter: key.Authenticator.SignCount}).Error
 	})
 	if err == nil {
+		if c.setup.Origin != "" {
+			config.InvalidateCache()
+		}
 		InvalidateAccountFirstEnvelopeCache()
 	}
 	return row, err

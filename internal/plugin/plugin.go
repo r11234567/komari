@@ -193,6 +193,13 @@ func RuntimeGeneration(short string) uint64 {
 	return 0
 }
 
+var emptyInjects []*injectEntry
+
+func init() {
+	global.hookSnap.Store(&hookSnapshot{})
+	global.injectSnap.Store(&emptyInjects)
+}
+
 // global is the process-wide plugin manager.
 var global = &Manager{
 	instances: make(map[string]*Instance),
@@ -1162,7 +1169,15 @@ func OpenFile(short, name string) (*os.File, error) {
 func (m *Manager) hooksOf(kind hookKind) []*hookEntry {
 	snap := m.hookSnap.Load()
 	if snap == nil {
-		return nil
+		m.mu.RLock()
+		var out []*hookEntry
+		for _, hook := range m.hooks {
+			if hook.kind == kind {
+				out = append(out, hook)
+			}
+		}
+		m.mu.RUnlock()
+		return out
 	}
 	switch kind {
 	case hookRequest:
@@ -1205,7 +1220,7 @@ func (m *Manager) rebuildHookSnapLocked() {
 
 func (m *Manager) rebuildInjectSnapLocked() {
 	if len(m.injects) == 0 {
-		m.injectSnap.Store(nil)
+		m.injectSnap.Store(&emptyInjects)
 		return
 	}
 	cloned := append([]*injectEntry(nil), m.injects...)
@@ -1247,11 +1262,15 @@ func (m *Manager) removeHooksLocked(short string) {
 // injectsSnapshot returns the registered HTML injection fragments in
 // registration order.
 func (m *Manager) injectsSnapshot() []*injectEntry {
-	snap := m.injectSnap.Load()
-	if snap == nil {
+	if snap := m.injectSnap.Load(); snap != nil {
+		return *snap
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.injects) == 0 {
 		return nil
 	}
-	return *snap
+	return append([]*injectEntry(nil), m.injects...)
 }
 
 // registerInject appends one plugin's HTML head/body fragments. Called from

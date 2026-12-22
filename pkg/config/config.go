@@ -22,6 +22,21 @@ func (ConfigItem) TableName() string {
 	return "configs"
 }
 
+func (ConfigItem) AfterCreate(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
+func (ConfigItem) AfterUpdate(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
+func (ConfigItem) AfterDelete(_ *gorm.DB) error {
+	InvalidateCache()
+	return nil
+}
+
 var retiredKeys = []string{RetiredAdminKey, "auto_discovery_key", "nezha_compat_enabled", "nezha_compat_listen", "plugin_private_targets", "js_sender_private_targets"}
 
 func isRetiredKey(key string) bool {
@@ -286,7 +301,7 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 
 	// 批量写入默认值到数据库
 	if len(toInsert) > 0 {
-		if err := currentDB.Clauses(clause.OnConflict{
+		if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
@@ -387,7 +402,7 @@ func GetManyAs[T any]() (*T, error) {
 
 	// 批量写入默认值到数据库
 	if len(toInsert) > 0 {
-		if err := currentDB.Clauses(clause.OnConflict{
+		if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
@@ -565,7 +580,7 @@ func Set(key string, value any) error {
 		Value: string(bytes),
 	}
 
-	err = currentDB.Clauses(clause.OnConflict{
+	err = currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&item).Error
@@ -622,7 +637,7 @@ func SetMany(cst map[string]any) error {
 		}
 	}
 
-	err = currentDB.Clauses(clause.OnConflict{
+	err = currentDB.Session(&gorm.Session{SkipHooks: true}).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&items).Error
@@ -648,7 +663,7 @@ func Delete(key string) error {
 	if currentDB == nil {
 		return gorm.ErrRecordNotFound
 	}
-	if err := currentDB.Delete(&ConfigItem{}, "key = ?", key).Error; err != nil {
+	if err := currentDB.Session(&gorm.Session{SkipHooks: true}).Delete(&ConfigItem{}, "key = ?", key).Error; err != nil {
 		return err
 	}
 	deleteCachedKey(currentDB, key)

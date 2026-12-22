@@ -37,8 +37,8 @@ func TestConfigWriteThroughCache(t *testing.T) {
 		t.Fatal("cached read mutated generation")
 	}
 
-	// Raw DB write stays invisible until InvalidateCache.
-	if err := gdb.Model(&ConfigItem{}).Where("key = ?", "sitename").Update("value", `"Updated"`).Error; err != nil {
+	// Raw SQL write stays invisible until InvalidateCache.
+	if err := gdb.Exec(`UPDATE configs SET value = ? WHERE key = ?`, `"Updated"`, "sitename").Error; err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := GetAs[string]("sitename"); got != "Komari" {
@@ -47,6 +47,14 @@ func TestConfigWriteThroughCache(t *testing.T) {
 	InvalidateCache()
 	if got, _ := GetAs[string]("sitename"); got != "Updated" {
 		t.Fatalf("expected reloaded value Updated, got %q", got)
+	}
+
+	// Direct GORM model update invalidates the cache via ConfigItem hooks.
+	if err := gdb.Model(&ConfigItem{}).Where("key = ?", "sitename").Update("value", `"HookUpdated"`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := GetAs[string]("sitename"); got != "HookUpdated" {
+		t.Fatalf("expected hook-invalidated value HookUpdated, got %q", got)
 	}
 
 	if err := SetMany(map[string]any{"k1": "v1", "k2": 42}); err != nil {
