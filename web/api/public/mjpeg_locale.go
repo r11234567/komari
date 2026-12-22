@@ -10,9 +10,10 @@ const (
 	fontPath     = "./data/font.ttf"
 	fontZipEntry = "MiSans/ttf/MiSans-Normal.ttf"
 
-	maxMJPEGStreams  = 16
-	maxFontZipBytes  = 10 << 20 // 10 MiB
-	maxFontFileBytes = 10 << 20 // 10 MiB
+	maxMJPEGStreams      = 16
+	maxMJPEGStreamsPerIP = 2
+	maxFontZipBytes      = 10 << 20 // 10 MiB
+	maxFontFileBytes     = 10 << 20 // 10 MiB
 
 	// 渲染参数
 	imageWidth      = 1280

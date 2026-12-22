@@ -28,6 +28,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/privilegeddelivery"
 	"github.com/komari-monitor/komari/internal/testagenttls"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/filemanager"
@@ -116,6 +117,35 @@ func TestSameOriginTransportSigningKeyRotationGrace(t *testing.T) {
 	require.NoError(t, err)
 	_, err = oldClient.Get(replacement.URL + "/ping")
 	require.ErrorIs(t, err, agenttransport.ErrAuthentication)
+}
+
+func TestSameOriginAgentPlaneRespectsTrustedProxyOverride(t *testing.T) {
+	t.Setenv("KOMARI_TRUSTED_PROXIES", "")
+	origOverride := requestmeta.TrustedProxyOverride
+	t.Cleanup(func() { requestmeta.TrustedProxyOverride = origOverride })
+	requestmeta.TrustedProxyOverride = "10.20.30.40"
+
+	plain := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	plane, err := SameOriginAgentPlane(t.Context(), plain, "https://panel.example")
+	require.NoError(t, err)
+
+	// Trusted proxy peer with X-Forwarded-Proto: https resolves origin and proceeds past origin gate.
+	req := httptest.NewRequest(http.MethodGet, "http://panel.example"+agenttransport.PanelKeyPath+"?sha256=invalid", nil)
+	req.Host = "panel.example"
+	req.RemoteAddr = "10.20.30.40:5555"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	plane.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code) // Reached digest check, not rejected earlier as proxy error
+
+	// Also confirm direct discovery returns 404 for unknown digest (no panic) and untrusted proxy stays blocked.
+	untrusted := httptest.NewRequest(http.MethodGet, "http://panel.example"+agenttransport.HandshakePath, nil)
+	untrusted.Host = "panel.example"
+	untrusted.RemoteAddr = "203.0.113.99:5555"
+	untrusted.Header.Set("X-Forwarded-Proto", "https")
+	untrustedRec := httptest.NewRecorder()
+	plane.ServeHTTP(untrustedRec, untrusted)
+	require.Equal(t, http.StatusNotFound, untrustedRec.Code)
 }
 
 func testPostQuantumEnrollmentTransportBoundary(t *testing.T, sameOrigin bool) {

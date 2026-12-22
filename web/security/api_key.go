@@ -1,6 +1,8 @@
 package security
 
 import (
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -10,6 +12,21 @@ import (
 // AuthSourceIP shares the raw HTTP and Gin trust policy.
 func AuthSourceIP(c *gin.Context) string {
 	return requestmeta.ClientIP(c.Request)
+}
+
+// RateLimitIPKey normalizes IPv6 client addresses to their /64 prefix so a
+// single subscriber subnet cannot multiply rate-limit buckets.
+func RateLimitIPKey(ip string) string {
+	trimmed := strings.TrimSpace(ip)
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }
 
 type APIKeyAttemptLimiter struct {
@@ -27,9 +44,10 @@ func NewAPIKeyAttemptLimiter() *APIKeyAttemptLimiter {
 // Ten failures can burst; one failure replenishes every six seconds. This
 // independent budget remains enabled when ordinary request limiting is off.
 func (l *APIKeyAttemptLimiter) Allow(source string, now time.Time) (bool, time.Duration) {
+	key := "api-auth:" + RateLimitIPKey(source)
 	l.budget.mu.Lock()
 	defer l.budget.mu.Unlock()
-	bucket, exists := l.budget.buckets["api-auth:"+source]
+	bucket, exists := l.budget.buckets[key]
 	if !exists {
 		return true, 0
 	}
@@ -41,13 +59,13 @@ func (l *APIKeyAttemptLimiter) Allow(source string, now time.Time) (bool, time.D
 }
 
 func (l *APIKeyAttemptLimiter) Failure(source string, now time.Time) {
-	l.budget.allow("api-auth:"+source, 1.0/6, 10, now)
+	l.budget.allow("api-auth:"+RateLimitIPKey(source), 1.0/6, 10, now)
 }
 
 // AllowUnknownAgentProbe charges both budgets before an unclassified token
 // can reach the credential table. The global budget also bounds rotating IPs.
 func (l *APIKeyAttemptLimiter) AllowUnknownAgentProbe(sourceIP string, now time.Time) (bool, time.Duration) {
-	if ok, retry := l.budget.allow("agent-probe:"+sourceIP, 1.0/3, 20, now); !ok {
+	if ok, retry := l.budget.allow("agent-probe:"+RateLimitIPKey(sourceIP), 1.0/3, 20, now); !ok {
 		return false, retry
 	}
 	return l.probeTotal.allow("agent-probe-total", 8, 40, now)

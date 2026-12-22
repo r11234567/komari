@@ -4,16 +4,66 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/gin-gonic/gin"
 	"image"
 	"image/jpeg"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/web/security"
 )
+
+var (
+	mjpegIPMu     sync.Mutex
+	mjpegIPActive = make(map[string]int)
+)
+
+func isMJPEGEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KOMARI_MJPEG_ENABLED"))) {
+	case "false", "0":
+		return false
+	default:
+		return true
+	}
+}
+
+func acquireMJPEGIPSlot(ipKey string) bool {
+	mjpegIPMu.Lock()
+	defer mjpegIPMu.Unlock()
+	if mjpegIPActive[ipKey] >= maxMJPEGStreamsPerIP {
+		return false
+	}
+	mjpegIPActive[ipKey]++
+	return true
+}
+
+func releaseMJPEGIPSlot(ipKey string) {
+	mjpegIPMu.Lock()
+	defer mjpegIPMu.Unlock()
+	if mjpegIPActive[ipKey] <= 1 {
+		delete(mjpegIPActive, ipKey)
+		return
+	}
+	mjpegIPActive[ipKey]--
+}
 
 // MjpegLiveHandler 处理 MJPEG 流请求
 func MjpegLiveHandler(c *gin.Context) {
+	if !isMJPEGEnabled() {
+		c.String(http.StatusNotFound, "MJPEG live view is disabled")
+		return
+	}
+	ipKey := security.RateLimitIPKey(security.AuthSourceIP(c))
+	if !acquireMJPEGIPSlot(ipKey) {
+		c.String(http.StatusTooManyRequests, "too many active MJPEG streams from this IP")
+		return
+	}
+	defer releaseMJPEGIPSlot(ipKey)
+
 	select {
 	case mjpegStreamSem <- struct{}{}:
 		defer func() { <-mjpegStreamSem }()

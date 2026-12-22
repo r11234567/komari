@@ -122,7 +122,11 @@ func TestScopedAdminPluginRoutesAndConfigIframeBridge(t *testing.T) {
 	require.JSONEq(t, `{"id":"abc-123"}`, string(rawParam))
 
 	// Forwarding/auth spoofing and reserved Komari headers must be rejected cleanly.
-	for _, blockedHeader := range []string{"x-forwarded-for", "x-komari-workspace-grant", "x-komari-session"} {
+	for _, blockedHeader := range []string{
+		"x-forwarded-for", "x-komari-workspace-grant", "x-komari-session",
+		"x-2fa-code", "x-two-factor-code", "x-komari-credential-authorization",
+		"x-csrf-token", "x-install-token",
+	} {
 		badHdrRec := httptest.NewRecorder()
 		cBadHdr, _ := gin.CreateTestContext(badHdrRec)
 		cBadHdr.Request = httptest.NewRequest(http.MethodPost, "/api/admin/plugin-page/bridge", nil)

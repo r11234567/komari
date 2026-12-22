@@ -3,11 +3,9 @@ package public
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"github.com/komari-monitor/komari/internal/datadir"
-	"golang.org/x/image/font"
-	"golang.org/x/image/font/basicfont"
-	"golang.org/x/image/font/opentype"
 	"io"
 	"net/http"
 	"os"
@@ -15,7 +13,31 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
+	"github.com/komari-monitor/komari/internal/outboundpolicy"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/font/opentype"
 )
+
+func newFontHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = outboundpolicy.DialPublic
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("unsupported redirect scheme: %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
 
 var (
 	fontFace     font.Face
@@ -27,7 +49,7 @@ var (
 	fontOnce     sync.Once
 
 	mjpegStreamSem = make(chan struct{}, maxMJPEGStreams)
-	fontHTTPClient = &http.Client{Timeout: 15 * time.Second}
+	fontHTTPClient = newFontHTTPClient()
 
 	// 基础字体（用于下载时显示）
 	basicFace = basicfont.Face7x13
@@ -223,6 +245,15 @@ func downloadFont() {
 		fontMutex.Unlock()
 		return
 	}
+	if expected := strings.TrimSpace(os.Getenv("KOMARI_MJPEG_FONT_SHA256")); expected != "" {
+		sum := sha256.Sum256(buf.Bytes())
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), expected) {
+			fontMutex.Lock()
+			fontError = fmt.Errorf("font archive SHA-256 mismatch")
+			fontMutex.Unlock()
+			return
+		}
+	}
 
 	// 解压 ZIP 并提取 TTF
 	zipReader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
@@ -273,13 +304,57 @@ func downloadFont() {
 		return
 	}
 
-	// 保存字体文件
-	if err := os.WriteFile(datadir.Resolve(fontPath), fontData, 0644); err != nil {
+	// Validate font parses cleanly before atomic temp-file replacement.
+	if _, err := opentype.Parse(fontData); err != nil {
+		fontMutex.Lock()
+		fontError = fmt.Errorf("downloaded font file is invalid: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+
+	// 保存字体文件（临时文件校验后原子替换）
+	targetPath := datadir.Resolve(fontPath)
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".font-*.ttf.tmp")
+	if err != nil {
+		fontMutex.Lock()
+		fontError = fmt.Errorf("failed to create temp font file: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		fontMutex.Lock()
+		fontError = fmt.Errorf("failed to set temp font permissions: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	if _, err := tmp.Write(fontData); err != nil {
+		_ = tmp.Close()
+		fontMutex.Lock()
+		fontError = fmt.Errorf("failed to write font file: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		fontMutex.Lock()
+		fontError = fmt.Errorf("failed to close temp font file: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
 		fontMutex.Lock()
 		fontError = fmt.Errorf("failed to save font file: %w", err)
 		fontMutex.Unlock()
 		return
 	}
+	renamed = true
 
 	// 加载字体
 	fontMutex.Lock()

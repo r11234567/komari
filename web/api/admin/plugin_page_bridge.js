@@ -67,6 +67,23 @@
     }
   }
 
+  const blockedHeaders = new Set([
+    "x-real-ip", "x-bind-ticket", "x-install-token",
+    "x-komari-step-up", "x-komari-principal", "x-komari-signature",
+    "x-komari-timestamp", "x-komari-nonce", "x-komari-body-mode",
+    "x-komari-session",
+  ]);
+  const blockedHeaderPrefixes = [
+    "x-forwarded-", "x-original-", "x-auth-", "x-api-key",
+    "x-2fa-", "x-two-factor-", "x-otp", "x-csrf-", "x-xsrf-",
+    "x-komari-workspace-", "x-komari-credential-", "x-komari-agent-",
+    "x-komari-remote-", "x-komari-terminal-", "x-komari-transfer-",
+    "x-komari-upload-", "x-komari-plugin-", "x-komari-session-",
+    "x-komari-file-", "x-komari-rescue-", "x-komari-ssh-",
+    "x-komari-storage-", "x-komari-auth", "x-komari-token",
+    "x-komari-api-key", "x-komari-secret", "x-komari-csrf",
+    "x-komari-2fa", "x-komari-pq", "x-komari-stream-",
+  ];
   function collectSafeHeaders(src) {
     const out = {};
     let count = 0;
@@ -74,9 +91,7 @@
     src.forEach((value, key) => {
       const lower = String(key).trim().toLowerCase();
       if (!/^x-[a-z0-9-]{1,62}$/.test(lower)) return;
-      if (lower.startsWith("x-forwarded-") || lower === "x-real-ip" ||
-          lower.startsWith("x-original-") || lower.startsWith("x-komari-session") ||
-          lower.startsWith("x-auth-")) return;
+      if (blockedHeaders.has(lower) || blockedHeaderPrefixes.some((p) => lower.startsWith(p))) return;
       if (count >= 16) return;
       out[lower] = String(value).slice(0, 256);
       count += 1;

@@ -231,7 +231,12 @@ func isSafeLegacyBridgeRequestHeader(name string) bool {
 	}
 	if strings.HasPrefix(key, "x-forwarded-") || key == "x-real-ip" ||
 		strings.HasPrefix(key, "x-original-") || isReservedKomariHeader(key) ||
-		strings.HasPrefix(key, "x-auth-") {
+		strings.HasPrefix(key, "x-auth-") || strings.HasPrefix(key, "x-api-key") ||
+		strings.HasPrefix(key, "x-2fa-") || strings.HasPrefix(key, "x-two-factor-") ||
+		strings.HasPrefix(key, "x-otp") || strings.HasPrefix(key, "x-csrf-") ||
+		strings.HasPrefix(key, "x-xsrf-") || key == "x-bind-ticket" ||
+		key == "x-install-token" || strings.HasPrefix(key, "x-komari-pq") ||
+		strings.HasPrefix(key, "x-komari-stream-") {
 		return false
 	}
 	return true

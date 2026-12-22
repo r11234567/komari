@@ -1,9 +1,11 @@
 package admin
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/security"
 )
@@ -21,6 +23,8 @@ func GetTemporaryShare(c *gin.Context) {
 	}
 	if !reveal {
 		share.Token = ""
+	} else {
+		auditlog.Log(security.AuthSourceIP(c), c.GetString("uuid"), "temporary share token revealed", "info")
 	}
 	api.RespondSuccess(c, share)
 }
@@ -43,6 +47,7 @@ func CreateTemporaryShare(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create the temporary share")
 		return
 	}
+	auditlog.Log(security.AuthSourceIP(c), c.GetString("uuid"), fmt.Sprintf("temporary share created (%dh)", request.Hours), "info")
 	api.RespondSuccess(c, share)
 }
 
@@ -55,6 +60,7 @@ func DeleteTemporaryShare(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to revoke the temporary share")
 		return
 	}
+	auditlog.Log(security.AuthSourceIP(c), c.GetString("uuid"), "temporary share revoked", "info")
 	api.RespondSuccess(c, security.TempShare{})
 }
 

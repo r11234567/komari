@@ -1,36 +1,159 @@
 package admin
 
 import (
-	"github.com/komari-monitor/komari/web/signonauth"
+	"crypto/rand"
+	"encoding/hex"
 	"image/png"
 	"net/http"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/security"
+	"github.com/komari-monitor/komari/web/signonauth"
 	"github.com/pquerna/otp/totp"
 )
 
+const (
+	pending2FATTL        = 10 * time.Minute
+	maxPending2FAEntries = 512
+)
+
+type pending2FAChallenge struct {
+	userUUID  string
+	secret    string
+	expiresAt time.Time
+}
+
+var (
+	pending2FAMu sync.Mutex
+	pending2FA   = make(map[string]pending2FAChallenge)
+)
+
+func storePending2FAChallenge(userUUID, secret string) (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(raw[:])
+	now := time.Now()
+	pending2FAMu.Lock()
+	defer pending2FAMu.Unlock()
+	for k, v := range pending2FA {
+		if !now.Before(v.expiresAt) {
+			delete(pending2FA, k)
+		}
+	}
+	for len(pending2FA) >= maxPending2FAEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range pending2FA {
+			if oldestKey == "" || v.expiresAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(pending2FA, oldestKey)
+	}
+	pending2FA[id] = pending2FAChallenge{userUUID: userUUID, secret: secret, expiresAt: now.Add(pending2FATTL)}
+	return id, nil
+}
+
+func lookupPending2FAChallenge(id, userUUID string) (string, bool) {
+	if id == "" || userUUID == "" {
+		return "", false
+	}
+	now := time.Now()
+	pending2FAMu.Lock()
+	defer pending2FAMu.Unlock()
+	entry, ok := pending2FA[id]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(pending2FA, id)
+		return "", false
+	}
+	if entry.userUUID != userUUID {
+		return "", false
+	}
+	return entry.secret, true
+}
+
+func deletePending2FAChallenge(id string) {
+	if id == "" {
+		return
+	}
+	pending2FAMu.Lock()
+	delete(pending2FA, id)
+	pending2FAMu.Unlock()
+}
+
+func readEnable2FACode(c *gin.Context) string {
+	if code := strings.TrimSpace(c.GetHeader("X-2FA-Code")); code != "" {
+		return code
+	}
+	if code := strings.TrimSpace(c.GetHeader("X-Two-Factor-Code")); code != "" {
+		return code
+	}
+	if c.Request.Body == nil {
+		return ""
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	var body struct {
+		Code          string `json:"code"`
+		TwoFACode     string `json:"2fa_code"`
+		TwoFactorCode string `json:"two_factor_code"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		return ""
+	}
+	if code := strings.TrimSpace(body.Code); code != "" {
+		return code
+	}
+	if code := strings.TrimSpace(body.TwoFACode); code != "" {
+		return code
+	}
+	return strings.TrimSpace(body.TwoFactorCode)
+}
+
 func Generate2FA(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	userUUID := c.GetString("uuid")
+	if userUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Invalid user")
+		return
+	}
 	secret, img, err := accounts.Generate2Fa()
 	if err != nil {
 		api.RespondError(c, 500, "Failed to generate TOTP: "+err.Error())
 		return
 	}
-	security.SetStrictSensitiveCookie(c, security.TwoFactorSecretCookieName, secret, 1800)
+	challengeID, err := storePending2FAChallenge(userUUID, secret)
+	if err != nil {
+		api.RespondError(c, 500, "Failed to create TOTP challenge")
+		return
+	}
+	security.SetStrictSensitiveCookie(c, security.TwoFactorSecretCookieName, challengeID, int(pending2FATTL.Seconds()))
 	c.Header("Content-Type", "image/png")
 	c.Writer.WriteHeader(200)
 	png.Encode(c.Writer, img)
 }
 
 func Enable2FA(c *gin.Context) {
-	uuidRaw, _ := c.Get("uuid")
-	userUUID, _ := uuidRaw.(string)
-	secret, _ := c.Cookie(security.TwoFactorSecretCookieName)
-	code := c.Query("code")
-	if secret == "" || userUUID == "" || code == "" {
+	c.Header("Cache-Control", "no-store")
+	userUUID := c.GetString("uuid")
+	challengeID, _ := c.Cookie(security.TwoFactorSecretCookieName)
+	secret, ok := lookupPending2FAChallenge(challengeID, userUUID)
+	code := readEnable2FACode(c)
+	if !ok || userUUID == "" || code == "" {
 		api.RespondError(c, 400, "TOTP secret or code not provided")
 		return
 	}
@@ -59,6 +182,7 @@ func Enable2FA(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to enable TOTP: "+err.Error())
 		return
 	}
+	deletePending2FAChallenge(challengeID)
 	security.ClearCookie(c, security.TwoFactorSecretCookieName, security.LegacyTwoFactorSecretCookieName)
 
 	api.RespondSuccess(c, "TOTP enabled successfully")
