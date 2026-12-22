@@ -421,6 +421,7 @@ func (a *App) RunInstallGuide() (bool, error) {
 	}
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
+	r.Use(security.SecurityHeadersMiddleware())
 	r.Use(backup.RejectMutationsWhileRestarting())
 	r.Use(func(c *gin.Context) {
 		if strings.HasPrefix(c.Request.URL.Path, "/api") {
@@ -452,6 +453,7 @@ func (a *App) RunInstallGuide() (bool, error) {
 	a.server = newH2CServer(listenAddr, r)
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "First-run installation guide is available on %s", listenAddr)
+	logger.Infof("install", "First-run installation token (%s): %s", installweb.TokenHeader, controller.Token())
 	go func() {
 		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
@@ -747,6 +749,7 @@ func configureBaseEngine(r *gin.Engine, canonicalOrigin string) error {
 	r.Use(diagnostics.Default.Middleware())
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
+	r.Use(security.SecurityHeadersMiddleware())
 	if err := security.ConfigureRequestMetadataForOrigin(r, canonicalOrigin); err != nil {
 		return fmt.Errorf("invalid request metadata policy: %w", err)
 	}
@@ -803,9 +806,31 @@ func (a *App) BuildRouter() error {
 		if err := configureBaseEngine(r, origin); err != nil {
 			return err
 		}
-		cors := security.NewCorsController(a.settings.CorsOriginCheckEnabled, a.settings.CorsAllowedOrigins).
+		if origin != "" {
+			r.Use(func(c *gin.Context) {
+				if c.Request.URL.Path != "/ping" {
+					pub := flags.EffectivePublicOrigin()
+					pan := flags.EffectivePanelOrigin()
+					matched := (pub != "" && security.OriginMatchesRequest(pub, c.Request)) ||
+						(pan != "" && security.OriginMatchesRequest(pan, c.Request))
+					if !matched {
+						c.AbortWithStatus(http.StatusNotFound)
+						return
+					}
+				}
+				c.Next()
+			})
+		}
+		// Privileged admin, auth, bootstrap, and Connect RPC paths must not be
+		// governed by the mutable DB CORS allowlist even in single-listener mode.
+		panelCors := security.NewCorsController(true, "").
 			WithTrustedOrigins(flags.EffectivePublicOrigin(), flags.EffectivePanelOrigin())
-		r.Use(cors.Middleware())
+		publicCors := security.NewCorsController(a.settings.CorsOriginCheckEnabled, a.settings.CorsAllowedOrigins).
+			WithTrustedOrigins(flags.EffectivePublicOrigin(), flags.EffectivePanelOrigin())
+		r.Use(panelCors.MiddlewareFor(security.IsPrivilegedAPIPath))
+		r.Use(publicCors.MiddlewareFor(func(path string) bool {
+			return security.IsAPIPath(path) && !security.IsPrivilegedAPIPath(path)
+		}))
 		r.Use(backup.RejectMutationsWhileRestarting())
 		r.Use(api.APIAuthenticationMiddleware())
 		r.Use(api.IdentityMiddleware())
@@ -825,7 +850,7 @@ func (a *App) BuildRouter() error {
 		}
 		a.addCleanup("plugins", func(context.Context) error { return plugin.CloseAll() })
 
-		a.registerReloadHandlers(cors)
+		a.registerReloadHandlers(publicCors)
 		a.reload.Register("rate-limit", func(event config.ConfigEvent) {
 			rateLimiter.Update(event)
 		})

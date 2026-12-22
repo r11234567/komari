@@ -17,6 +17,7 @@ import (
 	"gorm.io/gorm"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -300,6 +301,7 @@ func doInitialize() error {
 		instance.Exec(fmt.Sprintf("PRAGMA cache_size = -%d;", mainDatabaseCacheSizeKB()))
 		instance.Exec("PRAGMA temp_store = MEMORY;")
 		instance.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		tightenSQLitePermissions(resolveDatabaseFile())
 	default:
 		return fmt.Errorf("unsupported database type: %s (supported: %s)", flags.DatabaseType, flags.SupportedDatabaseTypes())
 	}
@@ -434,4 +436,25 @@ func doInitialize() error {
 	}
 
 	return nil
+}
+
+func tightenSQLitePermissions(dbPath string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") {
+		return
+	}
+	dir := filepath.Dir(trimmed)
+	if dir != "" && dir != "." {
+		if err := os.Chmod(dir, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Warnf("dbcore", "Failed to restrict database directory permissions on %s: %v", dir, err)
+		}
+	}
+	for _, candidate := range []string{trimmed, trimmed + "-wal", trimmed + "-shm"} {
+		if err := os.Chmod(candidate, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Warnf("dbcore", "Failed to restrict database file permissions on %s: %v", candidate, err)
+		}
+	}
 }

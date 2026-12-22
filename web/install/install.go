@@ -2,9 +2,13 @@ package install
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,13 +28,16 @@ import (
 )
 
 const (
-	PagePath = "/install"
-	APIPath  = "/api/install"
+	PagePath    = "/install"
+	APIPath     = "/api/install"
+	TokenHeader = "X-Install-Token"
+	TokenEnvKey = "KOMARI_INSTALL_TOKEN"
 )
 
 type Status struct {
-	State    string `json:"state"`
-	Required bool   `json:"required"`
+	State         string `json:"state"`
+	Required      bool   `json:"required"`
+	TokenRequired bool   `json:"token_required"`
 }
 
 type completeRequest struct {
@@ -43,15 +50,30 @@ type completeRequest struct {
 
 type Controller struct {
 	db     *gorm.DB
+	token  string
 	active atomic.Bool
 	mu     sync.Mutex
 	state  string
 	done   chan struct{}
 }
 
-func NewController(db *gorm.DB) *Controller {
-	return &Controller{db: db, state: "ready", done: make(chan struct{})}
+func resolveInstallToken() string {
+	if configured := strings.TrimSpace(os.Getenv(TokenEnvKey)); configured != "" {
+		return configured
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic(fmt.Sprintf("generate install token: %v", err))
+	}
+	return hex.EncodeToString(raw[:])
 }
+
+func NewController(db *gorm.DB) *Controller {
+	return &Controller{db: db, token: resolveInstallToken(), state: "ready", done: make(chan struct{})}
+}
+
+// Token returns the bootstrap token required by mutating first-run endpoints.
+func (c *Controller) Token() string { return c.token }
 
 func (c *Controller) Activate() { c.active.Store(true) }
 
@@ -62,8 +84,8 @@ func (c *Controller) Done() <-chan struct{} { return c.done }
 func (c *Controller) Register(r *gin.Engine) {
 	g := r.Group(APIPath, c.requireActive)
 	g.GET("/status", c.status)
-	g.POST("/complete", c.complete)
-	g.POST("/restore", c.restore)
+	g.POST("/complete", c.requireToken, c.complete)
+	g.POST("/restore", c.requireToken, c.restore)
 }
 
 // RegisterCompleted exposes only the terminal installation state on a normal
@@ -88,11 +110,21 @@ func (c *Controller) requireActive(ctx *gin.Context) {
 	ctx.Next()
 }
 
+func (c *Controller) requireToken(ctx *gin.Context) {
+	provided := strings.TrimSpace(ctx.GetHeader(TokenHeader))
+	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(c.token)) != 1 {
+		api.RespondError(ctx, http.StatusUnauthorized, "Invalid or missing installation token")
+		ctx.Abort()
+		return
+	}
+	ctx.Next()
+}
+
 func (c *Controller) status(ctx *gin.Context) {
 	c.mu.Lock()
 	state := c.state
 	c.mu.Unlock()
-	api.RespondSuccess(ctx, Status{State: state, Required: state != "completed"})
+	api.RespondSuccess(ctx, Status{State: state, Required: state != "completed", TokenRequired: true})
 }
 
 // restore stages a verified backup before the guide creates any new data.

@@ -513,6 +513,7 @@ func ServeSandboxedPluginPage(c *gin.Context, openFn func(short, name string) (*
 		return
 	}
 	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-Frame-Options", "SAMEORIGIN")
 	c.Header("Content-Security-Policy", pluginPageSandboxCSP)
 	if noStore {
 		c.Header("Cache-Control", "no-store")

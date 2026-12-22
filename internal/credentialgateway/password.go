@@ -281,6 +281,11 @@ func (g *Gateway) CancelPassword(token string) bool {
 	return ok
 }
 
+// ReservePasswordAttempt enforces account and IP attempt budgets for password login.
+func (g *Gateway) ReservePasswordAttempt(username, remoteIP string) bool {
+	return g.reservePasswordAttempt(username, remoteIP)
+}
+
 func (g *Gateway) reservePasswordAttempt(username, remoteIP string) bool {
 	keys := [][32]byte{opaqueDigest("password-account-budget", strings.ToLower(username)), opaqueDigest("password-ip-budget", remoteIP)}
 	now := time.Now()

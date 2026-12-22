@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/internal/passkeycredential"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/web/api"
@@ -50,31 +52,46 @@ func Login(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "Invalid request body: Username and password are required")
 		return
 	}
+	if utf8.RuneCountInString(data.Username) > 64 || utf8.RuneCountInString(data.Password) > 256 {
+		api.RespondError(c, http.StatusBadRequest, "Invalid request body: Username or password exceeds maximum length")
+		return
+	}
+	sourceIP := security.AuthSourceIP(c)
+	if !credentialgateway.Default.ReservePasswordAttempt(data.Username, sourceIP) {
+		auditlog.Log(sourceIP, "", "password login rate limited", "warn")
+		api.RespondError(c, http.StatusTooManyRequests, "Too many login attempts")
+		return
+	}
 
 	uuid, success := accounts.CheckPassword(data.Username, data.Password)
 	if !success {
+		auditlog.Log(sourceIP, "", "password login failed", "warn")
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	// 2FA
 	user, err := accounts.GetUserByUUID(uuid)
 	if err != nil {
+		auditlog.Log(sourceIP, uuid, "password login failed", "warn")
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	contacts, err := accounts.ListCredentialContacts(c.Request.Context(), uuid)
 	passkey, passkeyErr := passkeycredential.Read(c.Request.Context(), uuid)
 	if err != nil || passkeyErr != nil || len(contacts) != 0 || len(passkey.Records) != 0 {
-		api.RespondError(c, http.StatusUnauthorized, "Use the two-step password login flow")
+		auditlog.Log(sourceIP, uuid, "password login rejected: two-step flow required", "warn")
+		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	if user.TwoFactor != "" { // 开启了2FA
 		if data.TwoFa == "" {
-			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")
+			auditlog.Log(sourceIP, uuid, "password login failed: missing 2FA code", "warn")
+			api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
 		if ok, err := accounts.Verify2Fa(uuid, data.TwoFa); err != nil || !ok {
-			api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
+			auditlog.Log(sourceIP, uuid, "password login failed: invalid 2FA code", "warn")
+			api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
 	}
@@ -90,12 +107,23 @@ func Login(c *gin.Context) {
 }
 func Logout(c *gin.Context) {
 	session, _ := c.Cookie(security.SessionCookieName)
+	userUUID := ""
+	if session != "" {
+		if uuid, err := accounts.GetSession(session); err == nil {
+			userUUID = uuid
+		}
+	}
 	accounts.DeleteSession(session)
 	if legacy, err := c.Cookie(security.LegacySessionCookieName); err == nil && legacy != "" && legacy != session {
+		if userUUID == "" {
+			if uuid, err := accounts.GetSession(legacy); err == nil {
+				userUUID = uuid
+			}
+		}
 		accounts.DeleteSession(legacy)
 	}
 	setSessionCookie(c, "", -1)
 	security.ClearCookie(c, security.BindTicketCookieName)
-	auditlog.Log(c.ClientIP(), "", "logged out", "logout")
+	auditlog.Log(c.ClientIP(), userUUID, "logged out", "logout")
 	c.Redirect(302, "/")
 }

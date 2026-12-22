@@ -231,3 +231,36 @@ func performCORSRequest(handler http.Handler, method, path, host, origin string)
 	handler.ServeHTTP(response, request)
 	return response
 }
+
+func TestPrivilegedCORSSeparation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	panelCors := NewCorsController(true, "").WithTrustedOrigins("https://panel.example")
+	publicCors := NewCorsController(false, "https://evil.example").WithTrustedOrigins("https://panel.example")
+	r.Use(panelCors.MiddlewareFor(IsPrivilegedAPIPath))
+	r.Use(publicCors.MiddlewareFor(func(path string) bool {
+		return IsAPIPath(path) && !IsPrivilegedAPIPath(path)
+	}))
+	for _, path := range []string{"/api/admin/settings", "/komari.browser.v1.BrowserService/GetPublicInfo", "/api/login", "/api/public/info"} {
+		r.GET(path, func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+
+	for _, path := range []string{"/api/admin/settings", "/komari.browser.v1.BrowserService/GetPublicInfo", "/api/login"} {
+		if !IsPrivilegedAPIPath(path) {
+			t.Fatalf("expected %s to be privileged", path)
+		}
+		if rec := performCORSRequest(r, http.MethodGet, "https://panel.example"+path, "panel.example", "https://evil.example"); rec.Code != http.StatusForbidden {
+			t.Fatalf("privileged %s from evil origin = %d, want 403", path, rec.Code)
+		}
+		if rec := performCORSRequest(r, http.MethodGet, "https://panel.example"+path, "panel.example", "https://panel.example"); rec.Code != http.StatusOK {
+			t.Fatalf("privileged %s from same origin = %d, want 200", path, rec.Code)
+		}
+	}
+
+	if IsPrivilegedAPIPath("/api/public/info") {
+		t.Fatal("expected /api/public/info to be non-privileged")
+	}
+	if rec := performCORSRequest(r, http.MethodGet, "https://panel.example/api/public/info", "panel.example", "https://evil.example"); rec.Code != http.StatusOK {
+		t.Fatalf("public path with CorsOriginCheckEnabled=false = %d, want 200", rec.Code)
+	}
+}
