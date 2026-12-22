@@ -51,11 +51,11 @@ func agentProcedure(path string, policies map[string]procedurePolicy) bool {
 // SameOriginAgentPlane unwraps protected Agent traffic before the same
 // routing and authorization middleware used for ordinary Agent traffic.
 func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin string) (http.Handler, error) {
-	policy, err := requestmeta.FromEnvironment()
+	origin, err := requestmeta.NormalizeOrigin(origin)
 	if err != nil {
 		return nil, err
 	}
-	origin, err = requestmeta.NormalizeOrigin(origin)
+	policy, err := requestmeta.NewPolicy(requestmeta.ConfiguredTrustedProxies(), origin)
 	if err != nil {
 		return nil, err
 	}

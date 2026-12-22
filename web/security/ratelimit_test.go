@@ -336,3 +336,88 @@ func TestRateLimitKeysSeparatePrincipals(t *testing.T) {
 		t.Fatalf("login key = %q", loginKey)
 	}
 }
+
+func TestRateLimitIPv6AggregationAndCeremonyLanes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controller := NewRateLimitController(false)
+	router := gin.New()
+	router.Use(controller.Middleware())
+	paths := []string{
+		"/api/login",
+		"/api/bind/ticket",
+		"/api/admin/2fa/enable",
+		"/share",
+		"/api/mjpeg_live",
+		"/api/preview/client/1/file/download",
+	}
+	for _, p := range paths {
+		router.POST(p, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		router.GET(p, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	}
+
+	// Rotating addresses within the same IPv6 /64 share one login bucket.
+	for i := 1; i <= 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+		req.RemoteAddr = fmt.Sprintf("[2001:db8:1:2::%d]:12345", i)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("login attempt %d got %d, want 204", i, rec.Code)
+		}
+	}
+	req6 := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	req6.RemoteAddr = "[2001:db8:1:2::6]:12345"
+	rec6 := httptest.NewRecorder()
+	router.ServeHTTP(rec6, req6)
+	if rec6.Code != http.StatusTooManyRequests {
+		t.Fatalf("6th login from same /64 got %d, want 429", rec6.Code)
+	}
+
+	// Always-on lanes enforce limits independently even when RateLimitEnabled=false.
+	for _, tc := range []struct {
+		method string
+		path   string
+		burst  int
+	}{
+		{http.MethodPost, "/api/bind/ticket", 5},
+		{http.MethodPost, "/api/admin/2fa/enable", 10},
+		{http.MethodGet, "/share", 10},
+		{http.MethodGet, "/api/mjpeg_live", 5},
+		{http.MethodGet, "/api/preview/client/1/file/download", 30},
+	} {
+		for i := 0; i < tc.burst; i++ {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.RemoteAddr = "198.51.100.10:12345"
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("%s %s attempt %d got %d, want 204", tc.method, tc.path, i+1, rec.Code)
+			}
+		}
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.RemoteAddr = "198.51.100.10:12345"
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s %s past burst got %d, want 429", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+func TestRateLimitNeverEvictsActivePenalizedBuckets(t *testing.T) {
+	controller := NewRateLimitController(true)
+	now := time.Now()
+	for i := 0; i < rateLimitMaxEntries; i++ {
+		if ok, _ := controller.allow(fmt.Sprintf("penalized:%d", i), 0.1, 1, now); !ok {
+			t.Fatalf("entry %d should pass first request", i)
+		}
+	}
+	// Every bucket now has 0 tokens (actively penalized). A new key must fail closed
+	// without evicting any existing penalized bucket.
+	if ok, _ := controller.allow("attacker:new", 0.1, 1, now); ok {
+		t.Fatal("new key bypassed full penalized table")
+	}
+	if ok, _ := controller.allow("penalized:0", 0.1, 1, now); ok {
+		t.Fatal("existing penalized bucket was evicted")
+	}
+}

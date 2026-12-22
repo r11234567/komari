@@ -79,4 +79,14 @@ func TestGet2FACodeBoundsAndPreservesBody(t *testing.T) {
 	if !bytes.Equal(downstreamSmall, smallJSON) {
 		t.Fatalf("small JSON downstream mismatch: %q", downstreamSmall)
 	}
+
+	// Query parameters must never be accepted as 2FA code sources.
+	for _, query := range []string{"?2fa_code=123456", "?two_factor_code=123456", "?otp=123456"} {
+		reqQuery := httptest.NewRequest(http.MethodPost, "/api/admin/action"+query, nil)
+		cQuery, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cQuery.Request = reqQuery
+		if got := get2FACode(cQuery); got != "" {
+			t.Fatalf("query %s extracted code = %q, want empty", query, got)
+		}
+	}
 }

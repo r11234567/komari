@@ -39,6 +39,8 @@ const (
 
 type rateLimitBucket struct {
 	tokens float64
+	rate   float64
+	burst  float64
 	seen   time.Time
 }
 
@@ -46,21 +48,37 @@ type rateLimitBucket struct {
 // is deliberately disabled by default and can be changed without rebuilding
 // the router through the site settings page.
 type RateLimitController struct {
-	mu            sync.Mutex
-	enabled       bool
-	buckets       map[string]rateLimitBucket
-	lastSweep     time.Time
-	historyActive map[string]int
-	historyTotal  int
-	ceremonies    *RateLimitController
+	mu             sync.Mutex
+	enabled        bool
+	buckets        map[string]rateLimitBucket
+	lastSweep      time.Time
+	historyActive  map[string]int
+	historyTotal   int
+	ceremonyLanes  map[string]*RateLimitController
+	agentDiscovery *RateLimitController
 }
 
 func NewRateLimitController(enabled bool) *RateLimitController {
 	return &RateLimitController{
-		enabled:    enabled,
-		buckets:    make(map[string]rateLimitBucket),
-		ceremonies: &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)},
+		enabled:        enabled,
+		buckets:        make(map[string]rateLimitBucket),
+		ceremonyLanes:  make(map[string]*RateLimitController),
+		agentDiscovery: &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)},
 	}
+}
+
+func (ctrl *RateLimitController) ceremonyLimiter(lane string) *RateLimitController {
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.ceremonyLanes == nil {
+		ctrl.ceremonyLanes = make(map[string]*RateLimitController)
+	}
+	limiter, ok := ctrl.ceremonyLanes[lane]
+	if !ok {
+		limiter = &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)}
+		ctrl.ceremonyLanes[lane] = limiter
+	}
+	return limiter
 }
 
 func (ctrl *RateLimitController) Update(event config.ConfigEvent) bool {
@@ -86,8 +104,12 @@ func (ctrl *RateLimitController) allow(key string, rate, burst float64, now time
 	if !ctrl.enabled {
 		return true, 0
 	}
-	ctrl.evictLocked(key, now)
-	bucket := ctrl.buckets[key]
+	bucket, exists := ctrl.buckets[key]
+	if !exists && !ctrl.evictLocked(key, now) {
+		return false, retryAfterFor(0, rate)
+	}
+	bucket.rate = rate
+	bucket.burst = burst
 	if bucket.seen.IsZero() {
 		bucket.tokens = burst
 	} else {
@@ -127,15 +149,12 @@ func retryAfterFor(tokens, rate float64) time.Duration {
 }
 
 // evictLocked keeps the bucket table bounded. It first sweeps idle entries, at
-// most every rateLimitSweepInterval, and if the table is still full it drops an
-// arbitrary entry so admission never depends on the table having room.
-//
-// Dropping a bucket only ever forgives a caller; it cannot manufacture a
-// rejection for anyone. incoming is spared so a request cannot evict the very
-// bucket it is about to charge.
-func (ctrl *RateLimitController) evictLocked(incoming string, now time.Time) {
+// most every rateLimitSweepInterval, and if the table is still full it evicts
+// the oldest non-penalized entry (tokens >= 1). Actively penalized buckets are
+// never evicted so a flood of distinct keys cannot forgive throttled callers.
+func (ctrl *RateLimitController) evictLocked(incoming string, now time.Time) bool {
 	if len(ctrl.buckets) < rateLimitMaxEntries {
-		return
+		return true
 	}
 	if now.Sub(ctrl.lastSweep) >= rateLimitSweepInterval {
 		ctrl.lastSweep = now
@@ -145,30 +164,45 @@ func (ctrl *RateLimitController) evictLocked(incoming string, now time.Time) {
 			}
 		}
 	}
-	// Every bucket is fresh: shed regardless, so the table cannot grow past its
-	// bound and drag an O(n) scan onto each request under the shared mutex.
-	for len(ctrl.buckets) >= rateLimitMaxEntries {
-		evicted := false
-		for key := range ctrl.buckets {
-			if key == incoming {
-				continue
-			}
-			delete(ctrl.buckets, key)
-			evicted = true
-			break
+	if len(ctrl.buckets) < rateLimitMaxEntries {
+		return true
+	}
+	var victimKey string
+	var victimSeen time.Time
+	for key, bucket := range ctrl.buckets {
+		if key == incoming {
+			continue
 		}
-		if !evicted {
-			// The table holds only the incoming key. Nothing left to shed.
-			return
+		tokens := bucket.tokens
+		if bucket.rate > 0 {
+			tokens += max(0, now.Sub(bucket.seen).Seconds()) * bucket.rate
+			if bucket.burst > 0 && tokens > bucket.burst {
+				tokens = bucket.burst
+			}
+		}
+		if tokens < 1 {
+			continue
+		}
+		if victimKey == "" || bucket.seen.Before(victimSeen) {
+			victimKey = key
+			victimSeen = bucket.seen
 		}
 	}
+	if victimKey == "" {
+		return false
+	}
+	delete(ctrl.buckets, victimKey)
+	return true
 }
 
 func (ctrl *RateLimitController) AllowAgentKeyDiscovery(w http.ResponseWriter, r *http.Request) bool {
 	now := time.Now()
-	ok, wait := ctrl.allow(requestmeta.ClientIP(r), 4, 16, now)
+	ok, wait := ctrl.allow(RateLimitIPKey(requestmeta.ClientIP(r)), 4, 16, now)
 	if ok {
-		ok, wait = ctrl.ceremonies.allow("agent-key-discovery", 64, 128, now)
+		if ctrl.agentDiscovery == nil {
+			ctrl.agentDiscovery = &RateLimitController{enabled: true, buckets: make(map[string]rateLimitBucket)}
+		}
+		ok, wait = ctrl.agentDiscovery.allow("agent-key-discovery", 64, 128, now)
 	}
 	if !ok {
 		w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second), 10))
@@ -186,16 +220,16 @@ func (ctrl *RateLimitController) snapshotEnabled() bool {
 func (ctrl *RateLimitController) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Set("komari_request_limiter", ctrl)
-		_, _, ceremony := ceremonyBudget(c.Request.URL.Path)
-		if (!ctrl.snapshotEnabled() && !ceremony) || !IsAPIPath(c.Request.URL.Path) ||
+		lane, _, ceremony := ceremonyBudget(c.Request.URL.Path)
+		if (!ctrl.snapshotEnabled() && !ceremony) || (!ceremony && !IsAPIPath(c.Request.URL.Path)) ||
 			c.Request.Method == http.MethodOptions {
 			c.Next()
 			return
 		}
 		key, rate, burst := ctrl.keyAndBudget(c)
 		budget := ctrl
-		if ceremony && ctrl.ceremonies != nil {
-			budget = ctrl.ceremonies
+		if ceremony {
+			budget = ctrl.ceremonyLimiter(lane)
 		}
 		allowed, retryAfter := budget.allow(key, rate, burst, time.Now())
 		if allowed && isHistoricalReadPath(c.Request.URL.Path) {
@@ -249,10 +283,10 @@ func AcquireCompatibilityHistoryRead(c *gin.Context) (func(), time.Duration) {
 
 func (ctrl *RateLimitController) keyAndBudget(c *gin.Context) (string, float64, float64) {
 	if lane, budget, ok := ceremonyBudget(c.Request.URL.Path); ok {
-		return lane + ":" + AuthSourceIP(c), budget[0], budget[1]
+		return lane + ":" + RateLimitIPKey(AuthSourceIP(c)), budget[0], budget[1]
 	}
 	role := c.GetString("role")
-	identity := AuthSourceIP(c)
+	identity := RateLimitIPKey(AuthSourceIP(c))
 	authenticated := true
 	if client := c.GetString("client_uuid"); client != "" {
 		identity = "client:" + client
@@ -312,7 +346,19 @@ func ceremonyBudget(path string) (string, [2]float64, bool) {
 		return "enrollment-trust", [2]float64{10, 40}, true
 	case "/komari.enrollment.v1.EnrollmentService/RefreshCredentials":
 		return "enrollment-refresh", [2]float64{20, 80}, true
+	case "/api/bind/ticket", "/api/public/bind/ticket":
+		return "bind-ticket", [2]float64{0.5, 5}, true
+	case "/share":
+		return "temp-share", [2]float64{1, 10}, true
+	case "/api/mjpeg_live":
+		return "mjpeg-live", [2]float64{1, 5}, true
 	default:
+		if strings.HasPrefix(path, "/api/admin/2fa/") {
+			return "admin-2fa", [2]float64{0.5, 10}, true
+		}
+		if strings.HasPrefix(path, "/api/preview/") {
+			return "file-preview", [2]float64{5, 30}, true
+		}
 		return "", [2]float64{}, false
 	}
 }

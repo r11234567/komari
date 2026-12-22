@@ -35,6 +35,7 @@ const (
 	uploadSessionTTL                  = 15 * time.Minute
 	previewTokenTTL                   = 2 * time.Minute
 	previewTokenMaxUses               = 16
+	maxPreviewTokens                  = 1024
 	maxConcurrentUploads              = 4
 )
 
@@ -795,6 +796,20 @@ func createPreviewToken(c *gin.Context) {
 		if now.After(item.ExpiresAt) {
 			delete(previewTokens, id)
 		}
+	}
+	for len(previewTokens) >= maxPreviewTokens {
+		var oldestID string
+		var oldestExpiry time.Time
+		for id, item := range previewTokens {
+			if oldestID == "" || item.ExpiresAt.Before(oldestExpiry) {
+				oldestID = id
+				oldestExpiry = item.ExpiresAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(previewTokens, oldestID)
 	}
 	previewTokens[token] = previewToken{
 		Grant:         workspace.FromContext(c.Request.Context()),
