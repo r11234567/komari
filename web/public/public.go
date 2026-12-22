@@ -80,7 +80,7 @@ func renderPublicDescription(document string, value any) string {
 // Version 16 unifies traffic billing/display/quota/calibration units to binary GiB;
 // Version 17 restores decimal GB formatting and explicit GB/GiB quota separation;
 // existing installations must receive the matching frontend bundle.
-const currentThemeBundleMigration = 21
+const currentThemeBundleMigration = 22
 
 const themeChangeReloadScript = `<script>(()=>{window.addEventListener("storage",(event)=>{if(event.key==="komari-active-theme-changed"){window.location.reload();}});})();</script>`
 
