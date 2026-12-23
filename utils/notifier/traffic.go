@@ -274,7 +274,8 @@ func CheckTraffic() {
 
 		nextState := trafficReminderState{Step: curStep, Limit: usage.Limit, Type: usage.Type}
 		if advanceTrafficAlert(c.UUID, cycle, nextState, ttl) {
-			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(usage.Used), humanBytes(usage.Limit), usage.Type)
+			binary := isBinaryTrafficLimit(usage.Limit)
+			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, formatTrafficBaseUnit(usage.Used, binary), formatTrafficBaseUnit(usage.Limit, binary), usage.Type)
 			err := messageSender.SendEvent(models.EventMessage{
 				Kind:    messageSender.KindTraffic,
 				Event:   "Traffic",
@@ -292,20 +293,43 @@ func computeUsedByType(t string, up, down int64) int64 {
 	return trafficledger.BillableUsage(t, up, down)
 }
 
-func humanBytes(b int64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
+const (
+	gbBytes          int64 = 1_000_000_000
+	gibBytes         int64 = 1 << 30
+	mibBytes         int64 = 1 << 20
+	decimalStepBytes int64 = 10_000_000 // 0.01 GB
+)
+
+// isBinaryTrafficLimit matches komari-web's trafficUnitFromLimitBytes so alerts
+// and reports use binary GiB for GiB/TiB quotas and decimal GB for GB/TB quotas.
+func isBinaryTrafficLimit(limit int64) bool {
+	if limit <= 0 {
+		return false
 	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
+	if limit%gibBytes == 0 {
+		return true
 	}
-	// KMGTPE
-	prefixes := []string{"K", "M", "G", "T", "P", "E"}
-	if exp >= len(prefixes) {
-		exp = len(prefixes) - 1
+	if limit%gbBytes == 0 {
+		return false
 	}
-	return fmt.Sprintf("%.2f %sB", float64(b)/float64(div), prefixes[exp])
+	if limit%mibBytes == 0 && limit%decimalStepBytes != 0 {
+		return true
+	}
+	if limit%decimalStepBytes != 0 {
+		rounded := math.Round(float64(limit)/float64(gibBytes)*100) / 100
+		if int64(math.Round(rounded*float64(gibBytes))) == limit {
+			return true
+		}
+	}
+	return false
+}
+
+func formatTrafficBaseUnit(b int64, binary bool) string {
+	if b < 0 {
+		b = 0
+	}
+	if binary {
+		return fmt.Sprintf("%.2f GiB", float64(b)/float64(gibBytes))
+	}
+	return fmt.Sprintf("%.2f GB", float64(b)/float64(gbBytes))
 }

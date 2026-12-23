@@ -181,3 +181,20 @@ func TestTrafficAlertRestart(t *testing.T) {
 		t.Fatal("ResetTrafficAlertState left cached entry")
 	}
 }
+
+func TestTrafficUnitDetectionAndBaseUnitFormatting(t *testing.T) {
+	assert.False(t, isBinaryTrafficLimit(0))
+	assert.False(t, isBinaryTrafficLimit(550_000_000_000))
+	assert.False(t, isBinaryTrafficLimit(1_000_000_000_000))
+	assert.False(t, isBinaryTrafficLimit(1_024_000_000_000))
+	assert.True(t, isBinaryTrafficLimit(590_558_003_200))
+	assert.True(t, isBinaryTrafficLimit(1_099_511_627_776))
+	assert.True(t, isBinaryTrafficLimit(536_870_912))
+	assert.True(t, isBinaryTrafficLimit(1_288_490_189))
+	assert.False(t, isBinaryTrafficLimit(123_456_789_123))
+
+	assert.Equal(t, "1000.00 GB", formatTrafficBaseUnit(1_000_000_000_000, false))
+	assert.Equal(t, "1024.00 GiB", formatTrafficBaseUnit(1_099_511_627_776, true))
+	assert.Equal(t, "550.00 GB", formatTrafficBaseUnit(550_000_000_000, false))
+	assert.Equal(t, "550.00 GiB", formatTrafficBaseUnit(590_558_003_200, true))
+}
