@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -41,6 +43,25 @@ var allowedPreferenceColors = map[string]struct{}{
 	"plum": {}, "purple": {}, "violet": {}, "iris": {}, "indigo": {}, "blue": {},
 	"cyan": {}, "teal": {}, "jade": {}, "green": {}, "grass": {}, "lime": {},
 	"mint": {}, "sky": {},
+}
+
+// ValidatePasswordStrength enforces the shared password length and character
+// class policy across first-run installation and password updates.
+func ValidatePasswordStrength(password string) error {
+	passwordLength := utf8.RuneCountInString(password)
+	if passwordLength < 8 || passwordLength > 256 {
+		return fmt.Errorf("password must be between 8 and 256 characters")
+	}
+	var upper, lower, digit bool
+	for _, char := range password {
+		upper = upper || unicode.IsUpper(char)
+		lower = lower || unicode.IsLower(char)
+		digit = digit || unicode.IsDigit(char)
+	}
+	if !upper || !lower || !digit {
+		return fmt.Errorf("password must contain uppercase, lowercase letters, and numbers")
+	}
+	return nil
 }
 
 // CheckPassword 检查密码是否正确

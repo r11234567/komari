@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -26,10 +27,11 @@ const (
 )
 
 type bindConfig struct {
-	render      renderKind
-	successMsg  string
-	pathParams  []string // 合并到参数对象的路径参数名
-	queryParams []string // 合并到参数对象的查询参数名
+	render       renderKind
+	successMsg   string
+	pathParams   []string // 合并到参数对象的路径参数名
+	queryParams  []string // 合并到参数对象的查询参数名
+	maxBodyBytes int64    // 默认使用 maxJSONRPCPostBytes
 }
 
 // BindOption 配置 Bind 行为。
@@ -56,6 +58,15 @@ func WithQuery(names ...string) BindOption {
 	return func(c *bindConfig) { c.queryParams = append(c.queryParams, names...) }
 }
 
+// WithMaxBodyBytes 覆盖默认的请求体大小上限（maxJSONRPCPostBytes）。
+func WithMaxBodyBytes(limit int64) BindOption {
+	return func(c *bindConfig) {
+		if limit > 0 {
+			c.maxBodyBytes = limit
+		}
+	}
+}
+
 // Bind 返回一个 gin.HandlerFunc，把请求转发到指定 RPC 方法。
 func Bind(method string, opts ...BindOption) gin.HandlerFunc {
 	cfg := &bindConfig{render: renderStandard}
@@ -63,9 +74,9 @@ func Bind(method string, opts ...BindOption) gin.HandlerFunc {
 		o(cfg)
 	}
 	return func(c *gin.Context) {
-		params, ok := assembleParams(c, cfg)
-		if !ok {
-			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Invalid or missing request body"})
+		params, status, errMsg := assembleParams(c, cfg)
+		if status != 0 {
+			c.JSON(status, gin.H{"status": "error", "message": errMsg})
 			return
 		}
 		resp := CallFromGin(c, method, params)
@@ -74,21 +85,35 @@ func Bind(method string, opts ...BindOption) gin.HandlerFunc {
 }
 
 // assembleParams 从 body + path + query 装配 RPC 参数。
+// GET/HEAD 请求跳过读取 Body；其他方法强制套用 MaxBytesReader。
 // body 为 JSON 对象时与 path/query 合并为一个对象；body 为数组（且无 path/query）时直接透传数组。
-// 返回 ok=false 表示请求体存在但无法解析为合法 JSON（畸形 body）。
-func assembleParams(c *gin.Context, cfg *bindConfig) (any, bool) {
+// 返回 status!=0 表示读取失败、超限或畸形 JSON。
+func assembleParams(c *gin.Context, cfg *bindConfig) (any, int, string) {
 	var bodyVal any
-	if c.Request.Body != nil {
-		if raw, err := io.ReadAll(c.Request.Body); err == nil && len(raw) > 0 {
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Body != nil {
+		limit := cfg.maxBodyBytes
+		if limit <= 0 {
+			limit = maxJSONRPCPostBytes
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		raw, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return nil, http.StatusRequestEntityTooLarge, "Request body too large"
+			}
+			return nil, http.StatusBadRequest, "Failed to read request body"
+		}
+		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &bodyVal); err != nil {
-				return nil, false
+				return nil, http.StatusBadRequest, "Invalid or missing request body"
 			}
 		}
 	}
 
 	// 数组 body 且无附加参数：直接透传。
 	if arr, ok := bodyVal.([]any); ok && len(cfg.pathParams) == 0 && len(cfg.queryParams) == 0 {
-		return arr, true
+		return arr, 0, ""
 	}
 
 	obj := map[string]any{}
@@ -107,7 +132,7 @@ func assembleParams(c *gin.Context, cfg *bindConfig) (any, bool) {
 			obj[name] = v
 		}
 	}
-	return obj, true
+	return obj, 0, ""
 }
 
 // rpcErrorHTTPStatus 将 JSON-RPC 错误码映射为合适的 HTTP 状态码。

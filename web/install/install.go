@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -285,12 +284,8 @@ func validateRequest(request *completeRequest) error {
 	if request.Username == "" || utf8.RuneCountInString(request.Username) > 64 {
 		return fmt.Errorf("username must be between 1 and 64 characters")
 	}
-	passwordLength := utf8.RuneCountInString(request.Password)
-	if passwordLength < 8 || passwordLength > 256 {
-		return fmt.Errorf("password must be between 8 and 256 characters")
-	}
-	if !hasStrongPassword(request.Password) {
-		return fmt.Errorf("password must contain uppercase, lowercase letters, and numbers")
+	if err := accounts.ValidatePasswordStrength(request.Password); err != nil {
+		return err
 	}
 	if request.Sitename == "" || utf8.RuneCountInString(request.Sitename) > 100 {
 		return fmt.Errorf("site name must be between 1 and 100 characters")
@@ -302,16 +297,6 @@ func validateRequest(request *completeRequest) error {
 		return fmt.Errorf("monitoring database DSN is required")
 	}
 	return nil
-}
-
-func hasStrongPassword(password string) bool {
-	var upper, lower, digit bool
-	for _, char := range password {
-		upper = upper || unicode.IsUpper(char)
-		lower = lower || unicode.IsLower(char)
-		digit = digit || unicode.IsDigit(char)
-	}
-	return upper && lower && digit
 }
 
 func metricConfig(request completeRequest) (*metricstore.MetricStoreConfig, error) {

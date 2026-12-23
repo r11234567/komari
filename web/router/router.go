@@ -395,7 +395,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 		returnRoute.POST("/probe", jsonRpc.Bind("admin:probeReturnRouteNow"))
 		returnRoute.GET("/rules", jsonRpc.Bind("admin:getReturnRouteRules"))
 		returnRoute.POST("/rules/reload", jsonRpc.Bind("admin:reloadReturnRouteRules"))
-		returnRoute.POST("/rules/update", jsonRpc.Bind("admin:updateReturnRouteRules"))
+		returnRoute.POST("/rules/update", jsonRpc.Bind("admin:updateReturnRouteRules", jsonRpc.WithMaxBodyBytes(4<<20)))
 		returnRoute.POST("/rules/refresh", jsonRpc.Bind("admin:refreshReturnRouteBGPRules"))
 	}
 	return closeExports
