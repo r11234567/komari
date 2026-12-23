@@ -403,6 +403,7 @@ func TestConfirmPrivilegedDeliveryRiskBasedTwoFactor(t *testing.T) {
 
 	// 3. Direct-apply risk widening (remote control + WebSSH) requires panel 2FA on both root and non-root.
 	for _, mode := range []int32{1, 2} {
+		modeCtx, modeUser, _ := actionFixture(t)
 		id, _, err := clients.CreateClient()
 		if err != nil {
 			t.Fatal(err)
@@ -418,14 +419,14 @@ func TestConfirmPrivilegedDeliveryRiskBasedTwoFactor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := privilegeddelivery.ConfirmWithPolicy(db, id, rev.Revision, user, false, false); err != privilegeddelivery.ErrPanelTwoFactorRequired {
+		if _, err := privilegeddelivery.ConfirmWithPolicy(db, id, rev.Revision, modeUser, false, false); err != privilegeddelivery.ErrPanelTwoFactorRequired {
 			t.Fatalf("mode %d ConfirmWithPolicy without 2FA err = %v, want ErrPanelTwoFactorRequired", mode, err)
 		}
-		if _, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: id, Revision: rev.Revision})); err == nil {
+		if _, err := svc.ConfirmPrivilegedDelivery(modeCtx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: id, Revision: rev.Revision})); err == nil {
 			t.Fatalf("mode %d direct-apply widening unexpectedly succeeded without 2FA", mode)
 		}
-		token := actionAuthorization(t, ctx, credential.SensitiveOperation, credentialaction.ScopedResource("privileged:confirm", id, fmt.Sprint(rev.Revision)))
-		resp, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{
+		token := actionAuthorization(t, modeCtx, credential.SensitiveOperation, credentialaction.ScopedResource("privileged:confirm", id, fmt.Sprint(rev.Revision)))
+		resp, err := svc.ConfirmPrivilegedDelivery(modeCtx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{
 			AgentId:   id,
 			Revision:  rev.Revision,
 			TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: token},
