@@ -30,7 +30,7 @@ func TestStaticCacheHeaders(t *testing.T) {
 		{"/service-worker.js", "no-store, no-cache, must-revalidate"},
 		{"/manifest.webmanifest", "no-store, no-cache, must-revalidate"},
 		{"/assets/entry-main-abcdef.js", "public, max-age=31536000, immutable"},
-		{"/assets/pwa-icon.png", ""},
+		{"/assets/logo.png", ""},
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()
