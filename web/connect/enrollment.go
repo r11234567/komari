@@ -152,6 +152,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 			_ = clients.DeleteClient(newUUID)
 			return nil, connectError(connect.CodeFailedPrecondition, approveErr)
 		}
+		enrollment.RecordPreauthNode(preauthToken, newUUID, name)
 		pollInterval = time.Second
 		auditlog.Log(remoteIP, preauthAdmin, fmt.Sprintf("agent enrollment auto-approved via preauth token: host=%s agent=%s", attempt.Hostname, newUUID), "warn")
 	} else {

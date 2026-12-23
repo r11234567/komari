@@ -124,6 +124,14 @@ func TestBeginEnrollmentWithPreauthToken(t *testing.T) {
 	require.NoError(t, db.Model(&models.Client{}).Count(&afterGoodClients).Error)
 	require.Equal(t, beforeClients+1, afterGoodClients)
 
+	status, ok := enrollment.GetActivePreauthStatus(adminUUID, dbcore.CurrentSecurityEpoch())
+	require.True(t, ok)
+	require.Equal(t, 1, status.UsedCount)
+	require.Equal(t, enrollment.MaxPreauthUses-1, status.RemainingUses)
+	require.Len(t, status.EnrolledNodes, 1)
+	require.Equal(t, "preauth-node-1", status.EnrolledNodes[0].Name)
+	require.Equal(t, attempt.Client, status.EnrolledNodes[0].AgentID)
+
 	// Revoked token must also fail with CodeUnauthenticated and create nothing.
 	enrollment.RevokePreauthByAdmin(adminUUID)
 	revokedReq := connect.NewRequest(&enrollmentv1.BeginEnrollmentRequest{
