@@ -24,11 +24,18 @@ import (
 )
 
 const (
-	ConfigKey       = "agent_upgrade_intents"
-	IntentSchema    = "komari-agent-upgrade-v1"
-	IntentTTL       = 24 * time.Hour
-	latestCacheTTL  = 10 * time.Minute
-	latestReleaseEP = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
+	ConfigKey             = "agent_upgrade_intents"
+	IntentSchema          = "komari-agent-upgrade-v1"
+	IntentTTL             = 24 * time.Hour
+	latestCacheTTL        = 10 * time.Minute
+	latestErrorCacheTTL   = 1 * time.Minute
+	latestReleaseMaxBytes = 2 << 20
+	latestReleaseEP       = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
+)
+
+var (
+	latestReleaseURL    = latestReleaseEP
+	latestReleaseClient = http.DefaultClient
 )
 
 // SignedUpgradeIntent matches komari-agent's hostcmd.PanelUpgradeIntent JSON contract.
@@ -381,7 +388,11 @@ func LatestReleaseInfo(ctx context.Context, reportedVersions map[string]string) 
 // Failures are non-fatal and return the previous cached value (or empty string).
 func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	latestCache.mu.Lock()
-	if time.Since(latestCache.checkedAt) < latestCacheTTL {
+	ttl := latestCacheTTL
+	if !latestCache.lastSuccess {
+		ttl = latestErrorCacheTTL
+	}
+	if !latestCache.checkedAt.IsZero() && time.Since(latestCache.checkedAt) < ttl {
 		tag, at := latestCache.tag, latestCache.checkedAt
 		latestCache.mu.Unlock()
 		return tag, at
@@ -390,13 +401,13 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, latestReleaseEP, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, latestReleaseURL, nil)
 	if err != nil {
 		return "", time.Time{}
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := latestReleaseClient.Do(req)
 	now := time.Now().UTC()
 	if err != nil {
 		latestCache.mu.Lock()
@@ -418,7 +429,7 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&payload); err != nil {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
 		latestCache.lastSuccess = false
