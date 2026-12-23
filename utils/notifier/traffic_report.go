@@ -295,12 +295,13 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 		name = client.UUID
 	}
 	parts := make([]string, 0, 3)
+	binary := isBinaryTrafficLimit(client.TrafficLimit)
 	if includeTraffic {
-		parts = append(parts, "上行 "+trafficReportBytes(usage.Up), "下行 "+trafficReportBytes(usage.Down))
+		parts = append(parts, "上行 "+trafficReportBytesForLimit(usage.Up, binary), "下行 "+trafficReportBytesForLimit(usage.Down, binary))
 	}
 	if rule := trafficledger.TrafficCountingRule(client); includeBilling && rule != "" {
 		used := computeUsedByType(rule, usage.Up, usage.Down)
-		parts = append(parts, fmt.Sprintf("计费流量 %s（%s）", trafficReportBytes(used), rule))
+		parts = append(parts, fmt.Sprintf("计费流量 %s（%s）", trafficReportBytesForLimit(used, binary), rule))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -308,12 +309,27 @@ func formatTrafficReportLine(client models.Client, suffix string, usage trafficU
 	return fmt.Sprintf("%s %s：%s", name, suffix, strings.Join(parts, "，"))
 }
 
-// Use the same decimal units as the dashboard and Traffic Monitoring.
+// Use the node's quota base unit (decimal GB for GB/TB quotas, binary GiB for GiB/TiB quotas).
 func trafficReportBytes(value int64) string {
+	return trafficReportBytesForLimit(value, false)
+}
+
+func trafficReportBytesForLimit(value int64, binary bool) string {
+	if binary {
+		for _, tier := range [...]struct {
+			divisor int64
+			unit    string
+		}{{1 << 30, "GiB"}, {1 << 20, "MiB"}, {1 << 10, "KiB"}} {
+			if value >= tier.divisor {
+				return fmt.Sprintf("%.2f %s", float64(value)/float64(tier.divisor), tier.unit)
+			}
+		}
+		return fmt.Sprintf("%d B", value)
+	}
 	for _, tier := range [...]struct {
 		divisor int64
 		unit    string
-	}{{1_000_000_000_000, "TB"}, {1_000_000_000, "GB"}, {1_000_000, "MB"}, {1_000, "kB"}} {
+	}{{1_000_000_000, "GB"}, {1_000_000, "MB"}, {1_000, "kB"}} {
 		if value >= tier.divisor {
 			return fmt.Sprintf("%.2f %s", float64(value)/float64(tier.divisor), tier.unit)
 		}

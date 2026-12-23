@@ -268,3 +268,17 @@ func TestSumTrafficDeltasCorrectsInflatedRollupDelta(t *testing.T) {
 	up, _ := sumTrafficDeltas(records, previous)
 	assert.Equal(t, 100*mib, up)
 }
+
+func TestFormatTrafficReportLineRespectsQuotaUnit(t *testing.T) {
+	binClient := models.Client{Name: "bin", TrafficLimit: 1_099_511_627_776, TrafficLimitType: "sum"}
+	assert.Equal(t,
+		"bin 昨日流量：上行 512.00 GiB，下行 512.00 GiB，计费流量 1024.00 GiB（sum）",
+		formatTrafficReportLine(binClient, "昨日流量", trafficUsage{Up: 512 << 30, Down: 512 << 30}, true, true),
+	)
+
+	decClient := models.Client{Name: "dec", TrafficLimit: 1_000_000_000_000, TrafficLimitType: "sum"}
+	assert.Equal(t,
+		"dec 昨日流量：上行 500.00 GB，下行 500.00 GB，计费流量 1000.00 GB（sum）",
+		formatTrafficReportLine(decClient, "昨日流量", trafficUsage{Up: 500_000_000_000, Down: 500_000_000_000}, true, true),
+	)
+}
