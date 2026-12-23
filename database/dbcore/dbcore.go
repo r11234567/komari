@@ -275,7 +275,7 @@ func doInitialize() error {
 		if !strings.HasPrefix(dbFile, ":") && !strings.HasPrefix(strings.ToLower(dbFile), "file:") {
 			if dbDir := filepath.Dir(dbFile); dbDir != "" && dbDir != "." {
 				if mkErr := os.MkdirAll(dbDir, 0o700); mkErr != nil {
-					return fmt.Errorf("failed to create SQLite database directory: %w", mkErr)
+					return wrapSQLitePermissionError(dbFile, fmt.Errorf("failed to create SQLite database directory: %w", mkErr))
 				}
 			}
 		}
@@ -285,7 +285,7 @@ func doInitialize() error {
 		}
 		instance, err = gorm.Open(sqlite.Open(dsn), logConfig)
 		if err != nil {
-			return fmt.Errorf("failed to connect to SQLite3 database: %w", err)
+			return wrapSQLitePermissionError(dbFile, fmt.Errorf("failed to connect to SQLite3 database: %w", err))
 		}
 		if sqlDB, dbErr := instance.DB(); dbErr == nil {
 			// SQLite 同一时刻只允许一个写者；限制连接数可避免连接池层面的写写竞争。
@@ -446,6 +446,39 @@ func doInitialize() error {
 	}
 
 	return nil
+}
+
+func wrapSQLitePermissionError(dbFile string, err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	isPerm := os.IsPermission(err) || strings.Contains(lower, "permission denied") || strings.Contains(lower, "readonly database")
+	dbDir := filepath.Dir(dbFile)
+	if !isPerm && strings.Contains(lower, "unable to open database file") && dbDir != "" && dbDir != "." {
+		if f, probeErr := os.OpenFile(dbFile, os.O_RDWR, 0); probeErr != nil && os.IsPermission(probeErr) {
+			isPerm = true
+		} else if f != nil {
+			_ = f.Close()
+		}
+		if !isPerm {
+			if tmp, probeErr := os.CreateTemp(dbDir, ".komari-perm-*"); probeErr != nil && os.IsPermission(probeErr) {
+				isPerm = true
+			} else if tmp != nil {
+				name := tmp.Name()
+				_ = tmp.Close()
+				_ = os.Remove(name)
+			}
+		}
+	}
+	if !isPerm {
+		return err
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if dbDir == "" {
+		dbDir = "."
+	}
+	return fmt.Errorf("%w (current process uid:gid=%d:%d cannot write to %q; if upgrading from an older root container, run: chown -R %d:%d %s)", err, uid, gid, dbFile, uid, gid, dbDir)
 }
 
 func tightenSQLitePermissions(dbPath string) {

@@ -309,6 +309,7 @@ func (a *App) InitStores() error {
 	metricstore.StartTelemetryScheduler()
 	a.addCleanup("telemetry-scheduler", metricstore.StopTelemetryScheduler)
 	a.startExportPolicy()
+	a.startInProcessExportWorker()
 	stopEvidence, err := trafficevidence.Start("./data/traffic-evidence/store.db")
 	if err != nil {
 		logger.Infof("traffic-evidence", "Traffic evidence storage unavailable: %v", err)
@@ -453,7 +454,9 @@ func (a *App) RunInstallGuide() (bool, error) {
 	a.server = newH2CServer(listenAddr, r)
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "First-run installation guide is available on %s", listenAddr)
-	logger.Infof("install", "First-run installation token (%s): %s", installweb.TokenHeader, controller.Token())
+	if tok := controller.Token(); tok != "" {
+		logger.Infof("install", "First-run installation token (%s): %s", installweb.TokenHeader, tok)
+	}
 	go func() {
 		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {
 			serverErr <- err

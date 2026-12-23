@@ -144,9 +144,16 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		if code == "" && c != nil {
 			code = headerTwoFACode(c)
 		}
+		bound := rpc.NewContextWithMeta(ctx, meta)
+		if code == "" {
+			if _, ok := credentialaction.SudoActive(bound); ok {
+				return Dispatch(ctx, meta, req)
+			}
+		}
 		if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
 			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
 		}
+		credentialaction.GrantSudo(bound)
 	}
 	return Dispatch(ctx, meta, req)
 }

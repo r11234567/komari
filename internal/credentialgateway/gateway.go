@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/komari-monitor/komari/database/accounts"
@@ -21,10 +22,18 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
+const (
+	SudoGraceWindow = 3 * time.Minute
+	maxSudoEntries  = 1024
+)
+
 type Gateway struct {
-	core     *credential.Service
-	otp      *notificationotp.Engine
-	password *passwordLogins
+	core       *credential.Service
+	otp        *notificationotp.Engine
+	password   *passwordLogins
+	sudoMu     sync.Mutex
+	sudoGrants map[credential.Binding]time.Time
+	now        func() time.Time
 }
 
 func (g *Gateway) DiagnosticCounts() map[string]int { return g.core.DiagnosticCounts() }
@@ -46,7 +55,13 @@ func New() *Gateway {
 }
 
 func newGateway(engine *notificationotp.Engine) *Gateway {
-	g := &Gateway{core: credential.New(credential.Options{ValidateBinding: validateBinding}), otp: engine, password: newPasswordLogins()}
+	g := &Gateway{
+		core:       credential.New(credential.Options{ValidateBinding: validateBinding}),
+		otp:        engine,
+		password:   newPasswordLogins(),
+		sudoGrants: make(map[credential.Binding]time.Time),
+		now:        time.Now,
+	}
 	if err := g.core.Register(totpProvider{}); err != nil {
 		panic("invalid native credential provider")
 	}
@@ -144,7 +159,77 @@ func (g *Gateway) Complete(ctx context.Context, id string, proof json.RawMessage
 	if err != nil {
 		return credential.Authorization{}, err
 	}
-	return g.core.Complete(ctx, b, id, proof)
+	auth, err := g.core.Complete(ctx, b, id, proof)
+	if err == nil {
+		switch auth.Purpose {
+		case credential.SensitiveOperation, credential.UnlockWorkspace, credential.LoginSettings:
+			g.grantSudoBinding(b)
+		}
+	}
+	return auth, err
+}
+
+func (g *Gateway) currentTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *Gateway) grantSudoBinding(b credential.Binding) time.Time {
+	now := g.currentTime()
+	expires := now.Add(SudoGraceWindow)
+	g.sudoMu.Lock()
+	defer g.sudoMu.Unlock()
+	if g.sudoGrants == nil {
+		g.sudoGrants = make(map[credential.Binding]time.Time)
+	}
+	for k, exp := range g.sudoGrants {
+		if !exp.After(now) {
+			delete(g.sudoGrants, k)
+		}
+	}
+	if _, exists := g.sudoGrants[b]; !exists && len(g.sudoGrants) >= maxSudoEntries {
+		var oldestKey credential.Binding
+		var oldestExp time.Time
+		first := true
+		for k, exp := range g.sudoGrants {
+			if first || exp.Before(oldestExp) {
+				oldestKey, oldestExp, first = k, exp, false
+			}
+		}
+		if !first {
+			delete(g.sudoGrants, oldestKey)
+		}
+	}
+	g.sudoGrants[b] = expires
+	return expires
+}
+
+func (g *Gateway) SudoActive(ctx context.Context) (time.Time, bool) {
+	b, _, err := identity(ctx)
+	if err != nil {
+		return time.Time{}, false
+	}
+	now := g.currentTime()
+	g.sudoMu.Lock()
+	defer g.sudoMu.Unlock()
+	exp, ok := g.sudoGrants[b]
+	if !ok || !exp.After(now) {
+		if ok {
+			delete(g.sudoGrants, b)
+		}
+		return time.Time{}, false
+	}
+	return exp, true
+}
+
+func (g *Gateway) GrantSudo(ctx context.Context) time.Time {
+	b, _, err := identity(ctx)
+	if err != nil {
+		return time.Time{}
+	}
+	return g.grantSudoBinding(b)
 }
 
 func (g *Gateway) Cancel(ctx context.Context, id string) (bool, error) {
@@ -169,4 +254,13 @@ func (g *Gateway) RegisterProvider(provider credential.Provider) error {
 	return g.core.Register(provider)
 }
 func (g *Gateway) UnregisterProvider(id string) { g.core.Unregister(id) }
-func (g *Gateway) RevokeUser(id string)         { g.core.RevokeUser(id) }
+func (g *Gateway) RevokeUser(id string) {
+	g.core.RevokeUser(id)
+	g.sudoMu.Lock()
+	for b := range g.sudoGrants {
+		if b.UserID == id {
+			delete(g.sudoGrants, b)
+		}
+	}
+	g.sudoMu.Unlock()
+}

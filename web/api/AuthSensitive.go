@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime"
@@ -123,7 +124,36 @@ func VerifySensitive2FA(c *gin.Context) error {
 	isAPIKey := principal != nil && principal.IsAPIKey
 	uuidRaw, _ := c.Get("uuid")
 	uuid, _ := uuidRaw.(string)
-	return VerifySensitive2FACore(uuid, get2FACode(c), isAPIKey)
+	code := get2FACode(c)
+	var sudoCtx context.Context
+	if principal != nil && principal.Type == rpc.PrincipalUser && !principal.IsAPIKey {
+		session, _ := c.Cookie(security.SessionCookieName)
+		if session != "" {
+			sudoCtx = rpc.NewContextWithMeta(c.Request.Context(), &rpc.ContextMeta{Principal: principal, UserUUID: principal.UserUUID, SessionToken: session})
+		}
+	}
+	if code == "" && sudoCtx != nil {
+		resource := credentialaction.RESTResource(c.Request.Method, c.Request.URL.Path)
+		if target := c.GetString("credential_action_resource"); target != "" {
+			resource = target
+		}
+		if c.Request.URL.Path == "/api/admin/2fa/sign-on" {
+			resource = credentialaction.LoginSettings
+		}
+		if !credentialaction.IsStrictFreshResource(resource) {
+			if _, ok := credentialaction.SudoActive(sudoCtx); ok {
+				c.Set("sensitive_sudo_verified", true)
+				return nil
+			}
+		}
+	}
+	if err := VerifySensitive2FACore(uuid, code, isAPIKey); err != nil {
+		return err
+	}
+	if sudoCtx != nil {
+		credentialaction.GrantSudo(sudoCtx)
+	}
+	return nil
 }
 
 func get2FACode(c *gin.Context) string {

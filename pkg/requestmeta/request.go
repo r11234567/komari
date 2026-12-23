@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -22,11 +23,16 @@ const (
 	LoopbackProxies = "127.0.0.1,::1"
 )
 
-// Policy is compiled at listener startup. The default supports same-host
-// proxies; private networks require explicit configuration. "none" opts out.
+type proxySnapshot struct {
+	proxies   []netip.Prefix
+	addresses []string
+}
+
+// Policy is compiled at listener startup and supports atomic proxy reloads.
+// The default supports same-host proxies; private networks require explicit
+// configuration. "none" opts out.
 type Policy struct {
-	proxies      []netip.Prefix
-	addresses    []string
+	snap         atomic.Pointer[proxySnapshot]
 	publicOrigin string
 }
 
@@ -54,20 +60,30 @@ func TrustedProxies(value string) ([]string, error) {
 	return result, nil
 }
 
-func NewPolicy(proxies, publicOrigin string) (*Policy, error) {
+func compileProxySnapshot(proxies string) (*proxySnapshot, error) {
 	addresses, err := TrustedProxies(proxies)
 	if err != nil {
 		return nil, err
 	}
-	p := &Policy{addresses: addresses}
+	snap := &proxySnapshot{addresses: addresses}
 	for _, address := range addresses {
 		prefix, err := netip.ParsePrefix(address)
 		if err != nil {
 			ip, _ := netip.ParseAddr(address)
 			prefix = netip.PrefixFrom(ip, ip.BitLen())
 		}
-		p.proxies = append(p.proxies, prefix)
+		snap.proxies = append(snap.proxies, prefix)
 	}
+	return snap, nil
+}
+
+func NewPolicy(proxies, publicOrigin string) (*Policy, error) {
+	snap, err := compileProxySnapshot(proxies)
+	if err != nil {
+		return nil, err
+	}
+	p := &Policy{}
+	p.snap.Store(snap)
 	if raw := strings.TrimSuffix(strings.TrimSpace(publicOrigin), "/"); raw != "" {
 		p.publicOrigin, err = NormalizeOrigin(raw)
 		if err != nil {
@@ -77,10 +93,29 @@ func NewPolicy(proxies, publicOrigin string) (*Policy, error) {
 	return p, nil
 }
 
-func (p *Policy) ProxyAddresses() []string { return append([]string(nil), p.addresses...) }
+func (p *Policy) UpdateProxies(proxies string) error {
+	snap, err := compileProxySnapshot(proxies)
+	if err != nil {
+		return err
+	}
+	p.snap.Store(snap)
+	return nil
+}
+
+func (p *Policy) ProxyAddresses() []string {
+	snap := p.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return append([]string(nil), snap.addresses...)
+}
 
 func (p *Policy) trusted(ip netip.Addr) bool {
-	for _, prefix := range p.proxies {
+	snap := p.snap.Load()
+	if snap == nil {
+		return false
+	}
+	for _, prefix := range snap.proxies {
 		if prefix.Contains(ip.Unmap()) {
 			return true
 		}

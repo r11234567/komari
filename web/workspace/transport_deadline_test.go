@@ -24,7 +24,7 @@ func TestTransportDeadlineNeverExtendsHumanAuthorization(t *testing.T) {
 		}
 	}
 	// Only actual foreground activity may renew idle, never absolute lifetime.
-	for i := 0; i < 27; i++ {
+	for i := 0; i < int(AbsoluteLifetime/time.Minute)-3; i++ {
 		if _, err := store.Check(token, "owner", "login", "node", true); err != nil {
 			t.Fatal(err)
 		}

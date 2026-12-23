@@ -28,6 +28,10 @@ import (
 type Worker struct {
 	Queue          *Queue
 	InstanceCgroup string
+	// InProcess runs serially inside the panel process with cooperative I/O
+	// budgeting and Gosched yields, without modifying process-global GOMAXPROCS
+	// or memory limits and without requiring Linux cgroup v2.
+	InProcess bool
 	// Fault and Verify are process-boundary test hooks, never HTTP settings.
 	Fault            func(string) error
 	Verify           func() (ResourceProof, error)
@@ -43,6 +47,7 @@ type Worker struct {
 type Availability struct {
 	Available     bool           `json:"available"`
 	Detected      bool           `json:"-"`
+	Mode          string         `json:"mode,omitempty"`
 	Error         string         `json:"error,omitempty"`
 	At            time.Time      `json:"at"`
 	CPUCoreLimit  float64        `json:"cpu_core_limit"`
@@ -109,6 +114,9 @@ func (w *Worker) proof() (ResourceProof, error) {
 	if w.Verify != nil {
 		return w.Verify()
 	}
+	if w.InProcess {
+		return ResourceProof{Cgroup: "in-process", InstanceCgroup: "in-process", WorkerCPUs: 0.25}, nil
+	}
 	self, e := SelfCgroup()
 	if e != nil {
 		return ResourceProof{}, e
@@ -128,8 +136,12 @@ func (w *Worker) heartbeat(ctx context.Context) error {
 	}
 	defer release()
 	p, e := w.proof()
-	a := Availability{Available: e == nil, At: time.Now().UTC(), CPUCoreLimit: p.WorkerCPUs, CPUShareLimit: .1, Proof: p, ActiveJob: w.activeJob}
-	if e == nil {
+	mode := "external"
+	if w.InProcess {
+		mode = "in_process"
+	}
+	a := Availability{Available: e == nil, Mode: mode, At: time.Now().UTC(), CPUCoreLimit: p.WorkerCPUs, CPUShareLimit: .1, Proof: p, ActiveJob: w.activeJob}
+	if e == nil && !w.InProcess {
 		a.Resources = w.observeResources(p, a.At)
 	}
 	if e != nil {
@@ -150,8 +162,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		return e
 	}
 	defer release()
-	runtime.GOMAXPROCS(1)
-	debug.SetMemoryLimit(90 << 20)
+	if !w.InProcess {
+		runtime.GOMAXPROCS(1)
+		debug.SetMemoryLimit(90 << 20)
+	}
 	if e = w.Queue.Recover(ctx); e != nil {
 		return e
 	}
@@ -238,11 +252,15 @@ func (w *Worker) Step(parent context.Context, j *Job) error {
 		}
 	}
 	ctx, cancel := context.WithCancelCause(parent)
-	if w.Verify == nil {
+	if w.Verify == nil || w.InProcess {
 		if w.io == nil {
 			rate := w.IOBytesPerSecond
 			if rate == 0 {
-				rate = 8 << 20
+				if w.InProcess {
+					rate = 4 << 20
+				} else {
+					rate = 8 << 20
+				}
 			}
 			if rate < 64<<10 || rate > 64<<20 {
 				cancel(nil)
@@ -250,7 +268,14 @@ func (w *Worker) Step(parent context.Context, j *Job) error {
 			}
 			w.io = &ioBudget{rate: rate}
 		}
-		ctx = metric.WithTelemetryWorkYield(ctx, w.io.wait)
+		if w.InProcess {
+			ctx = metric.WithTelemetryWorkYield(ctx, func(yieldCtx context.Context) error {
+				runtime.Gosched()
+				return w.io.wait(yieldCtx)
+			})
+		} else {
+			ctx = metric.WithTelemetryWorkYield(ctx, w.io.wait)
+		}
 	}
 	defer cancel(nil)
 	var reasonMu sync.Mutex

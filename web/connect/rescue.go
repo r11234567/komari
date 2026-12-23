@@ -171,14 +171,15 @@ func (s *rescueService) WatchRescueSession(ctx context.Context, req *connect.Req
 
 func (s *rescueService) CancelRescueSession(ctx context.Context, req *connect.Request[rescuev1.CancelRescueSessionRequest]) (*connect.Response[rescuev1.CancelRescueSessionResponse], error) {
 	meta := rpc.MetaFromContext(ctx)
-	if err := verifyConnectCredential(ctx, req.Msg.TwoFactor, "rescue:cancel", req.Msg.SessionId); err != nil {
+	ownerID, err := requireAdminUser(meta)
+	if err != nil {
 		return nil, err
 	}
 	session, err := rescueapp.Cancel(req.Msg.SessionId, req.Msg.Reason)
 	if err != nil {
 		return nil, connectError(connect.CodeNotFound, err)
 	}
-	auditlog.Log(meta.RemoteIP, meta.Principal.UserUUID, "cancel rescue session:"+session.SessionId+", client:"+session.AgentId, "warn")
+	auditlog.Log(meta.RemoteIP, ownerID, "cancel rescue session:"+session.SessionId+", client:"+session.AgentId, "warn")
 	return connect.NewResponse(&rescuev1.CancelRescueSessionResponse{Session: session}), nil
 }
 

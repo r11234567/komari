@@ -3,6 +3,9 @@ package cmd
 import (
 	"context"
 	"errors"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -85,6 +88,77 @@ func (a *App) startExportPolicy() {
 		}
 	}()
 	a.addCleanup("export-policy", func(shutdown context.Context) error {
+		cancel()
+		select {
+		case <-done:
+			return nil
+		case <-shutdown.Done():
+			return shutdown.Err()
+		}
+	})
+}
+
+func inProcessExportIORate() int64 {
+	raw := strings.TrimSpace(os.Getenv("KOMARI_EXPORT_IO_BYTES_PER_SECOND"))
+	if raw == "" {
+		return 4 << 20
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsed < 64<<10 || parsed > 64<<20 {
+		logger.Warnf("export-worker", "Invalid KOMARI_EXPORT_IO_BYTES_PER_SECOND=%q; using default 4 MiB/s", raw)
+		return 4 << 20
+	}
+	return parsed
+}
+
+func (a *App) startInProcessExportWorker() {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("KOMARI_DISABLE_INPROCESS_EXPORT_WORKER")), "true") {
+		logger.Infof("export-worker", "In-process CSV export worker disabled by KOMARI_DISABLE_INPROCESS_EXPORT_WORKER")
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	dir := datadir.Resolve("./data/exports-v2")
+	rate := inProcessExportIORate()
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			q, err := historyexport.OpenWorkerQueue(ctx, dir)
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Second):
+				}
+				continue
+			}
+			w := historyexport.Worker{
+				Queue:            q,
+				InProcess:        true,
+				RequirePolicy:    true,
+				IOBytesPerSecond: rate,
+			}
+			err = w.Run(ctx)
+			_ = q.Close()
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return
+			}
+			if errors.Is(err, historyexport.ErrQueueReplaced) {
+				continue
+			}
+			// Another worker (e.g. external systemd/sidecar export-worker) may hold
+			// the exclusive queue lock; back off quietly and retry later.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}()
+	a.addCleanup("export-worker-inprocess", func(shutdown context.Context) error {
 		cancel()
 		select {
 		case <-done:

@@ -23,21 +23,22 @@ func TestTerminalCSSRequiresProofForExactChange(t *testing.T) {
 	service := &terminalSettingsService{}
 	const css = ".xterm { opacity: 0.9; }"
 	token := actionAuthorization(t, ctx, credential.SensitiveOperation, credentialaction.ScopedResource("terminal:custom-css", css))
+	unverifiedCtx, _, _ := actionFixture(t)
 	request := func(value, proof string) *connect.Request[adminv1.SetTerminalSettingsRequest] {
 		req := connect.NewRequest(&adminv1.SetTerminalSettingsRequest{Settings: &adminv1.TerminalSettings{FontSize: 18, CustomCss: value}})
 		req.Header().Set(credentialaction.Header, proof)
 		return req
 	}
-	_, err = service.SetTerminalSettings(ctx, request(css, ""))
+	_, err = service.SetTerminalSettings(unverifiedCtx, request(css, ""))
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	_, err = service.SetTerminalSettings(ctx, request(css+" ", token))
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	updated, err := service.SetTerminalSettings(ctx, request(css, token))
 	require.NoError(t, err)
 	require.Equal(t, css, updated.Msg.Settings.CustomCss)
-	_, err = service.SetTerminalSettings(ctx, request(css, ""))
+	_, err = service.SetTerminalSettings(unverifiedCtx, request(css, ""))
 	require.NoError(t, err)
-	_, err = service.SetTerminalSettings(ctx, request("", ""))
+	_, err = service.SetTerminalSettings(unverifiedCtx, request("", ""))
 	require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 }
 
