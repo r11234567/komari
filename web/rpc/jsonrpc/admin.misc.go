@@ -177,7 +177,7 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 	cst["trusted_proxy_addresses"] = trustedProxies
 	cst["trusted_proxy_locked"] = requestmeta.TrustedProxiesOverridden()
 	storedProxies, _ := cst[config.TrustedProxyPeersKey].(string)
-	cst["trusted_proxy_restart_required"] = !requestmeta.TrustedProxiesOverridden() && storedProxies != requestmeta.StoredTrustedProxies
+	cst["trusted_proxy_restart_required"] = !requestmeta.TrustedProxiesOverridden() && storedProxies != requestmeta.GetStoredTrustedProxies()
 	cst["legacy_remote_compat"] = flags.LegacyRemoteEnabled()
 	configuredTheme, _ := cst[config.ThemeKey].(string)
 	cst[config.ThemeKey] = publicweb.EffectiveThemeID(configuredTheme)
@@ -297,17 +297,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 			}
 			presentNetwork = append(presentNetwork, struct{ key, val string }{key: key, val: trimmed})
-		}
-	}
-	if len(presentNetwork) > 0 {
-		for _, item := range presentNetwork {
-			if _, rpcErr := saveNetworkSetting(ctx, item.key, item.val); rpcErr != nil {
-				return nil, rpcErr
-			}
-			delete(cfg, item.key)
-		}
-		if len(cfg) == 0 {
-			return nil, nil
+			delete(cfg, key)
 		}
 	}
 	if _, found := cfg[config.RetiredAdminKey]; found {
@@ -456,6 +446,14 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		cancel()
 	}
 
+	for _, item := range presentNetwork {
+		if _, rpcErr := saveNetworkSetting(ctx, item.key, item.val); rpcErr != nil {
+			return nil, rpcErr
+		}
+	}
+	if len(cfg) == 0 {
+		return nil, nil
+	}
 	if err := messageSender.SaveSettings(cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to update settings: "+err.Error(), nil)
 	}

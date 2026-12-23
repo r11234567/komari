@@ -1,6 +1,7 @@
 package filemanager
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1268,5 +1269,5 @@ func isUnsupportedAgentFileOperation(err error) bool {
 
 func auditFileTransfer(c *gin.Context, action, clientUUID, path string) {
 	actor := c.GetString("uuid")
-	auditlog.Log(c.ClientIP(), actor, fmt.Sprintf("file %s: %s:%s", action, clientUUID, path), "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actor, fmt.Sprintf("file %s: %s:%s", action, clientUUID, path), "info")
 }

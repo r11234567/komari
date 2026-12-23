@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -367,7 +368,7 @@ func InstallPluginFromMarket(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "Plugin manifest does not match the market catalog")
 		return
 	}
-	auditPluginInstall(c.ClientIP(), api.GetPrincipal(c).UserUUID, installed)
+	auditPluginInstall(requestmeta.ClientIP(c.Request), api.GetPrincipal(c).UserUUID, installed)
 	api.RespondSuccessMessage(c, pluginInstallMessage(installed), installed)
 }
 

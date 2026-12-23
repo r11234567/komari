@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -45,7 +46,7 @@ func IdentityMiddleware() gin.HandlerFunc {
 		case rpc.PrincipalUser:
 			if session, err := c.Cookie(security.SessionCookieName); err == nil && session != "" {
 				c.Set("session", session)
-				accounts.UpdateLatest(session, c.Request.UserAgent(), c.ClientIP())
+				accounts.UpdateLatest(session, c.Request.UserAgent(), requestmeta.ClientIP(c.Request))
 			}
 			c.Set("uuid", p.UserUUID)
 		case rpc.PrincipalAgent:

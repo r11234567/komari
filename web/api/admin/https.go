@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -70,7 +71,7 @@ func UpdateHTTPSSettings(c *gin.Context) {
 		c.Header("Connection", "close")
 	}
 	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), fmt.Sprint(uuid), "updated built-in HTTPS settings", "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), fmt.Sprint(uuid), "updated built-in HTTPS settings", "warn")
 	api.RespondSuccess(c, gin.H{
 		"settings":     normalized,
 		"status":       httpsserver.Default.Status(),
@@ -89,7 +90,7 @@ func ReloadHTTPSCertificate(c *gin.Context) {
 		return
 	}
 	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), fmt.Sprint(uuid), "reloaded built-in HTTPS certificate", "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), fmt.Sprint(uuid), "reloaded built-in HTTPS certificate", "info")
 	api.RespondSuccess(c, gin.H{"status": httpsserver.Default.Status()})
 }
 

@@ -1,6 +1,7 @@
 package jsonrpc
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"context"
 	"encoding/json"
 	"errors"
@@ -158,7 +159,7 @@ func RecordVisitorEventHTTP(c *gin.Context) {
 	}
 	meta := &rpc.ContextMeta{
 		Principal: rpc.NewAnonymousPrincipal(),
-		RemoteIP:  c.ClientIP(),
+		RemoteIP:  requestmeta.ClientIP(c.Request),
 		UserAgent: c.GetHeader("User-Agent"),
 	}
 	ctx := rpc.NewContextWithMeta(c.Request.Context(), meta)

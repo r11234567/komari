@@ -1,6 +1,7 @@
 package public
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"math"
 	"net/http"
 	"time"
@@ -67,7 +68,7 @@ func RequestBindTicket(c *gin.Context) {
 		return
 	}
 
-	auditlog.Log(c.ClientIP(), uuid, "issued reusable 2-minute bind ticket", "bind_ticket")
+	auditlog.Log(requestmeta.ClientIP(c.Request), uuid, "issued reusable 2-minute bind ticket", "bind_ticket")
 
 	security.SetStrictSensitiveCookie(c, security.BindTicketCookieName, ticket, int(ticketDuration.Seconds()))
 	api.RespondSuccess(c, gin.H{

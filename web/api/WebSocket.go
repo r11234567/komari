@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"errors"
 	"fmt"
 	"net/http"
@@ -89,7 +90,7 @@ func UpgradeSafeConn(c *gin.Context, options ...WebSocketUpgradeOption) (*connec
 	info := &connection.ConnInfo{
 		ID:        sc.ID,
 		Path:      c.Request.URL.Path,
-		RemoteIP:  c.ClientIP(),
+		RemoteIP:  requestmeta.ClientIP(c.Request),
 		UserAgent: c.Request.UserAgent(),
 	}
 	if clientUUID, ok := c.Get("client_uuid"); ok {

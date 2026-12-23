@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net"
 	"net/http"
 	"strings"
@@ -27,7 +28,7 @@ func routeRequestContext(c *gin.Context) map[string]any {
 	}
 	ctx := map[string]any{
 		"principal":  p,
-		"remote_ip":  c.ClientIP(),
+		"remote_ip":  requestmeta.ClientIP(c.Request),
 		"user_agent": c.GetHeader("User-Agent"),
 	}
 	if role, ok := c.Get("role"); ok {

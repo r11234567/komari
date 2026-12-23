@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"bytes"
 	_ "embed"
 	"html"
@@ -52,7 +53,7 @@ func UploadPlugin(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	auditPluginInstall(c.ClientIP(), api.GetPrincipal(c).UserUUID, info)
+	auditPluginInstall(requestmeta.ClientIP(c.Request), api.GetPrincipal(c).UserUUID, info)
 	api.RespondSuccessMessage(c, pluginInstallMessage(info), info)
 }
 

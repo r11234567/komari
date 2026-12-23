@@ -322,7 +322,7 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 		return &rpc.ContextMeta{
 			Principal:      anon,
 			Permission:     anon.PrimaryRole(),
-			RemoteIP:       c.ClientIP(),
+			RemoteIP:       requestmeta.ClientIP(c.Request),
 			UserAgent:      c.GetHeader("User-Agent"),
 			TempShareValid: hasTempShareAccess(c),
 		}
@@ -336,7 +336,7 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	meta := &rpc.ContextMeta{
 		Principal:  p,
 		Permission: p.PrimaryRole(), // 兼容现有 handler 与 Dispatch
-		RemoteIP:   c.ClientIP(),
+		RemoteIP:   requestmeta.ClientIP(c.Request),
 		UserAgent:  c.GetHeader("User-Agent"),
 	}
 
