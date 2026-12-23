@@ -27,7 +27,7 @@ WORKDIR /app
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN apk add --no-cache bubblewrap ca-certificates tzdata && \
+RUN apk add --no-cache bubblewrap ca-certificates su-exec tzdata && \
     addgroup -g 1000 komari && \
     adduser -u 1000 -D -H -h /app -s /sbin/nologin -G komari komari && \
     mkdir -p /app/data && \
@@ -35,6 +35,7 @@ RUN apk add --no-cache bubblewrap ca-certificates tzdata && \
     chown -R komari:komari /app
 
 COPY --from=downloader --chmod=755 /out/cloudflared /usr/local/bin/cloudflared
+COPY --chmod=755 deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 --chown=komari:komari komari-${TARGETOS}-${TARGETARCH} /app/komari
 
 RUN /usr/bin/bwrap --version && \
@@ -50,6 +51,5 @@ EXPOSE 25774 35938
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD sh -c 'port="${KOMARI_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${port:-25774}/ping" >/dev/null || exit 1'
 
-USER 1000:1000
-
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/app/komari", "server"]
