@@ -105,16 +105,16 @@ var runtimeProfileNames = []string{
 // on http.DefaultServeMux as a package side effect.
 func isPprofEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("KOMARI_PPROF_ENABLED"))) {
-	case "true", "1":
-		return true
-	default:
+	case "false", "0":
 		return false
+	default:
+		return true
 	}
 }
 
 func requirePprofEnabled(c *gin.Context) {
 	if !isPprofEnabled() {
-		api.RespondError(c, http.StatusForbidden, "pprof profiling is disabled; set KOMARI_PPROF_ENABLED=true to enable")
+		api.RespondError(c, http.StatusForbidden, "pprof profiling is disabled by KOMARI_PPROF_ENABLED")
 		c.Abort()
 		return
 	}
