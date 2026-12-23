@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -427,6 +428,54 @@ func receipt(tx *gorm.DB, id, key string, payload proto.Message) (bool, error) {
 		return false, err
 	}
 	return false, tx.Create(&models.ClientPrivilegedReceipt{Client: id, ReceiptID: key, PayloadHash: hash, CreatedAt: time.Now().UTC()}).Error
+}
+
+// ErrPanelTwoFactorRequired is returned when a direct-apply revision widens
+// remote-control or execution capabilities without a fresh panel 2FA proof.
+var ErrPanelTwoFactorRequired = errors.New("panel 2FA verification is required for this privileged configuration change")
+
+func requiresPanelTwoFactor(db *gorm.DB, state models.ClientPrivilegedState, row models.ClientPrivilegedRevision, actions []int32) (bool, error) {
+	if len(actions) > 0 {
+		return false, nil
+	}
+	settings := decodeSettings(row.Config)
+	var previous Settings
+	if state.AppliedRevision != 0 {
+		var applied models.ClientPrivilegedRevision
+		if err := db.First(&applied, "client = ? AND revision = ?", row.Client, state.AppliedRevision).Error; err != nil {
+			return false, err
+		}
+		previous = decodeSettings(applied.Config)
+	}
+	return (settings.RemoteControlEnabled && !previous.RemoteControlEnabled) ||
+		(settings.WebSSHEnabled && !previous.WebSSHEnabled) ||
+		(settings.ExecutionEnabled && !previous.ExecutionEnabled) ||
+		(settings.RootExecutionAllowed && !previous.RootExecutionAllowed), nil
+}
+
+// RequiresPanelTwoFactorWithDB reports whether confirming revision requires a
+// fresh panel 2FA proof. Changes gated by host PAM, low-risk monitoring toggles,
+// and privilege reductions return false.
+func RequiresPanelTwoFactorWithDB(db *gorm.DB, clientUUID string, revision uint64, qgaAuthorized bool) (bool, error) {
+	var state models.ClientPrivilegedState
+	if err := db.First(&state, "client = ?", clientUUID).Error; err != nil {
+		return false, err
+	}
+	var row models.ClientPrivilegedRevision
+	if err := db.Where("client = ? AND revision = ?", clientUUID, revision).First(&row).Error; err != nil {
+		return false, fmt.Errorf("privileged revision %d was not found for this machine", revision)
+	}
+	if state.DesiredRevision != revision || row.SupersededAt != nil {
+		return false, errors.New("revision has been superseded")
+	}
+	if row.ProtocolVersion != 2 || state.ProtocolVersion != 2 || state.ServiceID == "" {
+		return false, errors.New("agent must negotiate privileged_delivery_v2 before approval")
+	}
+	actions, err := requiredActions(db, state, row, qgaAuthorized)
+	if err != nil {
+		return false, err
+	}
+	return requiresPanelTwoFactor(db, state, row, actions)
 }
 
 func validateCurrent(state models.ClientPrivilegedState, row models.ClientPrivilegedRevision) error {

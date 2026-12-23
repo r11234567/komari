@@ -5,7 +5,11 @@ import (
 	"connectrpc.com/connect"
 	"context"
 	"crypto/ed25519"
+	"fmt"
+	"github.com/komari-monitor/komari/internal/credentialaction"
+	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
 	configv1connect "github.com/r11234567/komari-proto/gen/go/komari/config/v1/configv1connect"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	"net/http"
@@ -349,5 +353,141 @@ func TestPrivilegedV2ConfirmationRetryReadsExistingApproval(t *testing.T) {
 	}
 	if response.Msg.Revision.ApprovalGeneration != approved.ApprovalGeneration || !response.Msg.Revision.Authorization.ExpiresAt.AsTime().Equal(*approved.NonceExpires) {
 		t.Fatal("retry renewed approval")
+	}
+}
+
+func TestConfirmPrivilegedDeliveryRiskBasedTwoFactor(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	ctx, user, _ := actionFixture(t)
+	svc := &privilegedDeliveryService{}
+
+	// 1. Identity switch requiring host PAM skips panel 2FA.
+	pamID, _, err := clients.CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := privilegeddelivery.Negotiate(db, pamID, "pam.service", "boot", 2, []int32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	pamRev, err := privilegeddelivery.Save(pamID, privilegeddelivery.Settings{RequiredPrivilegeMode: 1}, 0, "switch to root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pamResp, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: pamID, Revision: pamRev.Revision}))
+	if err != nil {
+		t.Fatalf("PAM-gated confirmation unexpectedly required 2FA: %v", err)
+	}
+	if pamResp.Msg.Revision.State != configv1.PrivilegedDeliveryState_PRIVILEGED_DELIVERY_STATE_NEEDS_MANUAL_AUTHORIZATION {
+		t.Fatalf("PAM revision state = %v, want NEEDS_MANUAL_AUTHORIZATION", pamResp.Msg.Revision.State)
+	}
+
+	// 2. Low-risk direct apply (GPU only) skips panel 2FA.
+	gpuID, _, err := clients.CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := privilegeddelivery.Negotiate(db, gpuID, "gpu.service", "boot", 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	gpuRev, err := privilegeddelivery.Save(gpuID, privilegeddelivery.Settings{RequiredPrivilegeMode: 2, EnableGPU: true}, 0, "enable gpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpuResp, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: gpuID, Revision: gpuRev.Revision}))
+	if err != nil {
+		t.Fatalf("GPU-only confirmation unexpectedly required 2FA: %v", err)
+	}
+	if gpuResp.Msg.Revision.State != configv1.PrivilegedDeliveryState_PRIVILEGED_DELIVERY_STATE_AWAITING_AGENT {
+		t.Fatalf("GPU revision state = %v, want AWAITING_AGENT", gpuResp.Msg.Revision.State)
+	}
+
+	// 3. Direct-apply risk widening (remote control + WebSSH) requires panel 2FA on both root and non-root.
+	for _, mode := range []int32{1, 2} {
+		id, _, err := clients.CreateClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := privilegeddelivery.Negotiate(db, id, fmt.Sprintf("widen-%d.service", mode), "boot", mode, nil); err != nil {
+			t.Fatal(err)
+		}
+		rev, err := privilegeddelivery.Save(id, privilegeddelivery.Settings{
+			RequiredPrivilegeMode: mode,
+			RemoteControlEnabled:  true,
+			WebSSHEnabled:         true,
+		}, 0, "enable webssh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := privilegeddelivery.ConfirmWithPolicy(db, id, rev.Revision, user, false, false); err != privilegeddelivery.ErrPanelTwoFactorRequired {
+			t.Fatalf("mode %d ConfirmWithPolicy without 2FA err = %v, want ErrPanelTwoFactorRequired", mode, err)
+		}
+		if _, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: id, Revision: rev.Revision})); err == nil {
+			t.Fatalf("mode %d direct-apply widening unexpectedly succeeded without 2FA", mode)
+		}
+		token := actionAuthorization(t, ctx, credential.SensitiveOperation, credentialaction.ScopedResource("privileged:confirm", id, fmt.Sprint(rev.Revision)))
+		resp, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{
+			AgentId:   id,
+			Revision:  rev.Revision,
+			TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: token},
+		}))
+		if err != nil {
+			t.Fatalf("mode %d direct-apply widening with valid 2FA failed: %v", mode, err)
+		}
+		if resp.Msg.Revision.State != configv1.PrivilegedDeliveryState_PRIVILEGED_DELIVERY_STATE_AWAITING_AGENT {
+			t.Fatalf("mode %d widened state = %v, want AWAITING_AGENT", mode, resp.Msg.Revision.State)
+		}
+	}
+
+	// 4. Direct-apply privilege reduction skips panel 2FA.
+	shrinkID, _, err := clients.CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := privilegeddelivery.Negotiate(db, shrinkID, "shrink.service", "boot", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	baseRev, err := privilegeddelivery.Save(shrinkID, privilegeddelivery.Settings{
+		RequiredPrivilegeMode: 1,
+		RemoteControlEnabled:  true,
+		WebSSHEnabled:         true,
+	}, 0, "baseline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmedBase, err := privilegeddelivery.ConfirmWithPolicy(db, shrinkID, baseRev.Revision, user, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := &hostv1.DaemonObservation{
+		Revision:           confirmedBase.Revision,
+		ConfigHash:         confirmedBase.ConfigHash,
+		ApprovalGeneration: confirmedBase.ApprovalGeneration,
+		ServiceId:          "shrink.service",
+		StartupId:          "boot",
+		PrivilegeMode:      reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_ROOT,
+		ObservedAt:         timestamppb.Now(),
+		EffectiveCapabilities: &reportv1.AgentCapabilities{
+			PrivilegeMode: reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_ROOT,
+			RemoteControl: &reportv1.CapabilityState{Available: true},
+			Webssh:        &reportv1.CapabilityState{Available: true},
+		},
+	}
+	if _, err := privilegeddelivery.Observe(db, shrinkID, "shrink-applied", obs); err != nil {
+		t.Fatal(err)
+	}
+	shrinkRev, err := privilegeddelivery.Save(shrinkID, privilegeddelivery.Settings{
+		RequiredPrivilegeMode: 1,
+		RemoteControlEnabled:  true,
+		WebSSHEnabled:         false,
+	}, baseRev.Revision, "disable webssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shrinkResp, err := svc.ConfirmPrivilegedDelivery(ctx, connect.NewRequest(&configv1.ConfirmPrivilegedDeliveryRequest{AgentId: shrinkID, Revision: shrinkRev.Revision}))
+	if err != nil {
+		t.Fatalf("privilege reduction unexpectedly required 2FA: %v", err)
+	}
+	if shrinkResp.Msg.Revision.State != configv1.PrivilegedDeliveryState_PRIVILEGED_DELIVERY_STATE_AWAITING_AGENT {
+		t.Fatalf("shrink state = %v, want AWAITING_AGENT", shrinkResp.Msg.Revision.State)
 	}
 }
