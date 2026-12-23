@@ -127,6 +127,7 @@ func registerPanelAuthAndSystemRoutes(r *gin.Engine) {
 	r.POST("/api/public/bind/ticket", public_api.RequestBindTicket)
 	r.GET("/api/public/bind/ticket", public_api.RequestBindTicket)
 	r.GET("/api/agent-upgrade/intent", admin.GetAgentUpgradeIntent)
+	r.POST("/api/agent-upgrade/status", admin.ReportAgentUpgradeStatus)
 	r.POST("/api/logout", public_api.Logout)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)

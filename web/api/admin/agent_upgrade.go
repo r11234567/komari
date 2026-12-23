@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"encoding/json"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -24,10 +26,13 @@ func ListAgentUpgrades(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	latest, checkedAt := agentupgrade.LatestAgentRelease(c.Request.Context())
+	latest, source, fallback, checkedAt := agentupgrade.LatestReleaseInfo(c.Request.Context(), versions)
 	resp := gin.H{
-		"intents":        intents,
-		"latest_version": latest,
+		"intents":          intents,
+		"statuses":         agentupgrade.ListStatuses(),
+		"latest_version":   latest,
+		"latest_source":    source,
+		"fallback_version": fallback,
 	}
 	if !checkedAt.IsZero() {
 		resp["latest_checked_at"] = checkedAt.Format(time.RFC3339)
@@ -85,4 +90,24 @@ func GetAgentUpgradeIntent(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, intent)
+}
+
+// ReportAgentUpgradeStatus accepts signed progress and failure reports from komari-host.
+func ReportAgentUpgradeStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, (4<<10)+1))
+	if err != nil || len(body) > 4<<10 {
+		api.RespondError(c, http.StatusBadRequest, "invalid upgrade status payload")
+		return
+	}
+	var report agentupgrade.UpgradeStatusReport
+	if err := json.Unmarshal(body, &report); err != nil {
+		api.RespondError(c, http.StatusBadRequest, "invalid upgrade status JSON")
+		return
+	}
+	if err := agentupgrade.RecordStatus(report); err != nil {
+		api.RespondError(c, http.StatusUnauthorized, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
