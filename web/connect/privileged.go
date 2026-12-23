@@ -264,14 +264,32 @@ func (s *privilegedDeliveryService) ConfirmPrivilegedDelivery(ctx context.Contex
 			return connect.NewResponse(&configv1.ConfirmPrivilegedDeliveryResponse{Revision: privilegedRevisionToProto(*current)}), nil
 		}
 	}
-	// Confirming is what authorizes a privilege change on a host, so it always
-	// costs a fresh second factor regardless of what the change contains.
-	if err := verifyConnectCredential(ctx, req.Msg.GetTwoFactor(), "privileged:confirm", req.Msg.GetAgentId(), fmt.Sprint(req.Msg.GetRevision())); err != nil {
-		return nil, err
-	}
-	revision, err := privilegeddelivery.ConfirmWithQGAConsent(dbcore.GetDBInstance(), req.Msg.GetAgentId(), req.Msg.GetRevision(), meta.Principal.UserUUID, agent.GetConnectCapabilities(req.Msg.GetAgentId()).GetQgaAuditAuthorized())
+	qgaAuthorized := agent.GetConnectCapabilities(req.Msg.GetAgentId()).GetQgaAuditAuthorized()
+	needs2FA, err := privilegeddelivery.RequiresPanelTwoFactorWithDB(dbcore.GetDBInstance(), req.Msg.GetAgentId(), req.Msg.GetRevision(), qgaAuthorized)
 	if err != nil {
 		failure := connect.NewError(connect.CodeFailedPrecondition, err)
+		if snap, e := privilegeddelivery.GetState(req.Msg.GetAgentId()); e == nil && snap.Desired != nil {
+			if detail, e := connect.NewErrorDetail(&configv1.ConfirmPrivilegedDeliveryResponse{Revision: privilegedRevisionToProto(*snap.Desired)}); e == nil {
+				failure.AddDetail(detail)
+			}
+		}
+		return nil, failure
+	}
+	if needs2FA {
+		// Direct-apply risk widening requires a fresh second factor.
+		// Changes gated by host PAM, low-risk monitoring toggles, and
+		// privilege reductions do not require panel 2FA.
+		if err := verifyConnectCredential(ctx, req.Msg.GetTwoFactor(), "privileged:confirm", req.Msg.GetAgentId(), fmt.Sprint(req.Msg.GetRevision())); err != nil {
+			return nil, err
+		}
+	}
+	revision, err := privilegeddelivery.ConfirmWithPolicy(dbcore.GetDBInstance(), req.Msg.GetAgentId(), req.Msg.GetRevision(), meta.Principal.UserUUID, qgaAuthorized, needs2FA)
+	if err != nil {
+		code := connect.CodeFailedPrecondition
+		if errors.Is(err, privilegeddelivery.ErrPanelTwoFactorRequired) {
+			code = connect.CodePermissionDenied
+		}
+		failure := connect.NewError(code, err)
 		if snap, e := privilegeddelivery.GetState(req.Msg.GetAgentId()); e == nil && snap.Desired != nil {
 			if detail, e := connect.NewErrorDetail(&configv1.ConfirmPrivilegedDeliveryResponse{Revision: privilegedRevisionToProto(*snap.Desired)}); e == nil {
 				failure.AddDetail(detail)

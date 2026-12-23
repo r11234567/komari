@@ -229,6 +229,10 @@ func ConfirmWithDB(db *gorm.DB, clientUUID string, revision uint64, userUUID str
 }
 
 func ConfirmWithQGAConsent(db *gorm.DB, clientUUID string, revision uint64, userUUID string, qgaAuthorized bool) (Revision, error) {
+	return ConfirmWithPolicy(db, clientUUID, revision, userUUID, qgaAuthorized, true)
+}
+
+func ConfirmWithPolicy(db *gorm.DB, clientUUID string, revision uint64, userUUID string, qgaAuthorized bool, panelTwoFactorVerified bool) (Revision, error) {
 	defer Notify(clientUUID) // after the transaction commits or rolls back
 	var result Revision
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -277,6 +281,13 @@ func ConfirmWithQGAConsent(db *gorm.DB, clientUUID string, revision uint64, user
 		}
 		if !supportsActions(state, actions) {
 			return errors.New("host does not support a required administrative action")
+		}
+		needs2FA, err := requiresPanelTwoFactor(tx, state, row, actions)
+		if err != nil {
+			return err
+		}
+		if needs2FA && !panelTwoFactorVerified {
+			return ErrPanelTwoFactorRequired
 		}
 		if err := approveRevision(tx, &state, &row, userUUID, actions, now); err != nil {
 			return err
