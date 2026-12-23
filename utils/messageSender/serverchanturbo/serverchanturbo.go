@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/utils/messageSender/factory"
+	"github.com/komari-monitor/komari/utils/messageSender/outboundhttp"
 )
 
 // ServerChanTurboSender 为 Server酱 Turbo 推送实现
@@ -65,7 +65,10 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 		return fmt.Errorf("serverchanturbo: 组装 JSON 失败: %v", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client, err := outboundhttp.NewWebhookClient(30 * time.Second)
+	if err != nil {
+		return fmt.Errorf("serverchanturbo: 初始化 HTTP 客户端失败: %v", err)
+	}
 	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("serverchanturbo: 创建请求失败: %v", err)
@@ -80,8 +83,14 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
+		b, readErr := outboundhttp.ReadNotificationResponse(resp.Body)
+		if readErr != nil {
+			return fmt.Errorf("serverchanturbo: 接口返回非 2xx 状态码: %d (%v)", resp.StatusCode, readErr)
+		}
 		msg := strings.TrimSpace(string(b))
+		if len(msg) > 1024 {
+			msg = msg[:1024] + "..."
+		}
 		if msg == "" {
 			return fmt.Errorf("serverchanturbo: 接口返回非 2xx 状态码: %d", resp.StatusCode)
 		}

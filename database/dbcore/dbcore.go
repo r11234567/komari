@@ -271,7 +271,15 @@ func doInitialize() error {
 		//     的锁升级在并发写入下产生死锁式的立即 SQLITE_BUSY。
 		//   - _journal_mode=WAL / _synchronous=NORMAL：与下方 PRAGMA 保持一致，
 		//     在 DSN 层为所有连接预设。
-		dsn := buildSQLiteDSN(resolveDatabaseFile())
+		dbFile := resolveDatabaseFile()
+		if !strings.HasPrefix(dbFile, ":") && !strings.HasPrefix(strings.ToLower(dbFile), "file:") {
+			if dbDir := filepath.Dir(dbFile); dbDir != "" && dbDir != "." {
+				if mkErr := os.MkdirAll(dbDir, 0o700); mkErr != nil {
+					return fmt.Errorf("failed to create SQLite database directory: %w", mkErr)
+				}
+			}
+		}
+		dsn := buildSQLiteDSN(dbFile)
 		if errors.Is(statErr, os.ErrNotExist) || statErr == nil && info.Size() == 0 {
 			dsn += "&_auto_vacuum=incremental"
 		}

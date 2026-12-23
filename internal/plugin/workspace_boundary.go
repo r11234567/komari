@@ -110,15 +110,40 @@ func isReservedSessionCookieName(name string) bool {
 }
 
 func isRestrictedHookMutationHeader(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "authorization", "cookie", "host", "origin", "referer",
-		"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
-		"forwarded", "x-real-ip",
-		"x-komari-credential-authorization", "x-komari-step-up", "dpop":
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "host", "origin", "referer",
+		"forwarded", "x-real-ip", "dpop", "x-bind-ticket", "x-install-token":
 		return true
-	default:
-		return false
 	}
+	for _, prefix := range []string{
+		"cf-", "sec-fetch-", "x-forwarded-", "x-original-",
+		"x-2fa-", "x-two-factor-", "x-otp", "x-csrf-", "x-xsrf-", "x-komari-",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return isSensitivePluginHeader(lower, nil, false)
+}
+
+func isImmutableResponseSecurityHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "content-security-policy", "content-security-policy-report-only",
+		"x-frame-options", "x-content-type-options",
+		"strict-transport-security", "referrer-policy",
+		"cross-origin-resource-policy", "cross-origin-opener-policy",
+		"cross-origin-embedder-policy", "access-control-expose-headers",
+		"access-control-max-age":
+		return true
+	}
+	return strings.HasPrefix(lower, "access-control-allow-")
+}
+
+func isPublicPluginPagePath(p string) bool {
+	normalized := normalizeBoundaryPath(p)
+	return normalized == "/api/plugin" || strings.HasPrefix(normalized, "/api/plugin/")
 }
 
 // stripReservedSetCookies prevents plugin response hooks from issuing or

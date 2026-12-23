@@ -191,7 +191,10 @@ func (m *Manager) wrapHandler(next http.Handler) http.Handler {
 			return
 		}
 		reqHooks := filterAllowedHooks(filterHooks(m.hooksOf(hookRequest), r), r.URL.Path)
-		respHooks := filterAllowedHooks(filterHooks(m.hooksOf(hookResponse), r), r.URL.Path)
+		var respHooks []*hookEntry
+		if !isPublicPluginPagePath(r.URL.Path) {
+			respHooks = filterAllowedHooks(filterHooks(m.hooksOf(hookResponse), r), r.URL.Path)
+		}
 		if len(reqHooks) == 0 && len(respHooks) == 0 {
 			next.ServeHTTP(w, r)
 			return
@@ -294,6 +297,17 @@ func (m *Manager) runResponseHook(r *http.Request, bw *bufferedResponseWriter, h
 		status = *changes.Status
 	}
 	if changes.Headers != nil {
+		origHeaders := headers.Clone()
+		for name := range changes.Headers {
+			if isImmutableResponseSecurityHeader(name) {
+				delete(changes.Headers, name)
+			}
+		}
+		for name, values := range origHeaders {
+			if isImmutableResponseSecurityHeader(name) {
+				changes.Headers[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+			}
+		}
 		headers = changes.Headers
 	}
 	if changes.Body != nil {

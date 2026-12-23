@@ -108,7 +108,7 @@ func CallFromGin(c *gin.Context, method string, params any) *rpc.JsonRpcResponse
 //
 // 2FA code 按"每请求"提取:优先取自本条 RPC 请求的 params(2fa_code/two_factor_code/otp),
 // 这对 WebSocket 长连接尤其重要——每条敏感消息携带新鲜的 TOTP 码,避免连接级握手码过期或被复用;
-// 缺失时回退到 X-2FA-Code / X-Two-Factor-Code 请求头与 query(REST/直连场景)。
+// 缺失时回退到 X-2FA-Code / X-Two-Factor-Code 请求头(REST/直连场景)。
 //
 // 若请求已被 RequireSensitive2FA 中间件校验过(sensitive_2fa_verified),则跳过,避免重复校验。
 func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) *rpc.JsonRpcResponse {
@@ -142,7 +142,7 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		}
 		code := extractRequestTwoFACode(req)
 		if code == "" && c != nil {
-			code = headerOrQueryTwoFACode(c)
+			code = headerTwoFACode(c)
 		}
 		if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
 			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
@@ -162,18 +162,13 @@ func extractRequestTwoFACode(req *rpc.JsonRpcRequest) string {
 	return ""
 }
 
-// headerOrQueryTwoFACode 从请求头 / query 兜底提取 2FA code(不读取 body,避免消费请求体)。
-func headerOrQueryTwoFACode(c *gin.Context) string {
+// headerTwoFACode 从请求头兜底提取 2FA code(不读取 query 或 body,避免码进入 URL/日志或消费请求体)。
+func headerTwoFACode(c *gin.Context) string {
 	if code := c.GetHeader("X-2FA-Code"); code != "" {
 		return code
 	}
 	if code := c.GetHeader("X-Two-Factor-Code"); code != "" {
 		return code
-	}
-	for _, key := range []string{"2fa_code", "two_factor_code", "otp"} {
-		if code := c.Query(key); code != "" {
-			return code
-		}
 	}
 	return ""
 }

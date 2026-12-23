@@ -39,9 +39,11 @@ func UpdateUser(c *gin.Context) {
 		api.RespondError(c, 400, "Username must be at least 3 characters long")
 		return
 	}
-	if req.Password != nil && len(*req.Password) < 6 {
-		api.RespondError(c, 400, "Password must be at least 6 characters long")
-		return
+	if req.Password != nil {
+		if err := accounts.ValidatePasswordStrength(*req.Password); err != nil {
+			api.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	callerUUID, _ := c.Get("uuid")
 	actorUUID, _ := callerUUID.(string)
@@ -75,6 +77,22 @@ func UpdateMmdbGeoIP(c *gin.Context) {
 	api.RespondSuccess(c, nil)
 }
 
+func isAllowedFaviconData(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	if len(data) >= 4 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && data[3] == 0x00 {
+		return true
+	}
+	detected := http.DetectContentType(data)
+	switch detected {
+	case "image/x-icon", "image/vnd.microsoft.icon", "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	default:
+		return false
+	}
+}
+
 func UploadFavicon(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 5<<20) // 5MB
 	data, err := io.ReadAll(c.Request.Body)
@@ -84,6 +102,10 @@ func UploadFavicon(c *gin.Context) {
 		} else {
 			api.RespondError(c, http.StatusBadRequest, err.Error())
 		}
+		return
+	}
+	if !isAllowedFaviconData(data) {
+		api.RespondError(c, http.StatusBadRequest, "Invalid favicon image format")
 		return
 	}
 	if err := os.WriteFile(datadir.Resolve("./data/favicon.ico"), data, 0644); err != nil {

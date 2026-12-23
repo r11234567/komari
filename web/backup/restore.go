@@ -88,11 +88,12 @@ func (l *RestoreLock) SaveUploadedBackup(file io.Reader, filename string) error 
 	if !strings.HasSuffix(strings.ToLower(filename), ".zip") {
 		return fmt.Errorf("uploaded file must be a ZIP archive")
 	}
-	if err := os.MkdirAll("./data", 0o755); err != nil {
+	dataDir := datadir.Resolve("./data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
 	}
 
-	tempFile, err := os.CreateTemp("./data", ".backup-upload-*.zip")
+	tempFile, err := os.CreateTemp(dataDir, ".backup-upload-*.zip")
 	if err != nil {
 		return fmt.Errorf("create temporary backup: %w", err)
 	}
@@ -118,7 +119,7 @@ func (l *RestoreLock) SaveUploadedBackup(file io.Reader, filename string) error 
 		return err
 	}
 
-	finalPath := filepath.Join(".", "data", "backup.zip")
+	finalPath := filepath.Join(dataDir, "backup.zip")
 	if err := datadir.Rename(tempPath, finalPath); err != nil {
 		return fmt.Errorf("publish uploaded backup: %w", err)
 	}

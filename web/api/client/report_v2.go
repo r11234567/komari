@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
 	"net/http"
@@ -21,15 +22,25 @@ import (
 	"github.com/komari-monitor/komari/web/connection"
 )
 
-func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
+const maxV2RPCBodyBytes = 1 << 20
+
+func readMaybeCompressedBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, maxV2RPCBodyBytes)
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
 		zr, err := gzip.NewReader(r.Body)
 		if err != nil {
 			return nil, err
 		}
 		defer zr.Close()
-		return io.ReadAll(zr)
+		data, err := io.ReadAll(io.LimitReader(zr, maxV2RPCBodyBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxV2RPCBodyBytes {
+			return nil, fmt.Errorf("decompressed body exceeds %d byte limit", maxV2RPCBodyBytes)
+		}
+		return data, nil
 	}
 	return io.ReadAll(r.Body)
 }
@@ -131,7 +142,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait bool) v2.Response {
 }
 
 func UploadV2RPC(c *gin.Context) {
-	bytesBody, err := readMaybeCompressedBody(c.Request)
+	bytesBody, err := readMaybeCompressedBody(c.Writer, c.Request)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
