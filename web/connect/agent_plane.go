@@ -228,11 +228,8 @@ func AgentPlane(handler http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		transferID, transfer := strings.CutPrefix(r.URL.Path, "/api/clients/transfer/")
-		isTransfer := transfer && transferID != "" && !strings.Contains(transferID, "/") &&
-			(r.Method == http.MethodGet || r.Method == http.MethodPost)
 		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.CurveID != tls.X25519MLKEM768 ||
-			r.TLS.NegotiatedProtocol != "h2" || r.TLS.DidResume || (!isTransfer && r.URL.Path != "/ping" && !agentProcedure(r.URL.Path, policies)) {
+			r.TLS.NegotiatedProtocol != "h2" || r.TLS.DidResume || !agentRequest(r, policies) {
 			http.NotFound(w, r)
 			return
 		}
