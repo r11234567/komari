@@ -171,6 +171,30 @@ func TestCompletedInstallationRoutesCannotRunAgain(t *testing.T) {
 	}
 }
 
+func TestInstallDefaultsToNoTokenWhenEnvUnset(t *testing.T) {
+	t.Setenv(TokenEnvKey, "")
+	r, db, controller := setupInstallRouter(t)
+	if controller.Token() != "" {
+		t.Fatalf("token = %q, want empty when %s is unset", controller.Token(), TokenEnvKey)
+	}
+	statusResp := httptest.NewRecorder()
+	r.ServeHTTP(statusResp, httptest.NewRequest(http.MethodGet, APIPath+"/status", nil))
+	if statusResp.Code != http.StatusOK || !strings.Contains(statusResp.Body.String(), `"token_required":false`) {
+		t.Fatalf("status response = %d %s, want 200 with token_required:false", statusResp.Code, statusResp.Body.String())
+	}
+	metricDSN := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "metrics.db")) + "?mode=rwc"
+	resp := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
+		Username: "owner", Password: "Correct-horse-battery-staple1", Sitename: "My Komari", MetricDSN: metricDSN,
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("complete without token status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var count int64
+	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("expected 1 admin user, got count=%d err=%v", count, err)
+	}
+}
+
 func TestInstallRequiresValidTokenAndSupportsEnvOverride(t *testing.T) {
 	t.Setenv(TokenEnvKey, "custom-bootstrap-token-123456")
 	r, db, controller := setupInstallRouter(t)

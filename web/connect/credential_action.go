@@ -3,6 +3,7 @@ package connectapi
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/credentialgateway"
@@ -21,7 +22,16 @@ func verifyConnectCredential(ctx context.Context, proof *commonv1.TwoFactorProof
 		}
 		return nil
 	}
-	return verifyConnectTwoFactor(rpc.MetaFromContext(ctx), proof)
+	if strings.TrimSpace(proof.GetCode()) == "" && !credentialaction.IsStrictFreshAction(action) {
+		if _, ok := credentialaction.SudoActive(ctx); ok {
+			return nil
+		}
+	}
+	if err := verifyConnectTwoFactor(rpc.MetaFromContext(ctx), proof); err != nil {
+		return err
+	}
+	credentialaction.GrantSudo(ctx)
+	return nil
 }
 
 // verifyConnectHeaderCredential validates step-up credentials passed via HTTP

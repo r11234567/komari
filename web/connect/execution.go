@@ -160,9 +160,6 @@ func (s *executionService) CancelExecution(ctx context.Context, req *connect.Req
 	if _, err := executionapp.GetOwned(req.Msg.ExecutionId, ownerID); err != nil {
 		return nil, executionError(err)
 	}
-	if err := verifyConnectCredential(ctx, req.Msg.TwoFactor, "execution:cancel", req.Msg.ExecutionId); err != nil {
-		return nil, err
-	}
 	execution, err := executionapp.Cancel(req.Msg.ExecutionId, req.Msg.Reason)
 	if err != nil {
 		return nil, executionError(err)

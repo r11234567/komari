@@ -69,12 +69,14 @@ type Controller struct {
 }
 
 func resolveInstallToken() string {
-	if configured := strings.TrimSpace(os.Getenv(TokenEnvKey)); configured != "" {
-		if len(configured) >= MinTokenLength {
-			return configured
-		}
-		logger.Warnf("install", "%s is shorter than %d characters; ignoring weak token and generating a random one", TokenEnvKey, MinTokenLength)
+	configured := strings.TrimSpace(os.Getenv(TokenEnvKey))
+	if configured == "" {
+		return ""
 	}
+	if len(configured) >= MinTokenLength {
+		return configured
+	}
+	logger.Warnf("install", "%s is shorter than %d characters; ignoring weak token and generating a random one", TokenEnvKey, MinTokenLength)
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		panic(fmt.Sprintf("generate install token: %v", err))
@@ -131,6 +133,10 @@ func (c *Controller) requireActive(ctx *gin.Context) {
 }
 
 func (c *Controller) requireToken(ctx *gin.Context) {
+	if c.token == "" {
+		ctx.Next()
+		return
+	}
 	ip := security.AuthSourceIP(ctx)
 	now := time.Now()
 	c.attemptMu.Lock()
@@ -171,7 +177,7 @@ func (c *Controller) status(ctx *gin.Context) {
 	c.mu.Lock()
 	state := c.state
 	c.mu.Unlock()
-	api.RespondSuccess(ctx, Status{State: state, Required: state != "completed", TokenRequired: true})
+	api.RespondSuccess(ctx, Status{State: state, Required: state != "completed", TokenRequired: c.token != ""})
 }
 
 // restore stages a verified backup before the guide creates any new data.

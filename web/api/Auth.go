@@ -95,6 +95,7 @@ var publicPaths = []string{
 	"/api/version",
 	"/api/recent",
 	"/api/preview/",
+	"/api/agent-upgrade/",
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 }

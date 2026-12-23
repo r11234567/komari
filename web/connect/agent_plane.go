@@ -179,6 +179,9 @@ func agentBootstrapProcedure(path string) bool {
 }
 
 func agentRequest(r *http.Request, policies map[string]procedurePolicy) bool {
+	if r.URL.Path == "/api/agent-upgrade/intent" && r.Method == http.MethodGet {
+		return true
+	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		return false
 	}
@@ -231,7 +234,7 @@ func WithoutAgentPlane(handler http.Handler) http.Handler {
 	policies := newPolicyInterceptor().policies
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !dbenrollment.AllowsLegacyAgentPlane() && (strings.HasPrefix(r.URL.Path, "/api/clients/") ||
-			(agentProcedure(r.URL.Path, policies) && r.URL.Path != enrollment.EnrollmentServiceGetTrustBundleProcedure)) {
+			(agentProcedure(r.URL.Path, policies) && r.URL.Path != enrollment.EnrollmentServiceGetTrustBundleProcedure && r.URL.Path != "/api/agent-upgrade/intent")) {
 			http.NotFound(w, r)
 			return
 		}

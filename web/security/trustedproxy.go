@@ -1,8 +1,20 @@
 package security
 
 import (
+	"sync"
+
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
+)
+
+type boundProxyTarget struct {
+	engine *gin.Engine
+	policy *requestmeta.Policy
+}
+
+var (
+	boundProxyMu      sync.Mutex
+	boundProxyTargets []boundProxyTarget
 )
 
 // TrustedProxyEnv names the environment variable that declares which peers may
@@ -37,10 +49,34 @@ func bindMetadataPolicy(engine *gin.Engine, policy *requestmeta.Policy) error {
 	if err := engine.SetTrustedProxies(policy.ProxyAddresses()); err != nil {
 		return err
 	}
+	boundProxyMu.Lock()
+	boundProxyTargets = append(boundProxyTargets, boundProxyTarget{engine: engine, policy: policy})
+	boundProxyMu.Unlock()
 	engine.Use(func(c *gin.Context) {
 		c.Request = policy.BindRequest(c.Request)
 		c.Next()
 	})
+	return nil
+}
+
+// ReloadTrustedProxies updates every active Gin engine and bound requestmeta
+// Policy in place so reverse-proxy edits take effect without restarting.
+func ReloadTrustedProxies(value string) error {
+	if _, err := requestmeta.TrustedProxies(value); err != nil {
+		return err
+	}
+	requestmeta.StoredTrustedProxies = value
+	boundProxyMu.Lock()
+	targets := append([]boundProxyTarget(nil), boundProxyTargets...)
+	boundProxyMu.Unlock()
+	for _, target := range targets {
+		if err := target.policy.UpdateProxies(value); err != nil {
+			return err
+		}
+		if err := target.engine.SetTrustedProxies(target.policy.ProxyAddresses()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

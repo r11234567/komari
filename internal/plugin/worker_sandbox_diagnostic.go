@@ -43,10 +43,10 @@ func formatWorkerSandboxError(err error, apparmorRestricted bool) error {
 	}
 	diag := ClassifyWorkerSandboxError(err)
 	if diag == "USERNS_APPARMOR_RESTRICTED" || (diag == "USERNS_RESTRICTED" && apparmorRestricted) {
-		return fmt.Errorf("%w (host kernel has kernel.apparmor_restrict_unprivileged_userns=1 without a matching bwrap AppArmor profile; install distribution bubblewrap or add an AppArmor userns profile)", err)
+		return fmt.Errorf("%w (host kernel has kernel.apparmor_restrict_unprivileged_userns=1 without a matching bwrap AppArmor profile; on Debian/Ubuntu run: sudo apt install bubblewrap; on Docker run: deploy/plugin-sandbox/setup-docker-sandbox.sh on the host)", err)
 	}
 	if diag == "USERNS_RESTRICTED" {
-		return fmt.Errorf("%w (host environment blocks unprivileged user namespaces for bubblewrap)", err)
+		return fmt.Errorf("%w (host environment blocks unprivileged user namespaces for bubblewrap; on Debian/Ubuntu install bubblewrap, or in Docker run deploy/plugin-sandbox/setup-docker-sandbox.sh on the host)", err)
 	}
 	return err
 }

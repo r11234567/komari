@@ -200,6 +200,7 @@ func IsPrivilegedAPIPath(path string) bool {
 		path == "/api/bind/ticket" || path == "/api/public/bind/ticket" ||
 		strings.HasPrefix(path, "/api/clients/") ||
 		path == "/api/agent-pq" || strings.HasPrefix(path, "/api/agent-pq/") ||
+		path == "/api/agent-upgrade" || strings.HasPrefix(path, "/api/agent-upgrade/") ||
 		path == "/api/oauth" || strings.HasPrefix(path, "/api/oauth/") || strings.HasPrefix(path, "/api/oauth_") ||
 		path == "/api/install" || strings.HasPrefix(path, "/api/install/") ||
 		path == "/api/upgrade" || strings.HasPrefix(path, "/api/upgrade/")

@@ -126,6 +126,7 @@ func registerPanelAuthAndSystemRoutes(r *gin.Engine) {
 	r.POST("/api/bind/ticket", public_api.RequestBindTicket)
 	r.POST("/api/public/bind/ticket", public_api.RequestBindTicket)
 	r.GET("/api/public/bind/ticket", public_api.RequestBindTicket)
+	r.GET("/api/agent-upgrade/intent", admin.GetAgentUpgradeIntent)
 	r.POST("/api/logout", public_api.Logout)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
@@ -174,6 +175,9 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	admin.RegisterPprofRoutes(g)
 	closeExports := admin.RegisterHistoryExportRoutes(g)
 	g.GET("/qga/operations", admin.ListQGAOperations)
+	g.GET("/agent-upgrades", admin.ListAgentUpgrades)
+	g.POST("/agent-upgrades", api.RequireSensitive2FA(), admin.ScheduleAgentUpgrades)
+	g.DELETE("/agent-upgrades/:agent_id", admin.CancelAgentUpgrade)
 
 	// --- 二进制/流/重定向类，保留 REST handler ---
 	g.GET("/download/backup", api.RequireSensitive2FA(), admin.DownloadBackup)

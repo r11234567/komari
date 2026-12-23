@@ -96,7 +96,7 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	}
 	u := meta.User
 	hasFactor, factorErr := credentialaction.HasSecondFactor(ctx, u.UUID)
-	return map[string]any{
+	result := map[string]any{
 		"username":    u.Username,
 		"logged_in":   true,
 		"uuid":        u.UUID,
@@ -110,7 +110,11 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		"passkey_synced_password_confirmation": !hasFactor && factorErr == nil && passkeycredential.CanConfigureSyncedForFirstPasskey(ctx),
 		"language":                             u.Language,
 		"color":                                u.Color,
-	}, nil
+	}
+	if exp, ok := credentialaction.SudoActive(ctx); ok {
+		result["sudo_expires_at"] = exp.UTC().Format(time.RFC3339)
+	}
+	return result, nil
 }
 
 func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

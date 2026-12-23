@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 )
@@ -25,6 +26,8 @@ type Verifier interface {
 	Consume(context.Context, string, credential.Purpose, string) (credential.Authorization, error)
 	SessionState(context.Context, string, string) (string, error)
 	HasSecondFactor(context.Context, string) (bool, error)
+	SudoActive(context.Context) (time.Time, bool)
+	GrantSudo(context.Context) time.Time
 }
 
 type installed struct{ verifier Verifier }
@@ -51,9 +54,51 @@ func WithToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, tokenContextKey{}, token)
 }
 
+// IsStrictFreshAction reports whether a Connect/scoped action must always
+// consume a fresh verification proof instead of reusing the 3-minute sudo window.
+func IsStrictFreshAction(action string) bool {
+	return action == "privileged:confirm"
+}
+
+// IsStrictFreshResource reports whether a REST/credential resource must always
+// consume a fresh verification proof instead of reusing the 3-minute sudo window.
+func IsStrictFreshResource(resource string) bool {
+	if strings.HasPrefix(resource, "account:password:") {
+		return true
+	}
+	switch resource {
+	case LoginSettings,
+		"rest:POST:/api/admin/2fa/disable",
+		"rest:POST:/api/admin/upload/backup",
+		"rest:POST:/api/admin/upload/init":
+		return true
+	default:
+		return false
+	}
+}
+
+func SudoActive(ctx context.Context) (time.Time, bool) {
+	if v := active.Load(); v != nil {
+		return v.verifier.SudoActive(ctx)
+	}
+	return time.Time{}, false
+}
+
+func GrantSudo(ctx context.Context) time.Time {
+	if v := active.Load(); v != nil {
+		return v.verifier.GrantSudo(ctx)
+	}
+	return time.Time{}
+}
+
 func RequireAction(ctx context.Context, action string, targets ...string) error {
 	token, _ := ctx.Value(tokenContextKey{}).(string)
 	if token == "" {
+		if !IsStrictFreshAction(action) {
+			if _, ok := SudoActive(ctx); ok {
+				return nil
+			}
+		}
 		return errors.New("verify this administrative action before continuing")
 	}
 	_, err := Consume(ctx, token, credential.SensitiveOperation, ScopedResource(action, targets...))

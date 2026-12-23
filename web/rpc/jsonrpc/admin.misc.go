@@ -25,6 +25,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	publicweb "github.com/komari-monitor/komari/web/public"
 	"github.com/komari-monitor/komari/web/security"
@@ -283,13 +284,30 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		}
 		return saveDashboardIsolation(ctx, value)
 	}
-	for _, key := range []string{config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey} {
+	networkKeys := []string{config.AgentHTTPSOriginKey, passkeyHTTPSOriginSetting, config.TrustedProxyPeersKey}
+	var presentNetwork []struct{ key, val string }
+	for _, key := range networkKeys {
 		if value, found := cfg[key]; found {
 			text, ok := value.(string)
-			if !ok || len(cfg) != 1 || len(text) > 4096 {
-				return nil, rpc.MakeError(rpc.InvalidParams, "save each network setting separately", nil)
+			if !ok || len(text) > 4096 {
+				return nil, rpc.MakeError(rpc.InvalidParams, "invalid network setting value for "+key, nil)
 			}
-			return saveNetworkSetting(ctx, key, strings.TrimSpace(text))
+			trimmed := strings.TrimSpace(text)
+			if _, err := validateNetworkSetting(key, trimmed); err != nil {
+				return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+			}
+			presentNetwork = append(presentNetwork, struct{ key, val string }{key: key, val: trimmed})
+		}
+	}
+	if len(presentNetwork) > 0 {
+		for _, item := range presentNetwork {
+			if _, rpcErr := saveNetworkSetting(ctx, item.key, item.val); rpcErr != nil {
+				return nil, rpcErr
+			}
+			delete(cfg, item.key)
+		}
+		if len(cfg) == 0 {
+			return nil, nil
 		}
 	}
 	if _, found := cfg[config.RetiredAdminKey]; found {
@@ -470,44 +488,61 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	return nil, nil
 }
 
-func saveNetworkSetting(ctx context.Context, key, value string) (any, *rpc.JsonRpcError) {
-	var err error
+func validateNetworkSetting(key, value string) (string, error) {
 	if key == config.TrustedProxyPeersKey {
 		if requestmeta.TrustedProxiesOverridden() {
-			return nil, rpc.MakeError(rpc.InvalidParams, "trusted proxies are configured by server startup settings", nil)
+			return "", errors.New("trusted proxies are configured by server startup settings")
 		}
 		proxies, parseErr := requestmeta.TrustedProxies(value)
 		if parseErr != nil {
-			return nil, rpc.MakeError(rpc.InvalidParams, parseErr.Error(), nil)
+			return "", parseErr
 		}
 		switch {
 		case value == "":
-			// Empty restores the default loopback policy.
+			return "", nil
 		case len(proxies) == 0:
-			value = "none"
+			return "none", nil
 		default:
-			value = strings.Join(proxies, ",")
+			return strings.Join(proxies, ","), nil
 		}
+	}
+	if value != "" {
+		normalized, parseErr := agentsetup.NormalizeHTTPSOrigin(value)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		value = normalized
+	}
+	if key == config.AgentHTTPSOriginKey {
+		if agentsetup.ConfiguredHTTPSOrigin() != "" {
+			return "", errors.New("Agent HTTPS origin is configured by server startup settings")
+		}
+		return value, nil
+	}
+	if flags.NativePasskeyConfigured() {
+		return "", errors.New("Passkey policy is configured by server startup settings")
+	}
+	return value, nil
+}
+
+func saveNetworkSetting(ctx context.Context, key, value string) (any, *rpc.JsonRpcError) {
+	normalized, parseErr := validateNetworkSetting(key, value)
+	if parseErr != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, parseErr.Error(), nil)
+	}
+	value = normalized
+	var err error
+	if key == config.TrustedProxyPeersKey {
 		err = config.Set(key, value)
+		if err == nil {
+			if reloadErr := security.ReloadTrustedProxies(value); reloadErr != nil {
+				logger.Warnf("server", "Failed to hot-reload trusted proxies: %v", reloadErr)
+			}
+		}
+	} else if key == config.AgentHTTPSOriginKey {
+		err = agentsetup.SetHTTPSOrigin(value)
 	} else {
-		if value != "" {
-			normalized, parseErr := agentsetup.NormalizeHTTPSOrigin(value)
-			if parseErr != nil {
-				return nil, rpc.MakeError(rpc.InvalidParams, parseErr.Error(), nil)
-			}
-			value = normalized
-		}
-		if key == config.AgentHTTPSOriginKey {
-			if agentsetup.ConfiguredHTTPSOrigin() != "" {
-				return nil, rpc.MakeError(rpc.InvalidParams, "Agent HTTPS origin is configured by server startup settings", nil)
-			}
-			err = agentsetup.SetHTTPSOrigin(value)
-		} else {
-			if flags.NativePasskeyConfigured() {
-				return nil, rpc.MakeError(rpc.InvalidParams, "Passkey policy is configured by server startup settings", nil)
-			}
-			err = passkeycredential.SetHTTPSOrigin(value)
-		}
+		err = passkeycredential.SetHTTPSOrigin(value)
 	}
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to update network settings: "+err.Error(), nil)

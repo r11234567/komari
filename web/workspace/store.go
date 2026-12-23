@@ -19,8 +19,8 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
-const AbsoluteLifetime = 30 * time.Minute
-const IdleLifetime = 3 * time.Minute
+const AbsoluteLifetime = 60 * time.Minute
+const IdleLifetime = 15 * time.Minute
 
 // TransportDeadline bounds offline transport retention without touching idle
 // activity or extending the human authorization.
