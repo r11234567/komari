@@ -2,6 +2,10 @@ package agentupgrade
 
 import (
 	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,5 +149,78 @@ func TestVerifyAndRecordStatusAndFallback(t *testing.T) {
 	t.Setenv("KOMARI_AGENT_DEFAULT_VERSION", "1.2.105")
 	if got := selectFallbackAgentVersion(map[string]string{"a": "1.2.101"}); got != "1.2.105" {
 		t.Fatalf("env fallback = %q, want 1.2.105", got)
+	}
+}
+
+func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
+	origURL := latestReleaseURL
+	origClient := latestReleaseClient
+	resetCache := func() {
+		latestCache.mu.Lock()
+		latestCache.tag = ""
+		latestCache.checkedAt = time.Time{}
+		latestCache.lastSuccess = false
+		latestCache.mu.Unlock()
+	}
+	t.Cleanup(func() {
+		latestReleaseURL = origURL
+		latestReleaseClient = origClient
+		resetCache()
+	})
+	resetCache()
+
+	largeBody := fmt.Sprintf(`{"tag_name":"1.2.101","assets":[{"name":"%s"}]}`, strings.Repeat("a", 300*1024))
+	failNext := false
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if failNext {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(largeBody))
+	}))
+	t.Cleanup(srv.Close)
+
+	latestReleaseURL = srv.URL
+	latestReleaseClient = srv.Client()
+
+	latest, source, _, _ := LatestReleaseInfo(t.Context(), nil)
+	if latest != "1.2.101" || source != "github" {
+		t.Fatalf("got latest=%q source=%q, want 1.2.101/github", latest, source)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 HTTP hit, got %d", hits)
+	}
+
+	// Simulate failure and verify negative cache uses latestErrorCacheTTL instead of latestCacheTTL.
+	resetCache()
+	failNext = true
+	latest, source, _, _ = LatestReleaseInfo(t.Context(), nil)
+	if latest != "" || source != "unavailable" {
+		t.Fatalf("got latest=%q source=%q on failure, want empty/unavailable", latest, source)
+	}
+	if hits != 2 {
+		t.Fatalf("expected 2 HTTP hits after failure, got %d", hits)
+	}
+
+	// Within error cache TTL, no retry should happen.
+	latest, _, _, _ = LatestReleaseInfo(t.Context(), nil)
+	if latest != "" || hits != 2 {
+		t.Fatalf("expected cached failure with 2 hits, got latest=%q hits=%d", latest, hits)
+	}
+
+	// Once past latestErrorCacheTTL (still well below latestCacheTTL), it should retry and recover.
+	latestCache.mu.Lock()
+	latestCache.checkedAt = time.Now().Add(-(latestErrorCacheTTL + time.Second))
+	latestCache.mu.Unlock()
+	failNext = false
+	latest, source, _, _ = LatestReleaseInfo(t.Context(), nil)
+	if latest != "1.2.101" || source != "github" {
+		t.Fatalf("expected recovery after error TTL, got latest=%q source=%q", latest, source)
+	}
+	if hits != 3 {
+		t.Fatalf("expected 3 HTTP hits after recovery, got %d", hits)
 	}
 }
