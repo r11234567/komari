@@ -509,6 +509,11 @@ func TestPostQuantumListenerFiltersBrowserAndTransferRequests(t *testing.T) {
 		{http.MethodPost, "/api/clients/transfer/synthetic", false, http.StatusNoContent},
 		{http.MethodPost, "/api/clients/transfer/synthetic/extra", false, http.StatusNotFound},
 		{http.MethodPatch, "/api/clients/transfer/synthetic", false, http.StatusNotFound},
+		{http.MethodGet, "/api/agent-upgrade/intent?agent_id=node-1", false, http.StatusNoContent},
+		{http.MethodPost, "/api/agent-upgrade/intent", false, http.StatusNotFound},
+		{http.MethodPost, "/api/agent-upgrade/status", false, http.StatusNoContent},
+		{http.MethodGet, "/api/agent-upgrade/status", false, http.StatusNotFound},
+		{http.MethodPost, "/api/agent-upgrade/status", true, http.StatusNotFound},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), tc.method, server.URL+tc.path, nil)
 		require.NoError(t, err)
