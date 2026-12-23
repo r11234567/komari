@@ -20,6 +20,7 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/credentialgateway"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/security"
@@ -564,6 +565,7 @@ func TestSplitPublicAndPanelListenersEnforceHardBoundaries(t *testing.T) {
 	if len(activeCookies) != 1 {
 		t.Fatal("new share didn't receive a cookie")
 	}
+	credentialgateway.Default.RevokeUser(user.UUID)
 	if rec := shareRequest(http.MethodDelete, "", true, false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unverified temporary-share revocation returned %d", rec.Code)
 	}
