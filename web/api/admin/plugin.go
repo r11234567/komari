@@ -1,9 +1,9 @@
 package admin
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"bytes"
 	_ "embed"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"html"
 	"io"
 	"net/http"

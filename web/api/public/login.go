@@ -1,8 +1,8 @@
 package public
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"encoding/json"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
 	"unicode/utf8"

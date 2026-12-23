@@ -1,10 +1,10 @@
 package jsonrpc
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
 	"strings"

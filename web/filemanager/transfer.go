@@ -1,11 +1,11 @@
 package filemanager
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"mime"
 	"net/http"
 	"net/url"

@@ -1,12 +1,12 @@
 package upload
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/security"
 	"net/http"

@@ -1,8 +1,8 @@
 package logger
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"time"
 
 	"github.com/gin-gonic/gin"

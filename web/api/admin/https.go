@@ -1,8 +1,8 @@
 package admin
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"strconv"
 	"time"

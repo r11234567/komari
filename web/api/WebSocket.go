@@ -1,9 +1,9 @@
 package api
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"errors"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"os"
 	"strings"

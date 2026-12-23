@@ -1,8 +1,8 @@
 package remote
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"errors"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/web/security"
 	"net/http"
 	"time"

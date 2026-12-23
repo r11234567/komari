@@ -1,9 +1,9 @@
 package public
 
 import (
-	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"crypto/subtle"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"net/url"
 	"strings"
