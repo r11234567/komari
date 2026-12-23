@@ -92,11 +92,13 @@ func GetAgentUpgradeIntent(c *gin.Context) {
 	c.JSON(http.StatusOK, intent)
 }
 
+const maxUpgradeStatusBodyBytes = 16 << 10
+
 // ReportAgentUpgradeStatus accepts signed progress and failure reports from komari-host.
 func ReportAgentUpgradeStatus(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, (4<<10)+1))
-	if err != nil || len(body) > 4<<10 {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxUpgradeStatusBodyBytes+1))
+	if err != nil || len(body) > maxUpgradeStatusBodyBytes {
 		api.RespondError(c, http.StatusBadRequest, "invalid upgrade status payload")
 		return
 	}
