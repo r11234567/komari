@@ -178,6 +178,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	g.GET("/agent-upgrades", admin.ListAgentUpgrades)
 	g.POST("/agent-upgrades", api.RequireSensitive2FA(), admin.ScheduleAgentUpgrades)
 	g.DELETE("/agent-upgrades/:agent_id", admin.CancelAgentUpgrade)
+	g.GET("/bind/preauth", admin.GetBindPreauthStatus)
 	g.POST("/bind/preauth", admin.CreateBindPreauth)
 	g.DELETE("/bind/preauth", admin.RevokeBindPreauth)
 
