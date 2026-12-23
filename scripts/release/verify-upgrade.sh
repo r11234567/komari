@@ -17,6 +17,7 @@ rollback="$id-rollback.service"
 helper="$id-helper"
 container="$id-docker"
 volume="$id-data"
+install_token="release-qualification-install-token"
 
 cleanup() {
   if [[ $1 != 0 ]]; then
@@ -60,7 +61,7 @@ initialize() {
   for _ in $(seq 1 60); do
     if curl -fsS --max-time 3 "$url/api/install/status" 2>/dev/null |
       jq -e '.data.required == true' >/dev/null; then
-      curl -fsS --max-time 25 -H 'Content-Type: application/json' -H "Origin: $url" \
+      curl -fsS --max-time 25 -H 'Content-Type: application/json' -H "Origin: $url" -H "X-Install-Token: $install_token" \
         --data '{"username":"integration","password":"Integration-test1","sitename":"Release Qualification","description":"","metric_dsn":"./data/metrics.db"}' \
         "$url/api/install/complete" >/dev/null
       return
@@ -101,6 +102,7 @@ ExecStart=$dir/komari server -l 127.0.0.1:$port
 Restart=on-failure
 Environment=KOMARI_DEPLOYMENT=linux
 Environment=KOMARI_SERVICE_NAME=$service
+Environment=KOMARI_INSTALL_TOKEN=$install_token
 UNIT
   sudo systemctl daemon-reload
   sudo systemctl start "$service"
@@ -143,7 +145,7 @@ if [[ -z "$candidate_image" ]]; then exit 0; fi
 
 docker volume create "$volume"
 run_docker() {
-  docker run -d --name "$container" -p 127.0.0.1:28776:25774 -v "$volume:/app/data" "$1"
+  docker run -d --name "$container" -p 127.0.0.1:28776:25774 -e "KOMARI_INSTALL_TOKEN=$install_token" -v "$volume:/app/data" "$1"
 }
 url=http://127.0.0.1:28776
 run_docker "$previous_image"
