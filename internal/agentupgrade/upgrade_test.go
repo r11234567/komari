@@ -49,3 +49,101 @@ func TestSignIntentRoundTripAndValidation(t *testing.T) {
 		t.Fatal("expected normalized versions to match")
 	}
 }
+
+func TestVerifyAndRecordStatusAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		clearAgentStatus("agent-pq")
+		clearAgentStatus("agent-ed")
+	})
+
+	for _, tc := range []struct {
+		name    string
+		agentID string
+		algName string
+		algCode int32
+	}{
+		{"ML-DSA-65", "agent-pq", "ML-DSA-65", int32(signatures.MLDSA65)},
+		{"Ed25519", "agent-ed", "Ed25519", int32(signatures.Ed25519)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, priv, err := signatures.Generate(signatures.MLDSA65)
+			if tc.algName == "Ed25519" {
+				pub, priv, err = signatures.Generate(signatures.Ed25519)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := UpgradeStatusReport{
+				AgentID:       tc.agentID,
+				Nonce:         "nonce-ok",
+				TargetVersion: "1.2.101",
+				Phase:         "downloading",
+				Message:       "Downloading signed release binaries",
+				ReportedAt:    now.Format(time.RFC3339),
+				Algorithm:     tc.algName,
+			}
+			payload, err := StatusSigningBytes(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alg, err := parseAlgorithmName(tc.algName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig, err := signatures.Sign(alg, priv, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report.Signature = base64.StdEncoding.EncodeToString(sig)
+
+			resolve := func(string) ([]byte, int32, error) { return pub, tc.algCode, nil }
+			expect := func(string) (string, bool) { return "nonce-ok", true }
+
+			if err := VerifyAndRecordStatus(report, now, resolve, expect); err != nil {
+				t.Fatalf("expected valid status report, got %v", err)
+			}
+			statuses := ListStatuses()
+			got, ok := statuses[tc.agentID]
+			if !ok || got.Phase != "downloading" || got.TargetVersion != "1.2.101" {
+				t.Fatalf("unexpected stored status: ok=%v got=%+v", ok, got)
+			}
+
+			// Mismatched nonce must be rejected.
+			badNonce := report
+			badNonce.Nonce = "nonce-wrong"
+			badPayload, _ := StatusSigningBytes(badNonce)
+			badSig, _ := signatures.Sign(alg, priv, badPayload)
+			badNonce.Signature = base64.StdEncoding.EncodeToString(badSig)
+			if err := VerifyAndRecordStatus(badNonce, now, resolve, expect); err == nil {
+				t.Fatal("expected mismatched nonce to be rejected")
+			}
+
+			// Tampered message must fail signature verification.
+			tampered := report
+			tampered.Message = "forged"
+			if err := VerifyAndRecordStatus(tampered, now, resolve, expect); err == nil {
+				t.Fatal("expected tampered status report to be rejected")
+			}
+
+			clearAgentStatus(tc.agentID)
+			if _, still := ListStatuses()[tc.agentID]; still {
+				t.Fatal("expected clearAgentStatus to remove status")
+			}
+		})
+	}
+
+	t.Setenv("KOMARI_AGENT_DEFAULT_VERSION", "")
+	if got := selectFallbackAgentVersion(map[string]string{
+		"a": "1.2.98",
+		"b": "1.2.101",
+		"c": "Snapshot-2612230953",
+		"d": "1.2.100",
+	}); got != "1.2.101" {
+		t.Fatalf("fallback = %q, want 1.2.101", got)
+	}
+	t.Setenv("KOMARI_AGENT_DEFAULT_VERSION", "1.2.105")
+	if got := selectFallbackAgentVersion(map[string]string{"a": "1.2.101"}); got != "1.2.105" {
+		t.Fatalf("env fallback = %q, want 1.2.105", got)
+	}
+}

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -209,6 +211,9 @@ func Schedule(agentIDs []string, targetVersion string) ([]SignedUpgradeIntent, e
 	if err := saveIntentsLocked(intents); err != nil {
 		return nil, err
 	}
+	for _, intent := range created {
+		recordScheduledNonce(intent.AgentID, intent.Nonce, now.Add(IntentTTL))
+	}
 	return created, nil
 }
 
@@ -251,9 +256,11 @@ func Cancel(agentID string) error {
 		return err
 	}
 	if _, ok := intents[agentID]; !ok {
+		clearAgentStatus(agentID)
 		return nil
 	}
 	delete(intents, agentID)
+	clearAgentStatus(agentID)
 	return saveIntentsLocked(intents)
 }
 
@@ -289,9 +296,85 @@ func ListActive(reportedVersions map[string]string) ([]SignedUpgradeIntent, erro
 }
 
 var latestCache struct {
-	mu        sync.Mutex
-	tag       string
-	checkedAt time.Time
+	mu          sync.Mutex
+	tag         string
+	checkedAt   time.Time
+	lastSuccess bool
+}
+
+func parseThreePartSemver(version string) ([3]int, bool) {
+	v := NormalizeVersion(version)
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func compareSemverTuple(a, b [3]int) int {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func selectFallbackAgentVersion(reportedVersions map[string]string) string {
+	if envVer := strings.TrimSpace(os.Getenv("KOMARI_AGENT_DEFAULT_VERSION")); envVer != "" && ValidateReleaseTag(envVer) == nil {
+		return envVer
+	}
+	var best string
+	var bestTuple [3]int
+	for _, ver := range reportedVersions {
+		ver = strings.TrimSpace(ver)
+		if ver == "" || ValidateReleaseTag(ver) != nil {
+			continue
+		}
+		tuple, ok := parseThreePartSemver(ver)
+		if !ok {
+			continue
+		}
+		if best == "" || compareSemverTuple(tuple, bestTuple) > 0 {
+			best = ver
+			bestTuple = tuple
+		}
+	}
+	return best
+}
+
+// LatestReleaseInfo returns the latest release tag alongside source metadata
+// and a local fallback version when GitHub Releases cannot be reached.
+func LatestReleaseInfo(ctx context.Context, reportedVersions map[string]string) (latest, source, fallback string, checkedAt time.Time) {
+	latest, checkedAt = LatestAgentRelease(ctx)
+	fallback = selectFallbackAgentVersion(reportedVersions)
+	latestCache.mu.Lock()
+	ok := latestCache.lastSuccess
+	latestCache.mu.Unlock()
+	switch {
+	case latest != "" && ok:
+		return latest, "github", fallback, checkedAt
+	case latest != "":
+		return latest, "cache", fallback, checkedAt
+	case fallback != "":
+		return "", "fallback", fallback, checkedAt
+	default:
+		return "", "unavailable", "", checkedAt
+	}
 }
 
 // LatestAgentRelease returns the cached latest release tag from GitHub.
@@ -318,6 +401,7 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	if err != nil {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
+		latestCache.lastSuccess = false
 		tag := latestCache.tag
 		latestCache.mu.Unlock()
 		return tag, now
@@ -326,6 +410,7 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	if resp.StatusCode != http.StatusOK {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
+		latestCache.lastSuccess = false
 		tag := latestCache.tag
 		latestCache.mu.Unlock()
 		return tag, now
@@ -334,7 +419,12 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 		TagName string `json:"tag_name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload); err != nil {
-		return "", now
+		latestCache.mu.Lock()
+		latestCache.checkedAt = now
+		latestCache.lastSuccess = false
+		tag := latestCache.tag
+		latestCache.mu.Unlock()
+		return tag, now
 	}
 	tag := strings.TrimSpace(payload.TagName)
 	if ValidateReleaseTag(tag) != nil {
@@ -343,6 +433,9 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	latestCache.mu.Lock()
 	if tag != "" {
 		latestCache.tag = tag
+		latestCache.lastSuccess = true
+	} else {
+		latestCache.lastSuccess = false
 	}
 	latestCache.checkedAt = now
 	cached := latestCache.tag
