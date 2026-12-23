@@ -25,4 +25,4 @@
 
 ## 原始证据
 
-[遥测证据和基准](telemetry/README.md) · [旧账期设计原文](https://github.com/r11234567/komari/blob/62e7ac7802284c62432c347abdea4a97e4a4923f/docs/traffic-reset-calibration.md)
+[旧账期设计原文](https://github.com/r11234567/komari/blob/62e7ac7802284c62432c347abdea4a97e4a4923f/docs/traffic-reset-calibration.md)

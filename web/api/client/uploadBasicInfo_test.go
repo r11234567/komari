@@ -35,7 +35,7 @@ func (p staticGeoIPProvider) Close() error {
 	return nil
 }
 
-func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
+func TestBasicInfoFillsRegionFromGeoIP(t *testing.T) {
 	flags.DatabaseType = "sqlite"
 	flags.DatabaseFile = "file:v2_basic_info_geoip?mode=memory&cache=shared"
 
@@ -62,19 +62,11 @@ func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
 		t.Fatalf("create client: %v", err)
 	}
 
-	resp := handleV2RPC(clientUUID, v2.Request{
-		JSONRPC: v2.Version,
-		Method:  v2.MethodAgentBasicInfo,
-		Params: map[string]interface{}{
-			"info": map[string]interface{}{
-				"ipv4":         "8.8.8.8",
-				"month_rotate": 26,
-			},
-		},
-		ID: "basic-info",
-	}, false)
-	if resp.Error != nil {
-		t.Fatalf("v2 basic info failed: %+v", resp.Error)
+	if err := ingestBasicInfo(clientUUID, map[string]interface{}{
+		"ipv4":         "8.8.8.8",
+		"month_rotate": 26,
+	}, ""); err != nil {
+		t.Fatalf("basic info failed: %v", err)
 	}
 
 	var got models.Client
@@ -88,18 +80,16 @@ func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
 	if got.TrafficResetDay == nil || *got.TrafficResetDay != 26 {
 		t.Fatalf("expected Agent reset day to be adopted, got %v", got.TrafficResetDay)
 	}
-	var result struct {
-		Config *v2.ConfigParams `json:"config"`
+	runtimeConfig, err := getClientRuntimeConfig(clientUUID)
+	if err != nil {
+		t.Fatalf("load runtime config: %v", err)
 	}
-	if err := bindV2Params(resp.Result, &result); err != nil {
-		t.Fatalf("bind response config: %v", err)
-	}
-	if result.Config == nil || result.Config.MonthRotate == nil || *result.Config.MonthRotate != 26 {
-		t.Fatalf("expected response reset day 26, got %+v", result.Config)
+	if runtimeConfig == nil || runtimeConfig.MonthRotate == nil || *runtimeConfig.MonthRotate != 26 {
+		t.Fatalf("expected response reset day 26, got %+v", runtimeConfig)
 	}
 }
 
-func TestV2BasicInfoSynchronizesCurrentAgentRuntimeConfig(t *testing.T) {
+func TestBasicInfoSynchronizesCurrentAgentRuntimeConfig(t *testing.T) {
 	flags.DatabaseType = "sqlite"
 	flags.DatabaseFile = "file:v2_basic_info_runtime_config?mode=memory&cache=shared"
 	db := dbcore.GetDBInstance()
@@ -111,26 +101,19 @@ func TestV2BasicInfoSynchronizesCurrentAgentRuntimeConfig(t *testing.T) {
 	day, interval := 14, 9.0
 	include, exclude, mounts := "eth0", "lo", "/;/srv"
 	memoryCache, gpu := true, false
-	resp := handleV2RPC(clientUUID, v2.Request{
-		JSONRPC: v2.Version,
-		Method:  v2.MethodAgentBasicInfo,
-		Params: v2.BasicInfoParams{
-			Info:     map[string]interface{}{"version": "2.2.0.0"},
-			Platform: "linux",
-			ConfigState: &v2.ConfigParams{
-				MonthRotate:        &day,
-				Interval:           &interval,
-				IncludeNics:        &include,
-				ExcludeNics:        &exclude,
-				IncludeMountpoints: &mounts,
-				MemoryIncludeCache: &memoryCache,
-				EnableGPU:          &gpu,
-			},
-		},
-		ID: "basic-info-runtime-config",
-	}, false)
-	if resp.Error != nil {
-		t.Fatalf("v2 basic info failed: %+v", resp.Error)
+	if err := ingestBasicInfo(clientUUID, map[string]interface{}{"version": "2.2.0.0"}, ""); err != nil {
+		t.Fatalf("basic info failed: %v", err)
+	}
+	if _, err := clients.AdoptDeploymentRuntimeConfig(clientUUID, "linux", v2.ConfigParams{
+		MonthRotate:        &day,
+		Interval:           &interval,
+		IncludeNics:        &include,
+		ExcludeNics:        &exclude,
+		IncludeMountpoints: &mounts,
+		MemoryIncludeCache: &memoryCache,
+		EnableGPU:          &gpu,
+	}); err != nil {
+		t.Fatalf("synchronize agent config failed: %v", err)
 	}
 	profile, saved, err := clients.GetDeploymentProfile(clientUUID)
 	if err != nil {

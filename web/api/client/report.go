@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/komari-monitor/komari/database/clients"
 	v1 "github.com/komari-monitor/komari/protocol/v1"
 	"github.com/komari-monitor/komari/utils/notifier"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
@@ -244,4 +245,18 @@ func processMessage(conn *connection.SafeConn, message []byte, uuid string) {
 		logger.Warnf("client-api", "Unknown message type: %s", msgType.Type)
 		conn.WriteJSON(gin.H{"status": "error", "error": "Unknown message type"})
 	}
+}
+
+func clientUUIDFromContext(c *gin.Context) (string, bool) {
+	if v, ok := c.Get("client_uuid"); ok {
+		if uuid, ok := v.(string); ok && uuid != "" {
+			return uuid, true
+		}
+	}
+	token := c.Query("token")
+	if token == "" {
+		return "", false
+	}
+	uuid, err := clients.GetClientUUIDByToken(token)
+	return uuid, err == nil && uuid != ""
 }
