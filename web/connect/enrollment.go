@@ -26,6 +26,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/agentsetup"
@@ -110,6 +112,15 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 	if meta != nil {
 		remoteIP = meta.RemoteIP
 	}
+	preauthToken := strings.TrimSpace(req.Header().Get("X-Komari-Preauth-Token"))
+	preauthAdmin := ""
+	if preauthToken != "" {
+		adminUUID, ok := enrollment.ConsumePreauth(preauthToken, dbcore.CurrentSecurityEpoch())
+		if !ok {
+			return nil, connectError(connect.CodeUnauthenticated, errors.New("pre-authorization token is invalid or expired"))
+		}
+		preauthAdmin = adminUUID
+	}
 	attempt, err := enrollment.Begin(key.GetValue(), key.GetKeyId(), int32(key.GetAlgorithm()), enrollment.Attempt{
 		Hostname:        device.GetHostname(),
 		OperatingSystem: device.GetOperatingSystem(),
@@ -127,10 +138,28 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 		return nil, connectError(connect.CodeInternal, err)
 	}
 
-	// The attempt is logged before anyone approves it, so an unexpected
-	// enrollment request is visible even if it is never granted.
-	auditlog.Log(remoteIP, "", fmt.Sprintf("agent enrollment requested: host=%s code=%s",
-		attempt.Hostname, attempt.UserCode), "info")
+	pollInterval := enrollment.PollInterval
+	if preauthAdmin != "" && requestedClient == "" {
+		name := strings.TrimSpace(attempt.Hostname)
+		if name == "" {
+			name = "agent-" + strings.ReplaceAll(attempt.UserCode, "-", "")
+		}
+		newUUID, _, createErr := clients.CreateClientWithName(name)
+		if createErr != nil {
+			return nil, connectError(connect.CodeInternal, createErr)
+		}
+		if _, approveErr := enrollment.Approve(attempt.UserCode, newUUID, preauthAdmin, true); approveErr != nil {
+			_ = clients.DeleteClient(newUUID)
+			return nil, connectError(connect.CodeFailedPrecondition, approveErr)
+		}
+		pollInterval = time.Second
+		auditlog.Log(remoteIP, preauthAdmin, fmt.Sprintf("agent enrollment auto-approved via preauth token: host=%s agent=%s", attempt.Hostname, newUUID), "warn")
+	} else {
+		// The attempt is logged before anyone approves it, so an unexpected
+		// enrollment request is visible even if it is never granted.
+		auditlog.Log(remoteIP, "", fmt.Sprintf("agent enrollment requested: host=%s code=%s",
+			attempt.Hostname, attempt.UserCode), "info")
+	}
 
 	return connect.NewResponse(&enrollmentv1.BeginEnrollmentResponse{
 		DeviceCode:              attempt.DeviceCode,
@@ -138,7 +167,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 		VerificationUri:         base + verificationPath,
 		VerificationUriComplete: base + verificationPath + "?code=" + attempt.UserCode,
 		ExpiresAt:               timestamppb.New(attempt.ExpiresAt),
-		PollInterval:            durationpb.New(enrollment.PollInterval),
+		PollInterval:            durationpb.New(pollInterval),
 	}), nil
 }
 

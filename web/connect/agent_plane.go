@@ -88,13 +88,30 @@ func SameOriginAgentPlane(ctx context.Context, handler http.Handler, origin stri
 			if !discoveryBudget.AllowAgentKeyDiscovery(w, r) {
 				return
 			}
-			digest, ok := strings.CutPrefix(r.URL.RawQuery, "sha256=")
-			if r.Method != http.MethodGet || !ok || len(digest) != 64 {
+			if r.Method != http.MethodGet {
 				http.NotFound(w, r)
 				return
 			}
-			key, ok := (*publicKeys.Load())[digest]
-			if !ok || !time.Now().Before(key.expires) {
+			keys := publicKeys.Load()
+			if keys == nil {
+				http.NotFound(w, r)
+				return
+			}
+			now := time.Now()
+			var key transportPanelKey
+			var ok bool
+			if r.URL.RawQuery == "" {
+				var latest time.Time
+				for _, candidate := range *keys {
+					if now.Before(candidate.expires) && (!ok || candidate.expires.After(latest)) {
+						key, latest, ok = candidate, candidate.expires, true
+					}
+				}
+			} else if digest, matched := strings.CutPrefix(r.URL.RawQuery, "sha256="); matched && len(digest) == 64 {
+				key, ok = (*keys)[digest]
+				ok = ok && now.Before(key.expires)
+			}
+			if !ok {
 				http.NotFound(w, r)
 				return
 			}
