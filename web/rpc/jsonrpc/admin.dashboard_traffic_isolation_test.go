@@ -131,3 +131,63 @@ func TestDashboardBillingTodayUsesPerNodeRulesAndCalibration(t *testing.T) {
 	_, found := daily.Node("absent")
 	require.False(t, found)
 }
+
+func TestDashboardTrafficTodayAllowsUnreportedNodes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "empty.db")+"?_journal_mode=WAL&_txlock=immediate"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.TrafficDailyLedger{}, &models.TrafficCalibrationAdjustment{}, &models.TrafficCycleFirstDay{}))
+	require.NoError(t, db.AutoMigrate(trafficledger.TelemetryModels()...))
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	today := trafficledger.BeijingDay(now)
+	unreported := models.Client{UUID: "fresh-node", Token: "fixture-fresh", TrafficLimit: 1000, TrafficLimitType: "sum"}
+	require.NoError(t, db.Create(&unreported).Error)
+
+	// Fresh DB with an enrolled node that has no TelemetryTrafficState yet must
+	// return a normal empty state instead of failing with an error (HTTP 503).
+	daily, err := loadDashboardTrafficTodayFrom(t.Context(), db, []models.Client{unreported}, now, true)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), daily.FleetBillable)
+	require.Nil(t, daily.AccountingThrough)
+	freshNode, ok := daily.Node(unreported.UUID)
+	require.True(t, ok)
+	require.True(t, freshNode.AccountingThrough.IsZero())
+	require.Equal(t, trafficledger.Usage{}, freshNode.Raw)
+
+	loadTrend := func(context.Context, []string, time.Time, time.Duration, time.Duration) (*dashboardapp.TrafficTrendResult, error) {
+		return &dashboardapp.TrafficTrendResult{Coverage: "complete"}, nil
+	}
+	summary, err := loadDashboardTrafficFrom(t.Context(), db, []models.Client{unreported}, now, 5, true, loadTrend)
+	require.NoError(t, err)
+	require.Empty(t, summary.TodayError)
+
+	// Mixed fleet: one reported node + one unreported node.
+	reported := models.Client{UUID: "reported-node", Token: "fixture-reported", TrafficLimit: 1000, TrafficLimitType: "sum"}
+	require.NoError(t, db.Create(&reported).Error)
+	observedAt := today.Add(5 * time.Minute)
+	require.NoError(t, trafficledger.ApplyTelemetry(t.Context(), db, metric.TelemetryTrafficEvent{
+		StoreID: "mixed", Source: reported.UUID, IngestID: 1, Observed: observedAt, Received: observedAt,
+		Traffic: metric.TelemetryTraffic{HasDelta: true, DeltaUp: 100, DeltaDown: 200},
+	}))
+
+	mixed, err := loadDashboardTrafficTodayFrom(t.Context(), db, []models.Client{unreported, reported}, now, true)
+	require.NoError(t, err)
+	require.Equal(t, int64(300), mixed.FleetBillable)
+	require.NotNil(t, mixed.AccountingThrough)
+	require.True(t, mixed.AccountingThrough.Equal(observedAt))
+
+	repState, ok := mixed.Node(reported.UUID)
+	require.True(t, ok)
+	require.Equal(t, int64(300), repState.Billable)
+	require.Equal(t, trafficledger.Usage{Up: 100, Down: 200}, repState.Raw)
+	require.True(t, repState.AccountingThrough.Equal(observedAt))
+
+	unrepState, ok := mixed.Node(unreported.UUID)
+	require.True(t, ok)
+	require.Equal(t, int64(0), unrepState.Billable)
+	require.Equal(t, trafficledger.Usage{}, unrepState.Raw)
+	require.True(t, unrepState.AccountingThrough.IsZero())
+}

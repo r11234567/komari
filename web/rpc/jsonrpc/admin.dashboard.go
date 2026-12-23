@@ -485,10 +485,10 @@ func readDashboardTrafficLedger(ctx context.Context, db *gorm.DB, clientIDs []st
 				if err := dayTx.Select("client, last_observed").Where("client IN ?", ids).Find(&states).Error; err != nil {
 					return err
 				}
-				if len(states) != len(ids) {
-					return fmt.Errorf("traffic accounting history is incomplete")
-				}
 				for _, state := range states {
+					if state.LastObserved <= 0 {
+						continue
+					}
 					at := time.Unix(0, state.LastObserved).UTC()
 					if result.nodeThrough != nil {
 						result.nodeThrough[state.Client] = at
