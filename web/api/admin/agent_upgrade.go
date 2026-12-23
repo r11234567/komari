@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 	}
 	actor, _ := c.Get("uuid")
 	actorStr, _ := actor.(string)
-	auditlog.Log(c.ClientIP(), actorStr, "schedule agent upgrade to "+strings.TrimSpace(req.TargetVersion)+" for "+strings.Join(req.AgentIDs, ","), "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actorStr, "schedule agent upgrade to "+strings.TrimSpace(req.TargetVersion)+" for "+strings.Join(req.AgentIDs, ","), "warn")
 	api.RespondSuccess(c, gin.H{"intents": created})
 }
 
@@ -62,7 +63,7 @@ func CancelAgentUpgrade(c *gin.Context) {
 	}
 	actor, _ := c.Get("uuid")
 	actorStr, _ := actor.(string)
-	auditlog.Log(c.ClientIP(), actorStr, "cancel agent upgrade for "+agentID, "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actorStr, "cancel agent upgrade for "+agentID, "info")
 	api.RespondSuccess(c, gin.H{"cancelled": true})
 }
 

@@ -355,8 +355,24 @@ var environmentPolicy struct {
 // TrustedProxyOverride is set by the server command before building listeners.
 var TrustedProxyOverride string
 
-// StoredTrustedProxies is assigned before the application builds its listeners.
-var StoredTrustedProxies string
+var (
+	storedTrustedProxiesMu sync.RWMutex
+	storedTrustedProxies   string
+)
+
+// SetStoredTrustedProxies safely records the database-persisted trusted proxy setting.
+func SetStoredTrustedProxies(value string) {
+	storedTrustedProxiesMu.Lock()
+	storedTrustedProxies = value
+	storedTrustedProxiesMu.Unlock()
+}
+
+// GetStoredTrustedProxies safely returns the database-persisted trusted proxy setting.
+func GetStoredTrustedProxies() string {
+	storedTrustedProxiesMu.RLock()
+	defer storedTrustedProxiesMu.RUnlock()
+	return storedTrustedProxies
+}
 
 func TrustedProxiesOverridden() bool {
 	return strings.TrimSpace(TrustedProxyOverride) != "" || strings.TrimSpace(os.Getenv(TrustedProxyEnv)) != ""
@@ -369,7 +385,7 @@ func ConfiguredTrustedProxies() string {
 	if value := strings.TrimSpace(os.Getenv(TrustedProxyEnv)); value != "" {
 		return value
 	}
-	return StoredTrustedProxies
+	return GetStoredTrustedProxies()
 }
 
 // Listeners bind at startup; this cached fallback supports standalone raw

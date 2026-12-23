@@ -2,6 +2,7 @@ package public
 
 import (
 	"encoding/json"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
 	"unicode/utf8"
@@ -96,13 +97,13 @@ func Login(c *gin.Context) {
 		}
 	}
 	// Create session
-	session, err := accounts.CreateSession(uuid, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "password")
+	session, err := accounts.CreateSession(uuid, sessionCookieMaxAge, c.Request.UserAgent(), requestmeta.ClientIP(c.Request), "password")
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create session: "+err.Error())
 		return
 	}
 	setSessionCookie(c, session, sessionCookieMaxAge)
-	auditlog.Log(c.ClientIP(), uuid, "logged in (password)", "login")
+	auditlog.Log(requestmeta.ClientIP(c.Request), uuid, "logged in (password)", "login")
 	api.RespondSuccess(c, gin.H{"authenticated": true})
 }
 func Logout(c *gin.Context) {
@@ -124,6 +125,6 @@ func Logout(c *gin.Context) {
 	}
 	setSessionCookie(c, "", -1)
 	security.ClearCookie(c, security.BindTicketCookieName)
-	auditlog.Log(c.ClientIP(), userUUID, "logged out", "logout")
+	auditlog.Log(requestmeta.ClientIP(c.Request), userUUID, "logged out", "logout")
 	c.Redirect(302, "/")
 }

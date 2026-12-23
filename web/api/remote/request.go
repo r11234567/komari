@@ -2,6 +2,7 @@ package remote
 
 import (
 	"errors"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/web/security"
 	"net/http"
 	"time"
@@ -76,7 +77,7 @@ func CreateSession(c *gin.Context) {
 		UUID:          uuid,
 		UserUUID:      principal.UserUUID,
 		LoginSession:  loginSession,
-		RequesterIP:   c.ClientIP(),
+		RequesterIP:   requestmeta.ClientIP(c.Request),
 		BrowserTicket: utils.GenerateRandomString(32),
 		AgentTicket:   utils.GenerateRandomString(32),
 		CreatedAt:     now,

@@ -3,6 +3,7 @@ package public
 import (
 	"crypto/subtle"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"net/url"
 	"strings"
@@ -121,7 +122,7 @@ func OAuthCallback(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Binding failed"})
 			return
 		}
-		auditlog.Log(c.ClientIP(), user.UUID, "bound external account (OAuth)"+fmt.Sprintf(",sso_id: %s", sso_id), "login")
+		auditlog.Log(requestmeta.ClientIP(c.Request), user.UUID, "bound external account (OAuth)"+fmt.Sprintf(",sso_id: %s", sso_id), "login")
 		c.Redirect(302, returnTo)
 		return
 	}
@@ -137,7 +138,7 @@ func OAuthCallback(c *gin.Context) {
 	}
 
 	// 创建会话
-	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "oauth")
+	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAge, c.Request.UserAgent(), requestmeta.ClientIP(c.Request), "oauth")
 	if err != nil {
 		c.JSON(500, gin.H{"status": "error", "message": err.Error()})
 		return
@@ -145,6 +146,6 @@ func OAuthCallback(c *gin.Context) {
 
 	// 设置cookie并返回
 	setSessionCookie(c, session, sessionCookieMaxAge)
-	auditlog.Log(c.ClientIP(), user.UUID, "logged in (OAuth)", "login")
+	auditlog.Log(requestmeta.ClientIP(c.Request), user.UUID, "logged in (OAuth)", "login")
 	c.Redirect(302, returnTo)
 }

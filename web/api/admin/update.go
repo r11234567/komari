@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
 	"os"
@@ -63,7 +64,7 @@ func UpdateUser(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to update user: "+err.Error())
 		return
 	}
-	auditlog.Log(c.ClientIP(), actorUUID, "User updated", "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actorUUID, "User updated", "warn")
 	api.RespondSuccess(c, gin.H{"uuid": req.Uuid})
 }
 
@@ -73,7 +74,7 @@ func UpdateMmdbGeoIP(c *gin.Context) {
 		return
 	}
 	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "GeoIP database updated", "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), uuid.(string), "GeoIP database updated", "info")
 	api.RespondSuccess(c, nil)
 }
 
@@ -113,7 +114,7 @@ func UploadFavicon(c *gin.Context) {
 		return
 	}
 	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "Favicon uploaded", "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), uuid.(string), "Favicon uploaded", "info")
 	api.RespondSuccess(c, nil)
 }
 
@@ -125,6 +126,6 @@ func DeleteFavicon(c *gin.Context) {
 		}
 	}
 	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "Favicon restored to default", "info")
+	auditlog.Log(requestmeta.ClientIP(c.Request), uuid.(string), "Favicon restored to default", "info")
 	api.RespondSuccess(c, nil)
 }

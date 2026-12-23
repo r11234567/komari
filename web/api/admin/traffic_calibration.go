@@ -3,6 +3,7 @@ package admin
 import (
 	"errors"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"strings"
 	"time"
@@ -144,7 +145,7 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		return
 	}
 	auditlog.Log(
-		c.ClientIP(),
+		requestmeta.ClientIP(c.Request),
 		fmt.Sprint(actor),
 		fmt.Sprintf("calibrated traffic for client %s cycle=%s mode=%s to up=%d down=%d note=%q", client.UUID, cycle, mode, snapshot.Effective.Up, snapshot.Effective.Down, strings.TrimSpace(request.Note)),
 		"warn",

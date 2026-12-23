@@ -2,6 +2,7 @@ package logger
 
 import (
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -16,7 +17,7 @@ func GinLogger() gin.HandlerFunc {
 		c.Next()
 
 		message := fmt.Sprintf("%d %s %s | %s | %s",
-			c.Writer.Status(), c.Request.Method, c.Request.URL.Path, c.ClientIP(), time.Since(start))
+			c.Writer.Status(), c.Request.Method, c.Request.URL.Path, requestmeta.ClientIP(c.Request), time.Since(start))
 		if len(c.Errors) > 0 {
 			message += " | " + c.Errors.String()
 		}

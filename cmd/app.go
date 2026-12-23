@@ -181,7 +181,7 @@ func (a *App) Bootstrap() error {
 	if proxies, err := config.GetAs[string](config.TrustedProxyPeersKey, ""); err != nil {
 		return fmt.Errorf("load trusted proxy settings: %w", err)
 	} else {
-		requestmeta.StoredTrustedProxies = proxies
+		requestmeta.SetStoredTrustedProxies(proxies)
 	}
 	if err := os.MkdirAll(datadir.Resolve("./data/theme"), os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
@@ -456,6 +456,8 @@ func (a *App) RunInstallGuide() (bool, error) {
 	logger.Infof("server", "First-run installation guide is available on %s", listenAddr)
 	if tok := controller.Token(); tok != "" {
 		logger.Infof("install", "First-run installation token (%s): %s", installweb.TokenHeader, tok)
+	} else {
+		logger.Warnf("install", "%s is not set; first-run installation endpoints (/api/install/complete, /api/install/restore) are open without a token. Set %s before exposing an uninitialized instance to untrusted networks.", installweb.TokenEnvKey, installweb.TokenEnvKey)
 	}
 	go func() {
 		if err := serveHTTP(a.server); err != nil && err != http.ErrServerClosed {

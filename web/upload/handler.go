@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/security"
 	"net/http"
@@ -114,7 +115,7 @@ func (h *Handler) Merge(c *gin.Context) {
 	}
 	result, err := h.Store.Finalize(owner, request.UploadID, func(session Session) (Result, error) {
 		session.Actor = api.GetPrincipal(c).UserUUID
-		session.RemoteIP = c.ClientIP()
+		session.RemoteIP = requestmeta.ClientIP(c.Request)
 		finalize, ok := h.Finalizers[session.Metadata.Purpose]
 		if !ok {
 			return Result{}, fmt.Errorf("unsupported upload purpose")

@@ -8,7 +8,6 @@ import (
 )
 
 type boundProxyTarget struct {
-	engine *gin.Engine
 	policy *requestmeta.Policy
 }
 
@@ -46,11 +45,14 @@ func ConfigureRequestMetadataForOrigin(engine *gin.Engine, canonicalOrigin strin
 }
 
 func bindMetadataPolicy(engine *gin.Engine, policy *requestmeta.Policy) error {
+	// Configure Gin's initial trusted proxy list once at startup before serving
+	// traffic. Runtime reloads update only the lock-free requestmeta.Policy to
+	// avoid racing with Gin's unsynchronized engine.trustedCIDRs reads.
 	if err := engine.SetTrustedProxies(policy.ProxyAddresses()); err != nil {
 		return err
 	}
 	boundProxyMu.Lock()
-	boundProxyTargets = append(boundProxyTargets, boundProxyTarget{engine: engine, policy: policy})
+	boundProxyTargets = append(boundProxyTargets, boundProxyTarget{policy: policy})
 	boundProxyMu.Unlock()
 	engine.Use(func(c *gin.Context) {
 		c.Request = policy.BindRequest(c.Request)
@@ -59,21 +61,19 @@ func bindMetadataPolicy(engine *gin.Engine, policy *requestmeta.Policy) error {
 	return nil
 }
 
-// ReloadTrustedProxies updates every active Gin engine and bound requestmeta
-// Policy in place so reverse-proxy edits take effect without restarting.
+// ReloadTrustedProxies updates every bound requestmeta Policy atomically in
+// place so reverse-proxy edits take effect without restarting or mutating Gin's
+// unsynchronized engine.trustedCIDRs during live traffic.
 func ReloadTrustedProxies(value string) error {
 	if _, err := requestmeta.TrustedProxies(value); err != nil {
 		return err
 	}
-	requestmeta.StoredTrustedProxies = value
+	requestmeta.SetStoredTrustedProxies(value)
 	boundProxyMu.Lock()
 	targets := append([]boundProxyTarget(nil), boundProxyTargets...)
 	boundProxyMu.Unlock()
 	for _, target := range targets {
 		if err := target.policy.UpdateProxies(value); err != nil {
-			return err
-		}
-		if err := target.engine.SetTrustedProxies(target.policy.ProxyAddresses()); err != nil {
 			return err
 		}
 	}

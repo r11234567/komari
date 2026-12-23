@@ -2,6 +2,7 @@ package admin
 
 import (
 	"errors"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"net/http"
 	"strconv"
 
@@ -74,7 +75,7 @@ func UpdateCredentialLifecyclePolicy(c *gin.Context) {
 		api.RespondError(c, 400, err.Error())
 		return
 	}
-	auditlog.Log(c.ClientIP(), api.GetPrincipal(c).UserUUID, "updated Agent credential lifecycle policy", "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), api.GetPrincipal(c).UserUUID, "updated Agent credential lifecycle policy", "warn")
 	api.RespondSuccess(c, saved)
 }
 func ReapproveAgentCredential(c *gin.Context) {
@@ -99,6 +100,6 @@ func ReapproveAgentCredential(c *gin.Context) {
 		api.RespondError(c, 400, err.Error())
 		return
 	}
-	auditlog.Log(c.ClientIP(), actor, "reauthorized Agent enrollment deadline: client="+c.Param("agent"), "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actor, "reauthorized Agent enrollment deadline: client="+c.Param("agent"), "warn")
 	api.RespondSuccess(c, gin.H{"accepted": true})
 }

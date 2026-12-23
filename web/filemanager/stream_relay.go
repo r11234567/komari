@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
 	"strconv"
@@ -196,7 +197,7 @@ func lookupStreamTransfer(c *gin.Context) (*streamTransfer, error) {
 func AgentTransfer(c *gin.Context) {
 	transfer, err := lookupStreamTransfer(c)
 	if err != nil {
-		logger.Warnf("file-transfer", "agent stream authentication failed method=%s path=%s remote=%s: %v", c.Request.Method, c.Request.URL.Path, c.ClientIP(), err)
+		logger.Warnf("file-transfer", "agent stream authentication failed method=%s path=%s remote=%s: %v", c.Request.Method, c.Request.URL.Path, requestmeta.ClientIP(c.Request), err)
 		_ = c.Error(err)
 		c.String(http.StatusUnauthorized, err.Error())
 		return
