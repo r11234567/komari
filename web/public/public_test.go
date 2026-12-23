@@ -311,7 +311,7 @@ func TestInstalledThemeServingModes(t *testing.T) {
 	StaticPanel(panel.Group("/"), panel.NoRoute)
 	for _, server := range []*gin.Engine{trusted, public} {
 		for _, image := range []string{
-			"/logo.png",
+			"/pwa-icon.png",
 			"/assets/flags/US.svg",
 			"/assets/flags/us.svg",
 			"/assets/os-debian.svg",
@@ -320,7 +320,7 @@ func TestInstalledThemeServingModes(t *testing.T) {
 			"/assets/logo/os-kali.svg",
 			"/assets/logo/os-astra.svg",
 			"/assets/logo/os-manjaro.svg",
-			"/assets/logo.png",
+			"/assets/pwa-icon.png",
 		} {
 			response := httptest.NewRecorder()
 			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, image, nil))
