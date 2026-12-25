@@ -172,8 +172,12 @@ func recordSSHWindowStatus(tx *gorm.DB, agentID string, status *rescuev1.RescueH
 	// A cancellation keeps its own state and the independently queued revoke.
 	now := time.Now().UTC()
 	succeeded := int32(commonv1.OperationState_OPERATION_STATE_SUCCEEDED)
+	var maxSequence uint64
+	if err := tx.Model(&models.RescueEvent{}).Select("COALESCE(MAX(sequence), 0)").Where("session = ?", grant.ID).Scan(&maxSequence).Error; err != nil {
+		return err
+	}
 	if err := tx.Create(&models.RescueEvent{
-		Session: grant.ID, Sequence: 1, OccurredAt: now, State: succeeded, SSHAccess: row.SSHAccess,
+		Session: grant.ID, Sequence: maxSequence + 1, OccurredAt: now, State: succeeded, SSHAccess: row.SSHAccess,
 	}).Error; err != nil {
 		return err
 	}

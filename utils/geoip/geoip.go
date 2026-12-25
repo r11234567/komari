@@ -3,6 +3,7 @@ package geoip
 import (
 	"net"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -11,8 +12,11 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-var CurrentProvider GeoIPService
-var geoCache *cache.Cache
+var (
+	providerMu      sync.RWMutex
+	CurrentProvider GeoIPService
+	geoCache        *cache.Cache
+)
 
 type GeoInfo struct {
 	ISOCode string
@@ -22,6 +26,29 @@ type GeoInfo struct {
 func init() {
 	CurrentProvider = &EmptyProvider{}
 	geoCache = cache.New(48*time.Hour, 1*time.Hour)
+}
+
+func currentProvider() GeoIPService {
+	providerMu.RLock()
+	p := CurrentProvider
+	providerMu.RUnlock()
+	if p == nil {
+		return &EmptyProvider{}
+	}
+	return p
+}
+
+func swapProvider(next GeoIPService) {
+	if next == nil {
+		next = &EmptyProvider{}
+	}
+	providerMu.Lock()
+	prev := CurrentProvider
+	CurrentProvider = next
+	providerMu.Unlock()
+	if prev != nil && prev != next {
+		_ = prev.Close()
+	}
 }
 
 // GeoIPService 接口定义了获取地理位置信息的核心方法。
@@ -57,81 +84,91 @@ func InitGeoIp() {
 		config.GeoIpProviderKey: "ipinfo",
 	})
 	if err != nil {
-		panic("Failed to get configuration for GeoIP: " + err.Error())
-	}
-	if !conf[config.GeoIpEnabledKey].(bool) {
+		logger.Error("geoip", "failed to load GeoIP configuration; using EmptyProvider", "error", err)
+		swapProvider(&EmptyProvider{})
 		return
 	}
-	switch conf[config.GeoIpProviderKey].(string) {
+	enabled, _ := conf[config.GeoIpEnabledKey].(bool)
+	if !enabled {
+		swapProvider(&EmptyProvider{})
+		return
+	}
+	providerName, _ := conf[config.GeoIpProviderKey].(string)
+	switch providerName {
 	case "mmdb":
-		NewCurrentProvider, err := NewMaxMindGeoIPService()
+		next, err := NewMaxMindGeoIPService()
 		if err != nil {
 			logger.Error("geoip", "failed to initialize MaxMind GeoIP service", "error", err)
 		}
-		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+		if next != nil {
+			swapProvider(next)
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			swapProvider(&EmptyProvider{})
 			logger.Error("geoip", "failed to initialize MaxMind GeoIP service; using EmptyProvider")
 		}
 	case "ip-api":
-		NewCurrentProvider, err := NewIPAPIService()
+		next, err := NewIPAPIService()
 		if err != nil {
 			logger.Error("geoip", "failed to initialize ip-api service", "error", err)
 		}
-		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+		if next != nil {
+			swapProvider(next)
 			logger.Info("geoip", "using GeoIP provider", "provider", "ip-api.com")
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			swapProvider(&EmptyProvider{})
 			logger.Warn("geoip", "failed to initialize ip-api service; using EmptyProvider")
 		}
 	case "geojs":
-		NewCurrentProvider, err := NewGeoJSService()
+		next, err := NewGeoJSService()
 		if err != nil {
 			logger.Error("geoip", "failed to initialize GeoJS service", "error", err)
 		}
-		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+		if next != nil {
+			swapProvider(next)
 			logger.Info("geoip", "using GeoIP provider", "provider", "geojs.io")
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			swapProvider(&EmptyProvider{})
 			logger.Warn("geoip", "failed to initialize GeoJS service; using EmptyProvider")
 		}
 	case "ipinfo":
-		NewCurrentProvider, err := NewIPInfoService()
+		next, err := NewIPInfoService()
 		if err != nil {
 			logger.Error("geoip", "failed to initialize IPInfo service", "error", err)
 		}
-		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+		if next != nil {
+			swapProvider(next)
 			logger.Info("geoip", "using GeoIP provider", "provider", "ipinfo.io")
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			swapProvider(&EmptyProvider{})
 			logger.Warn("geoip", "failed to initialize IPInfo service; using EmptyProvider")
 		}
 	default:
-		CurrentProvider = &EmptyProvider{}
+		swapProvider(&EmptyProvider{})
 	}
 }
 
 // Shutdown 关闭当前 GeoIP provider 持有的资源（如 mmdb 文件句柄）。供关闭流程调用。
 func Shutdown() error {
-	if CurrentProvider == nil {
+	providerMu.Lock()
+	prev := CurrentProvider
+	CurrentProvider = &EmptyProvider{}
+	providerMu.Unlock()
+	if prev == nil {
 		return nil
 	}
-	return CurrentProvider.Close()
+	return prev.Close()
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
-	providerName := CurrentProvider.Name()
+	provider := currentProvider()
+	providerName := provider.Name()
 	cacheKey := providerName + ":" + ip.String()
 
 	if cachedInfo, found := geoCache.Get(cacheKey); found {
 		return cachedInfo.(*GeoInfo), nil
 	}
 
-	info, err := CurrentProvider.GetGeoInfo(ip)
+	info, err := provider.GetGeoInfo(ip)
 	if err == nil && info != nil {
 		geoCache.Set(cacheKey, info, cache.DefaultExpiration)
 	}
@@ -139,7 +176,7 @@ func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 }
 
 func UpdateDatabase() error {
-	err := CurrentProvider.UpdateDatabase()
+	err := currentProvider().UpdateDatabase()
 	if err == nil {
 		geoCache.Flush()
 		logger.Info("geoip", "cache cleared due to database update")

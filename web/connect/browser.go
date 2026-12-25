@@ -277,10 +277,12 @@ func (s *browserService) WatchAgentStatus(ctx context.Context, req *connect.Requ
 		now := time.Now().UTC()
 		cycleUsages, _ := trafficledger.CurrentCalibratedCycleUsages(ctx, dbcore.GetDBInstance(), now)
 		online := stringSet(agent_runtime.GetAllOnlineUUIDs())
+		seen := make(map[string]bool, len(items))
 		for _, item := range items {
 			if item.Hidden && !isAdmin || len(requested) > 0 && !requested[item.UUID] {
 				continue
 			}
+			seen[item.UUID] = true
 			report := reportWithTrafficUsage(latest[item.UUID], cycleUsages, item.UUID)
 			summary := browserSummary(item, report, online[item.UUID], isAdmin, showGuestIP)
 			summary.TrafficAccounting = browserTrafficAccounting(item, report, cycleUsages, now)
@@ -295,6 +297,20 @@ func (s *browserService) WatchAgentStatus(ctx context.Context, req *connect.Requ
 				return err
 			}
 			last[item.UUID] = version
+		}
+		for id := range last {
+			if seen[id] {
+				continue
+			}
+			if err := stream.Send(&browserv1.WatchAgentStatusResponse{
+				Agent: &browserv1.AgentSummary{
+					AgentId: id,
+					Status:  browserv1.AgentStatus_AGENT_STATUS_UNSPECIFIED,
+				},
+			}); err != nil {
+				return err
+			}
+			delete(last, id)
 		}
 
 		if err := waitForWatchPoll(ctx, 2*time.Second, ticks, func() error {

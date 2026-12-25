@@ -115,7 +115,7 @@ func (c legacyColumn) value(v float64, tags map[string]string) string {
 		if name == "" {
 			name = "GPU " + tags["device_index"]
 		}
-		result = name + ": " + result
+		result = escapeCSVFormula(name + ": " + result)
 	}
 	return result
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/enrollment"
+	logger "github.com/komari-monitor/komari/utils/log"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/signatures"
 )
@@ -31,6 +32,23 @@ var allowedStatusPhases = map[string]bool{
 	"completed":   true,
 	"failed":      true,
 	"rolled_back": true,
+}
+
+func isTerminalPhase(phase string) bool {
+	return phase == "completed" || phase == "failed" || phase == "rolled_back"
+}
+
+func statusTransitionAllowed(prev UpgradeStatus, nextNonce, nextPhase string) bool {
+	if prev.Nonce == "" || prev.Nonce != nextNonce {
+		return true
+	}
+	if prev.Phase == "completed" {
+		return false
+	}
+	if isTerminalPhase(prev.Phase) && !isTerminalPhase(nextPhase) {
+		return false
+	}
+	return true
 }
 
 // UpgradeStatusReport matches komari-agent's hostcmd.PanelUpgradeStatusReport.
@@ -210,6 +228,10 @@ func VerifyAndRecordStatus(
 		statusStore.mu.Unlock()
 		return errors.New("upgrade status nonce does not match an active intent")
 	}
+	if existing, ok := statusStore.entries[report.AgentID]; ok && !statusTransitionAllowed(existing.status, report.Nonce, report.Phase) {
+		statusStore.mu.Unlock()
+		return nil
+	}
 	if len(statusStore.entries) >= maxStoredStatusCount {
 		for id := range statusStore.entries {
 			delete(statusStore.entries, id)
@@ -226,6 +248,9 @@ func VerifyAndRecordStatus(
 			ReportedAt:    reportedAt.UTC().Format(time.RFC3339),
 		},
 		expiresAt: now.Add(statusTTL),
+	}
+	if report.Phase == "completed" {
+		delete(statusStore.nonces, report.AgentID)
 	}
 	statusStore.mu.Unlock()
 	return nil
@@ -260,7 +285,9 @@ func RecordStatus(report UpgradeStatusReport) error {
 		return err
 	}
 	if report.Phase == "completed" {
-		_ = CancelKeepStatus(report.AgentID)
+		if cancelErr := CancelKeepStatus(report.AgentID); cancelErr != nil {
+			logger.Warnf("agent-upgrade", "failed to clear completed upgrade intent for %s: %v", report.AgentID, cancelErr)
+		}
 	}
 	return nil
 }

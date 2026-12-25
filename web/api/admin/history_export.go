@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -374,9 +376,21 @@ func (a *backgroundExportAPI) download(c *gin.Context) {
 		exportError(c, 409, errors.New("source generation or history changed; create a new export"))
 		return
 	}
+	f, info, e := a.queue.OpenOutput(c.Request.Context(), j.ID)
+	if e != nil {
+		if errors.Is(e, os.ErrNotExist) || errors.Is(e, historyexport.ErrNotFound) {
+			exportError(c, http.StatusNotFound, errors.New("export file is unavailable"))
+			return
+		}
+		exportError(c, http.StatusInternalServerError, e)
+		return
+	}
+	defer f.Close()
 	c.Header("X-Content-SHA256", j.SHA256)
 	c.Header("X-Export-Format-Version", strconv.Itoa(j.FormatVersion))
-	c.FileAttachment(a.queue.Path(j.ID, ".csv"), j.Filename)
+	c.Header("Content-Disposition", `attachment; filename="`+strings.NewReplacer(`"`, "_", "\r", "_", "\n", "_").Replace(j.Filename)+`"`)
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	http.ServeContent(c.Writer, c.Request, j.Filename, info.ModTime(), f)
 }
 func (a *backgroundExportAPI) retention(c *gin.Context) {
 	if _, ok := a.owner(c); !ok {

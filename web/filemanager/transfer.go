@@ -46,6 +46,7 @@ type uploadSession struct {
 	WorkspaceID string
 	SystemUser  string
 	closed      bool
+	inFlight    bool
 	mu          sync.Mutex
 	ID          string
 	UUID        string
@@ -295,7 +296,7 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		return
 	}
 	session.mu.Lock()
-	if session.closed {
+	if session.closed || session.inFlight {
 		session.mu.Unlock()
 		respondTransferError(c, ErrUnknownToken)
 		return
@@ -456,8 +457,8 @@ func mergeRemoteUpload(c *gin.Context, clientUUID string) {
 		return
 	}
 	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.closed {
+	if session.closed || session.inFlight {
+		session.mu.Unlock()
 		respondTransferError(c, ErrUnknownToken)
 		return
 	}
@@ -465,26 +466,37 @@ func mergeRemoteUpload(c *gin.Context, clientUUID string) {
 	if chunkSize <= 0 {
 		chunkSize = DefaultTransferChunkSize
 	}
+	targetPath := session.Path
+	sessionID := session.ID
+	sessionSize := session.Size
+	session.inFlight = true
+	session.mu.Unlock()
+
 	_, err = Call(c.Request.Context(), clientUUID, "upload_commit", map[string]any{
-		"path":        session.Path,
-		"upload_id":   session.ID,
-		"chunk_index": uploadChunkCount(session.Size, chunkSize),
-		"chunk_count": uploadChunkCount(session.Size, chunkSize),
-		"total_size":  session.Size,
+		"path":        targetPath,
+		"upload_id":   sessionID,
+		"chunk_index": uploadChunkCount(sessionSize, chunkSize),
+		"chunk_count": uploadChunkCount(sessionSize, chunkSize),
+		"total_size":  sessionSize,
 		"chunk_size":  chunkSize,
-		"offset":      session.Size,
+		"offset":      sessionSize,
 		"first":       false,
 		"final":       true,
 	}, CallOptions{Timeout: 90 * time.Second})
+
+	session.mu.Lock()
+	session.inFlight = false
 	if err != nil {
 		// Only a positive Agent result for this upload can prove completion.
 		// An existing path with matching length may still be the old file.
-		saveUploadSession(session)
+		_ = saveUploadSession(session)
+		session.mu.Unlock()
 		respondTransferError(c, err)
 		return
 	}
 	finishUploadSession(session)
-	auditFileTransfer(c, "upload", clientUUID, session.Path)
+	session.mu.Unlock()
+	auditFileTransfer(c, "upload", clientUUID, targetPath)
 	api.RespondSuccess(c, gin.H{"complete": true})
 }
 
@@ -510,8 +522,8 @@ func cancelUpload(c *gin.Context, clientUUID string) {
 		return
 	}
 	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.closed {
+	if session.closed || session.inFlight {
+		session.mu.Unlock()
 		respondTransferError(c, ErrUnknownToken)
 		return
 	}
@@ -519,19 +531,28 @@ func cancelUpload(c *gin.Context, clientUUID string) {
 	// while an explicit cancel is in flight.
 	session.ExpiresAt = time.Now()
 	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
+	targetPath := session.Path
 	if err := saveUploadSession(session); err != nil {
+		session.mu.Unlock()
 		respondTransferError(c, err)
 		return
 	}
+	session.inFlight = true
+	session.mu.Unlock()
+
 	_, err = Call(c.Request.Context(), clientUUID, "upload_cancel", map[string]any{
 		"upload_id": id,
-		"path":      session.Path,
+		"path":      targetPath,
 	}, CallOptions{Timeout: 30 * time.Second})
+
+	session.mu.Lock()
+	session.inFlight = false
 	if err == nil {
 		finishUploadSession(session)
 	} else {
 		detachUploadSession(session)
 	}
+	session.mu.Unlock()
 	api.RespondSuccess(c, gin.H{"cancelled": true})
 }
 
@@ -950,6 +971,11 @@ func acquireUploadSession(id, clientUUID, path string, size, offset int64, works
 	}
 	if session == nil {
 		if restoredSession := restoreUploadSession(id); restoredSession != nil {
+			if (len(workspaceIDs) > 0 && (workspaceIDs[0] == "" || restoredSession.WorkspaceID != workspaceIDs[0])) || restoredSession.UUID != clientUUID ||
+				(path != "" && restoredSession.Path != path) ||
+				(size != 0 && restoredSession.Size != size) {
+				return nil, false, errors.New("upload session does not match request")
+			}
 			uploadMu.Lock()
 			if existing := uploadSessions[id]; existing != nil {
 				session = existing
@@ -1032,8 +1058,13 @@ func detachUploadSession(session *uploadSession) {
 }
 
 func removeExpiredUploadSession(session *uploadSession, now time.Time) bool {
-	session.mu.Lock()
+	if !session.mu.TryLock() {
+		return false
+	}
 	defer session.mu.Unlock()
+	if session.inFlight {
+		return false
+	}
 	if session.closed || now.Before(session.ExpiresAt) {
 		return session.closed
 	}

@@ -25,6 +25,7 @@ import (
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/requestscheme"
 	"github.com/komari-monitor/komari/utils/tcplisten"
+	"github.com/komari-monitor/komari/web/security"
 )
 
 type Settings struct {
@@ -470,7 +471,7 @@ func (m *Manager) Apply(settings Settings) error {
 	}
 	server := &http.Server{
 		Addr:              normalized.Listen,
-		Handler:           m.httpsSecurityHandler(handler),
+		Handler:           security.SlowBodyDeadlineHandler(m.httpsSecurityHandler(handler), 15*time.Second),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
@@ -478,6 +479,8 @@ func (m *Manager) Apply(settings Settings) error {
 		Addr:              normalized.Listen,
 		Handler:           m.httpsPortRedirectHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	tlsConfig := &tls.Config{

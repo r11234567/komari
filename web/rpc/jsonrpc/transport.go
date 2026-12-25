@@ -130,12 +130,14 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		if token != "" {
 			var params struct {
 				Clients []string `json:"clients"`
+				Command string   `json:"command"`
 			}
 			if req.Method != "admin:exec" || req.BindParams(&params) != nil {
 				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "unsupported credential action", nil)
 			}
 			bound := rpc.NewContextWithMeta(ctx, meta)
-			if _, err := credentialaction.Consume(bound, token, credential.SensitiveOperation, credentialaction.ScopedResource("rpc:"+req.Method, params.Clients...)); err != nil {
+			targets := credentialaction.ExecutionTargets(params.Clients, params.Command, nil, nil, "", 0, 0, false)
+			if _, err := credentialaction.Consume(bound, token, credential.SensitiveOperation, credentialaction.ScopedResource("rpc:"+req.Method, targets...)); err != nil {
 				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
 			}
 			return Dispatch(ctx, meta, req)
@@ -145,7 +147,7 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 			code = headerTwoFACode(c)
 		}
 		bound := rpc.NewContextWithMeta(ctx, meta)
-		if code == "" {
+		if code == "" && req.Method != "admin:exec" {
 			if _, ok := credentialaction.SudoActive(bound); ok {
 				return Dispatch(ctx, meta, req)
 			}

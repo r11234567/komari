@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"mime"
 	"mime/quotedprintable"
+	"net"
 	"net/mail"
 	"net/smtp"
 	"strconv"
@@ -183,97 +184,94 @@ func (e *EmailSender) SendTextMessage(message, title string) error {
 
 	fullMsg := []byte(strings.Join(headers, "\r\n") + "\r\n\r\n" + bodyBuf.String())
 
+	const smtpTimeout = 15 * time.Second
 	addr := e.Addition.Host + ":" + strconv.Itoa(e.Addition.Port)
+
+	sendWithClient := func(c *smtp.Client) error {
+		if err := c.Auth(auth); err != nil {
+			return fmt.Errorf("failed to authenticate: %w", err)
+		}
+		if err := c.Mail(senderAddr); err != nil {
+			return fmt.Errorf("failed to set sender: %w", err)
+		}
+		for _, rcpt := range rcptList {
+			if err := c.Rcpt(rcpt); err != nil {
+				return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
+			}
+		}
+		w, err := c.Data()
+		if err != nil {
+			return fmt.Errorf("failed to get data writer: %w", err)
+		}
+		if _, err := w.Write(fullMsg); err != nil {
+			return fmt.Errorf("failed to write message: %w", err)
+		}
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("failed to close data writer: %w", err)
+		}
+		return c.Quit()
+	}
 
 	if e.Addition.UseSSL {
 		// Use TLS. If port is 465, prefer implicit TLS. Otherwise, use STARTTLS.
 		if e.Addition.Port == 465 {
-			// Implicit TLS (SMTPS)
 			tlsCfg := &tls.Config{ServerName: e.Addition.Host}
-			conn, err := tls.Dial("tcp", addr, tlsCfg)
+			dialer := &tls.Dialer{
+				NetDialer: &net.Dialer{Timeout: smtpTimeout},
+				Config:    tlsCfg,
+			}
+			conn, err := dialer.Dial("tcp", addr)
 			if err != nil {
 				return fmt.Errorf("failed to establish implicit TLS connection: %w", err)
 			}
 			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
 
 			c, err := smtp.NewClient(conn, e.Addition.Host)
 			if err != nil {
 				return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
 			}
 			defer c.Close()
-
-			if err = c.Auth(auth); err != nil {
-				return fmt.Errorf("failed to authenticate: %w", err)
-			}
-
-			if err = c.Mail(senderAddr); err != nil {
-				return fmt.Errorf("failed to set sender: %w", err)
-			}
-			for _, rcpt := range rcptList {
-				if err = c.Rcpt(rcpt); err != nil {
-					return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
-				}
-			}
-
-			w, err := c.Data()
-			if err != nil {
-				return fmt.Errorf("failed to get data writer: %w", err)
-			}
-			if _, err = w.Write(fullMsg); err != nil {
-				return fmt.Errorf("failed to write message: %w", err)
-			}
-			if err = w.Close(); err != nil {
-				return fmt.Errorf("failed to close data writer: %w", err)
-			}
-			return c.Quit()
-		} else {
-			// STARTTLS
-			c, err := smtp.Dial(addr)
-			if err != nil {
-				return fmt.Errorf("failed to dial SMTP server: %w", err)
-			}
-			defer c.Close()
-
-			if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
-				return fmt.Errorf("failed to start TLS: %w", err)
-			}
-
-			if err = c.Auth(auth); err != nil {
-				return fmt.Errorf("failed to authenticate: %w", err)
-			}
-
-			if err = c.Mail(senderAddr); err != nil {
-				return fmt.Errorf("failed to set sender: %w", err)
-			}
-			for _, rcpt := range rcptList {
-				if err = c.Rcpt(rcpt); err != nil {
-					return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
-				}
-			}
-
-			w, err := c.Data()
-			if err != nil {
-				return fmt.Errorf("failed to get data writer: %w", err)
-			}
-			if _, err = w.Write(fullMsg); err != nil {
-				return fmt.Errorf("failed to write message: %w", err)
-			}
-			if err = w.Close(); err != nil {
-				return fmt.Errorf("failed to close data writer: %w", err)
-			}
-
-			return c.Quit()
+			return sendWithClient(c)
 		}
-	} else {
-		// Send without SSL/TLS (less secure). We still reuse the composed message and parsed addresses.
-		return smtp.SendMail(
-			addr,
-			auth,
-			senderAddr,
-			rcptList,
-			fullMsg,
-		)
+		// STARTTLS
+		conn, err := net.DialTimeout("tcp", addr, smtpTimeout)
+		if err != nil {
+			return fmt.Errorf("failed to dial SMTP server: %w", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+
+		c, err := smtp.NewClient(conn, e.Addition.Host)
+		if err != nil {
+			return fmt.Errorf("failed to create SMTP client: %w", err)
+		}
+		defer c.Close()
+		if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
+			return fmt.Errorf("failed to start TLS: %w", err)
+		}
+		return sendWithClient(c)
 	}
+
+	// Send without forced SSL/TLS; still bound dial and I/O deadlines.
+	conn, err := net.DialTimeout("tcp", addr, smtpTimeout)
+	if err != nil {
+		return fmt.Errorf("failed to dial SMTP server: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+
+	c, err := smtp.NewClient(conn, e.Addition.Host)
+	if err != nil {
+		return fmt.Errorf("failed to create SMTP client: %w", err)
+	}
+	defer c.Close()
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
+			return fmt.Errorf("failed to start TLS: %w", err)
+		}
+	}
+	return sendWithClient(c)
 }
 
 // 确保实现了 IMessageSender 接口

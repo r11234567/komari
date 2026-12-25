@@ -21,12 +21,14 @@ import (
 )
 
 var (
-	providers                = map[string]factory.IMessageSender{}
-	mu                       = sync.Mutex{}
-	providerDeliveryMu       = sync.RWMutex{}
-	once                     = sync.Once{}
-	loadNotificationSettings = config.GetMany
-	writeSendAudit           = func(ip, actor, level, event string, fields map[string]string) {
+	providers                   = map[string]factory.IMessageSender{}
+	mu                          = sync.Mutex{}
+	providerDeliveryMu          = sync.RWMutex{}
+	once                        = sync.Once{}
+	shutdownMu                  sync.Mutex
+	shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	loadNotificationSettings    = config.GetMany
+	writeSendAudit              = func(ip, actor, level, event string, fields map[string]string) {
 		auditlog.Log(ip, actor, fmt.Sprintf("%s %v", event, fields), level)
 	}
 	channelsForKind = storedChannels
@@ -50,8 +52,31 @@ func providerByName(name string) factory.IMessageSender {
 	return providers[name]
 }
 
+func activeShutdownContext() context.Context {
+	shutdownMu.Lock()
+	defer shutdownMu.Unlock()
+	if shutdownCtx == nil {
+		shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	}
+	return shutdownCtx
+}
+
+func resetShutdownContext() {
+	shutdownMu.Lock()
+	defer shutdownMu.Unlock()
+	if shutdownCtx == nil || shutdownCtx.Err() != nil {
+		shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	}
+}
+
 // Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
 func Shutdown() error {
+	shutdownMu.Lock()
+	cancel := shutdownCancel
+	shutdownMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	flushDigestBatches()
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
@@ -70,6 +95,7 @@ func Shutdown() error {
 }
 
 func Initialize() {
+	resetShutdownContext()
 	if err := EnsureRoutes(); err != nil {
 		logger.Errorf("message-sender", "Failed to migrate routes: %v", err)
 		return
@@ -331,6 +357,7 @@ func notificationDeliverySettings() (map[string]any, string, error) {
 
 // SyncProviders loads every channel selected by the route table and drops the rest.
 func SyncProviders() error {
+	resetShutdownContext()
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
 	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
@@ -377,7 +404,7 @@ func SyncProviders() error {
 
 func deliverTo(name string, event models.EventMessage, template string) error {
 	if NotificationChannelRegistered(name) {
-		return CallNotificationChannel(context.Background(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
+		return CallNotificationChannel(activeShutdownContext(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
 	}
 
 	provider := providerByName(name)
@@ -391,27 +418,50 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 		}
 		provider = providerByName(name)
 	}
-	providerDeliveryMu.RLock()
-	defer providerDeliveryMu.RUnlock()
-	provider = providerByName(name)
 	if provider == nil {
 		return fmt.Errorf("message sender %s is not loaded", name)
 	}
+	ctx := activeShutdownContext()
+	retryBackoffs := [...]time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
 	var err error
 	if eventSender, ok := provider.(factory.IEventMessageSender); ok {
-		for range 3 {
+		for attempt := range 3 {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
 			err = eventSender.SendEvent(event)
 			if deliverySucceeded(err) {
 				return nil
+			}
+			if attempt < len(retryBackoffs) {
+				timer := time.NewTimer(retryBackoffs[attempt])
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
 			}
 		}
 		return err
 	}
 	message := parseTemplate(template, event)
-	for range 3 {
+	for attempt := range 3 {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		err = provider.SendTextMessage(message, event.Event)
 		if deliverySucceeded(err) {
 			return nil
+		}
+		if attempt < len(retryBackoffs) {
+			timer := time.NewTimer(retryBackoffs[attempt])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return err

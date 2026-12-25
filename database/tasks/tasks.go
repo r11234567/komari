@@ -123,3 +123,19 @@ func SaveTaskResult(taskId, clientId, result string, exitCode int, timestamp tim
 func ClearTaskResultsByTimeBefore(before time.Time) error {
 	return dbcore.GetDBInstance().Where("created_at < ?", before.UTC()).Delete(&models.TaskResult{}).Error
 }
+
+// ReconcileInterruptedTasks marks any task_results left unfinished by a panel
+// crash or restart so historical records never stay stuck running forever.
+func ReconcileInterruptedTasks(now time.Time) error {
+	db := dbcore.GetDBInstance()
+	if db == nil {
+		return nil
+	}
+	return db.Model(&models.TaskResult{}).
+		Where("finished_at IS NULL").
+		Updates(map[string]any{
+			"exit_code":   -1,
+			"finished_at": now.UTC(),
+			"result":      gorm.Expr("CASE WHEN result IS NULL OR result = '' THEN ? ELSE result END", "execution interrupted by panel restart"),
+		}).Error
+}

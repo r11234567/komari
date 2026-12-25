@@ -57,7 +57,16 @@ func WithToken(ctx context.Context, token string) context.Context {
 // IsStrictFreshAction reports whether a Connect/scoped action must always
 // consume a fresh verification proof instead of reusing the 3-minute sudo window.
 func IsStrictFreshAction(action string) bool {
-	return action == "privileged:confirm"
+	switch action {
+	case "privileged:confirm",
+		"api-token:create",
+		"rescue:create",
+		"enrollment:revoke",
+		"execution:create":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsStrictFreshResource reports whether a REST/credential resource must always

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/komari-monitor/komari/web/security"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -14,7 +15,9 @@ import (
 
 func newH2CServer(addr string, handler http.Handler) *http.Server {
 	const headerTimeout = 10 * time.Second
+	const bodyTimeout = 15 * time.Second
 	const maxUpgradeBody = 64 << 10
+	handler = security.SlowBodyDeadlineHandler(handler, bodyTimeout)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
