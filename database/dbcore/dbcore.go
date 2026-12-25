@@ -61,6 +61,12 @@ func SetVersionID(id string) {
 	versionID = id
 }
 
+// SQLiteDatabaseFile returns the resolved SQLite database file path without
+// acquiring a connection from the primary database pool.
+func SQLiteDatabaseFile() string {
+	return resolveDatabaseFile()
+}
+
 // resolveDatabaseFile 返回当前使用的 SQLite 数据库文件路径。
 func resolveDatabaseFile() string {
 	dbFile := flags.DatabaseFile
