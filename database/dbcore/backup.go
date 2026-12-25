@@ -208,7 +208,7 @@ func rotateUpgradeBackup(dataDir, backupDir string, now time.Time) (string, erro
 		}
 		now = now.Add(time.Second)
 	}
-	if err := backupDataDirectory(dataDir, path, nil, false); err != nil {
+	if err := backupDataDirectory(dataDir, path, map[string]struct{}{backupDir: {}}, false); err != nil {
 		return "", err
 	}
 	if err := pruneUpgradeBackups(backupDir, filepath.Base(path)); err != nil {

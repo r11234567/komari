@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/internal/datadir"
 )
 
@@ -77,6 +78,12 @@ func NewStore(root string) *Store {
 func (s *Store) rootDir() string {
 	if strings.TrimSpace(s.Root) != "" {
 		return s.Root
+	}
+	if datadir.IsPinned() {
+		return datadir.Resolve(defaultUploadPath)
+	}
+	if customRoot := flags.EffectiveDataDir(); customRoot != "" && customRoot != datadir.Root {
+		return filepath.Join(customRoot, ".uploading")
 	}
 	return datadir.Resolve(defaultUploadPath)
 }

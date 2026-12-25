@@ -313,7 +313,7 @@ func (a *App) InitStores() error {
 	a.addCleanup("telemetry-scheduler", metricstore.StopTelemetryScheduler)
 	a.startExportPolicy()
 	a.startInProcessExportWorker()
-	stopEvidence, err := trafficevidence.Start("./data/traffic-evidence/store.db")
+	stopEvidence, err := trafficevidence.Start(datadir.Resolve("./data/traffic-evidence/store.db"))
 	if err != nil {
 		logger.Infof("traffic-evidence", "Traffic evidence storage unavailable: %v", err)
 	} else {

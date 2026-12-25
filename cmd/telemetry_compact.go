@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/internal/datadir"
@@ -30,7 +31,7 @@ func init() {
 		if !offline || destination == "" || backup == "" {
 			return fmt.Errorf("stop panel AND export workers, then pass --confirm-offline --output NEW-METRICS.db --backup-dir NEW-BACKUP-DIRECTORY")
 		}
-		pending, err := dbcore.PendingRestore(datadir.Root)
+		pending, err := dbcore.PendingRestore(flags.EffectiveDataDir())
 		if err != nil {
 			return err
 		}

@@ -117,7 +117,11 @@ func backupOnVersionUpgrade() {
 		instance.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	}
 
-	bakPath, zipErr := rotateUpgradeBackup(datadir.Resolve(datadir.Root), "./backup", time.Now())
+	backupDir := "./backup"
+	if datadir.IsCustomPinned() {
+		backupDir = filepath.Join(datadir.ActiveRoot(), ".upgrade-backups")
+	}
+	bakPath, zipErr := rotateUpgradeBackup(datadir.Resolve(datadir.Root), backupDir, time.Now())
 	if zipErr != nil {
 		logger.Errorf("dbcore", "[upgrade-backup] failed to backup ./data before upgrade (from %q to %q): %v", prevVersion, versionID, zipErr)
 		return
@@ -435,7 +439,7 @@ func doInitialize() error {
 	if err := retireLegacySessionRows(instance); err != nil {
 		return fmt.Errorf("retire legacy session rows: %w", err)
 	}
-	if _, err := reconcileStartupSecurityEpoch(filepath.Join(".", "data"), instance); err != nil {
+	if _, err := reconcileStartupSecurityEpoch(flags.EffectiveDataDir(), instance); err != nil {
 		return fmt.Errorf("reconcile security epoch: %w", err)
 	}
 	if err := instance.AutoMigrate(
