@@ -49,3 +49,51 @@ func TestGeoIPSwapClosesPreviousAndRaceSafe(t *testing.T) {
 		t.Fatalf("Shutdown failed: %v", err)
 	}
 }
+
+type blockingGeoProvider struct {
+	name    string
+	entered chan struct{}
+	release chan struct{}
+	closed  atomic.Int32
+}
+
+func (b *blockingGeoProvider) Name() string { return b.name }
+func (b *blockingGeoProvider) GetGeoInfo(net.IP) (*GeoInfo, error) {
+	close(b.entered)
+	<-b.release
+	return &GeoInfo{ISOCode: "JP", Name: b.name}, nil
+}
+func (b *blockingGeoProvider) UpdateDatabase() error { return nil }
+func (b *blockingGeoProvider) Close() error          { b.closed.Add(1); return nil }
+
+func TestGeoIPRefCountedSwapDoesNotCloseInFlightReader(t *testing.T) {
+	t.Cleanup(func() { _ = Shutdown() })
+
+	geoCache.Flush()
+	p := &blockingGeoProvider{
+		name:    "blocking-geo-test",
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	swapProvider(p)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := GetGeoInfo(net.ParseIP("198.51.100.1"))
+		done <- err
+	}()
+	<-p.entered
+
+	swapProvider(&stubGeoProvider{name: "replacement"})
+	if p.closed.Load() != 0 {
+		t.Fatalf("provider closed while GetGeoInfo still in flight: closed=%d", p.closed.Load())
+	}
+
+	close(p.release)
+	if err := <-done; err != nil {
+		t.Fatalf("GetGeoInfo returned error: %v", err)
+	}
+	if p.closed.Load() != 1 {
+		t.Fatalf("expected retired provider to close once after reader exit, got %d", p.closed.Load())
+	}
+}

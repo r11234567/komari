@@ -2,6 +2,7 @@ package email
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"mime"
@@ -90,6 +91,16 @@ func (e *EmailSender) Destroy() error {
 }
 
 func (e *EmailSender) SendTextMessage(message, title string) error {
+	return e.SendTextMessageContext(context.Background(), message, title)
+}
+
+func (e *EmailSender) SendTextMessageContext(ctx context.Context, message, title string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if e.Addition.Host == "" || e.Addition.Sender == "" || e.Addition.Username == "" || e.Addition.Password == "" || e.Addition.Receiver == "" {
 		return fmt.Errorf("email sending is not fully configured")
@@ -220,59 +231,102 @@ func (e *EmailSender) SendTextMessage(message, title string) error {
 				NetDialer: &net.Dialer{Timeout: smtpTimeout},
 				Config:    tlsCfg,
 			}
-			conn, err := dialer.Dial("tcp", addr)
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				return fmt.Errorf("failed to establish implicit TLS connection: %w", err)
 			}
 			defer conn.Close()
+			stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stopCancel()
 			_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
 
 			c, err := smtp.NewClient(conn, e.Addition.Host)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
 			}
 			defer c.Close()
-			return sendWithClient(c)
+			err = sendWithClient(c)
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
 		// STARTTLS
-		conn, err := net.DialTimeout("tcp", addr, smtpTimeout)
+		conn, err := (&net.Dialer{Timeout: smtpTimeout}).DialContext(ctx, "tcp", addr)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("failed to dial SMTP server: %w", err)
 		}
 		defer conn.Close()
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stopCancel()
 		_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
 
 		c, err := smtp.NewClient(conn, e.Addition.Host)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("failed to create SMTP client: %w", err)
 		}
 		defer c.Close()
 		if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("failed to start TLS: %w", err)
 		}
-		return sendWithClient(c)
+		err = sendWithClient(c)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	}
 
 	// Send without forced SSL/TLS; still bound dial and I/O deadlines.
-	conn, err := net.DialTimeout("tcp", addr, smtpTimeout)
+	conn, err := (&net.Dialer{Timeout: smtpTimeout}).DialContext(ctx, "tcp", addr)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("failed to dial SMTP server: %w", err)
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
 
 	c, err := smtp.NewClient(conn, e.Addition.Host)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("failed to create SMTP client: %w", err)
 	}
 	defer c.Close()
 	if ok, _ := c.Extension("STARTTLS"); ok {
 		if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("failed to start TLS: %w", err)
 		}
 	}
-	return sendWithClient(c)
+	err = sendWithClient(c)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
-// 确保实现了 IMessageSender 接口
+// 确保实现了 IMessageSender 和 IContextMessageSender 接口
 var _ factory.IMessageSender = (*EmailSender)(nil)
+var _ factory.IContextMessageSender = (*EmailSender)(nil)

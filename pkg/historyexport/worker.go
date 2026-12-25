@@ -703,6 +703,9 @@ func (w *Worker) verifyCheckpoint(ctx context.Context, j *Job) error {
 		if e != nil {
 			return e
 		}
+		if w.io != nil && w.io.inProcess {
+			w.io.add(int64(n))
+		}
 		h.Write(buf[:n])
 		remaining -= int64(n)
 		consumed := j.Committed.Offset - remaining
@@ -1087,7 +1090,13 @@ func (w *Worker) sample(ctx context.Context, j *Job, snapshot metric.ExportSnaps
 		}()
 		pending := 0
 		for i := firstUnit; i < len(snapshot.Units); i++ {
-			e = metric.VisitExportInputProgress(metric.WithTelemetryEntities(ctx, []string{j.UUID}), w.Queue.Path(j.ID, ".snapshot"), snapshot, i, func(records, bytes int64) { j.DecodedRecords += records; j.ScannedInputBytes += bytes }, func(ob metric.ExportObservation) error {
+			e = metric.VisitExportInputProgress(metric.WithTelemetryEntities(ctx, []string{j.UUID}), w.Queue.Path(j.ID, ".snapshot"), snapshot, i, func(records, bytes int64) {
+				j.DecodedRecords += records
+				j.ScannedInputBytes += bytes
+				if w.io != nil && w.io.inProcess {
+					w.io.add(bytes)
+				}
+			}, func(ob metric.ExportObservation) error {
 				if e := ctx.Err(); e != nil {
 					return e
 				}
@@ -1268,6 +1277,9 @@ func (w *Worker) sample(ctx context.Context, j *Job, snapshot metric.ExportSnaps
 		var value float64
 		if e = rows.Scan(&slot, &name, &tags, &value); e != nil {
 			return e
+		}
+		if w.io != nil && w.io.inProcess {
+			w.io.add(int64(len(name) + len(tags) + 16))
 		}
 		if slot != current {
 			if e = flush(); e != nil {

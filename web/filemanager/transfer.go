@@ -43,19 +43,20 @@ const (
 var ErrTooManyUploads = errors.New("too many concurrent uploads")
 
 type uploadSession struct {
-	WorkspaceID string
-	SystemUser  string
-	closed      bool
-	inFlight    bool
-	mu          sync.Mutex
-	ID          string
-	UUID        string
-	Path        string
-	Size        int64
-	ChunkSize   int64
-	NextOffset  int64
-	ExpiresAt   time.Time
-	slotHeld    bool
+	WorkspaceID  string
+	SystemUser   string
+	closed       bool
+	inFlight     bool
+	activeChunks int
+	mu           sync.Mutex
+	ID           string
+	UUID         string
+	Path         string
+	Size         int64
+	ChunkSize    int64
+	NextOffset   int64
+	ExpiresAt    time.Time
+	slotHeld     bool
 }
 
 type previewToken struct {
@@ -327,11 +328,21 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 	session.ExpiresAt = time.Now().Add(streamCallTimeout)
 	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
 	err = saveUploadSession(session)
+	if err == nil {
+		session.activeChunks++
+	}
 	session.mu.Unlock()
 	if err != nil {
 		respondTransferError(c, err)
 		return
 	}
+	defer func() {
+		session.mu.Lock()
+		if session.activeChunks > 0 {
+			session.activeChunks--
+		}
+		session.mu.Unlock()
+	}()
 
 	if c.Request.ContentLength >= 0 && c.Request.ContentLength != expectedSize {
 		logger.Warnf("file-transfer", "upload chunk content length mismatch client=%s upload_id=%s chunk=%d got=%d want=%d", clientUUID, uploadID, index, c.Request.ContentLength, expectedSize)
@@ -462,6 +473,11 @@ func mergeRemoteUpload(c *gin.Context, clientUUID string) {
 		respondTransferError(c, ErrUnknownToken)
 		return
 	}
+	if session.activeChunks > 0 {
+		session.mu.Unlock()
+		api.RespondError(c, http.StatusConflict, "upload chunk transfer is still in progress")
+		return
+	}
 	chunkSize := session.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = DefaultTransferChunkSize
@@ -525,6 +541,11 @@ func cancelUpload(c *gin.Context, clientUUID string) {
 	if session.closed || session.inFlight {
 		session.mu.Unlock()
 		respondTransferError(c, ErrUnknownToken)
+		return
+	}
+	if session.activeChunks > 0 {
+		session.mu.Unlock()
+		api.RespondError(c, http.StatusConflict, "upload chunk transfer is still in progress")
 		return
 	}
 	// Keep the cleanup record if the grant is revoked or the Agent disconnects
@@ -1062,7 +1083,7 @@ func removeExpiredUploadSession(session *uploadSession, now time.Time) bool {
 		return false
 	}
 	defer session.mu.Unlock()
-	if session.inFlight {
+	if session.inFlight || session.activeChunks > 0 {
 		return false
 	}
 	if session.closed || now.Before(session.ExpiresAt) {

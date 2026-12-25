@@ -322,6 +322,15 @@ func (a *App) InitStores() error {
 	return nil
 }
 
+func runRecovered(component string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Errorf(component, "panic recovered in background task: %v", r)
+		}
+	}()
+	fn()
+}
+
 // InitProviders 初始化外部 provider。
 //
 // OAuth 必须在 HTTP 服务开始接收请求之前同步完成，否则 oauth.CurrentProvider()
@@ -330,7 +339,7 @@ func (a *App) InitProviders() error {
 	a.initOAuth()
 
 	// GeoIP：可能涉及下载/加载 mmdb，放后台执行避免拖慢启动。
-	go geoip.InitGeoIp()
+	go runRecovered("geoip", geoip.InitGeoIp)
 	a.addCleanup("geoip", func(context.Context) error {
 		return geoip.Shutdown()
 	})
@@ -723,14 +732,14 @@ func (a *App) registerReloadHandlers(corsControllers ...*security.CorsController
 	// GeoIP provider 切换。
 	a.reload.Register("geoip-provider", func(event config.ConfigEvent) {
 		if event.IsChanged(config.GeoIpProviderKey) {
-			go geoip.InitGeoIp()
+			go runRecovered("geoip", geoip.InitGeoIp)
 		}
 	})
 
 	// 消息发送方式切换。
 	a.reload.Register("message-sender", func(event config.ConfigEvent) {
 		if event.IsChanged(config.NotificationMethodKey) || event.IsChanged(config.NotificationRoutesKey) {
-			go messageSender.Initialize()
+			go runRecovered("message-sender", messageSender.Initialize)
 		}
 	})
 

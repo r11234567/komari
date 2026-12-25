@@ -365,7 +365,8 @@ func (q *Queue) List(ctx context.Context, owner string) ([]*Job, error) {
 		}
 		j, e := decodeJob(b)
 		if e != nil {
-			return nil, e
+			logger.Warnf("historyexport", "skipping corrupt job record during list: %v", e)
+			continue
 		}
 		q.decorate(j, control)
 		out = append(out, j)
@@ -490,6 +491,32 @@ func (q *Queue) FencePublication(ctx context.Context, j *Job) error {
 	return tx.Commit()
 }
 
+// isolateCorruptRow replaces an undecodable job body with a valid minimal
+// failed record (or deletes rows with invalid IDs so Prune/Path never panic).
+// Caller must hold q.guard.
+func (q *Queue) isolateCorruptRow(ctx context.Context, id, reason string) error {
+	if !ValidID(id) {
+		_, err := q.db.ExecContext(ctx, "DELETE FROM jobs WHERE id=?", id)
+		return err
+	}
+	now := time.Now().UTC()
+	body, err := encodeJob(&Job{
+		ID:           id,
+		Status:       "failed",
+		Phase:        "failed",
+		ProgressKind: "indeterminate",
+		Error:        reason,
+		CreatedAt:    now,
+		Heartbeat:    now,
+		LastProgress: now,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, "UPDATE jobs SET status='failed', body=? WHERE id=?", body, id)
+	return err
+}
+
 // Next alternates accounts at each durable checkpoint. A crashed worker's
 // running task is eligible immediately after the exclusive process lock moves.
 func (q *Queue) Next(ctx context.Context, lastOwner string) (*Job, error) {
@@ -498,27 +525,50 @@ func (q *Queue) Next(ctx context.Context, lastOwner string) (*Job, error) {
 		return nil, err
 	}
 	defer release()
-	rows, err := q.db.QueryContext(ctx, "SELECT body,control FROM jobs WHERE status IN ('queued','running','paused','publishing','recovering','retry_wait') AND control<>'pause' ORDER BY CASE WHEN control='cancel' THEN 0 ELSE 1 END,CASE WHEN owner=? THEN 1 ELSE 0 END,created LIMIT 8", lastOwner)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var b []byte
-		var control string
-		if err = rows.Scan(&b, &control); err != nil {
+	for range 16 {
+		rows, err := q.db.QueryContext(ctx, "SELECT id,body,control FROM jobs WHERE status IN ('queued','running','paused','publishing','recovering','retry_wait') AND control<>'pause' ORDER BY CASE WHEN control='cancel' THEN 0 ELSE 1 END,CASE WHEN owner=? THEN 1 ELSE 0 END,created LIMIT 8", lastOwner)
+		if err != nil {
 			return nil, err
 		}
-		j, e := decodeJob(b)
-		if e != nil {
-			return nil, e
+		var corruptID string
+		var corruptErr error
+		var selected *Job
+		for rows.Next() {
+			var id string
+			var b []byte
+			var control string
+			if err = rows.Scan(&id, &b, &control); err != nil {
+				break
+			}
+			j, e := decodeJob(b)
+			if e != nil || !ValidID(j.ID) || j.ID != id {
+				corruptID = id
+				corruptErr = e
+				break
+			}
+			if control != "cancel" && j.Status == "retry_wait" && time.Now().Before(j.RetryAt) {
+				continue
+			}
+			selected = j
+			break
 		}
-		if control != "cancel" && j.Status == "retry_wait" && time.Now().Before(j.RetryAt) {
+		if err == nil {
+			err = rows.Err()
+		}
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if corruptID != "" {
+			logger.Warnf("historyexport", "isolating corrupt job record id=%s during dequeue: %v", corruptID, corruptErr)
+			if isoErr := q.isolateCorruptRow(ctx, corruptID, "corrupt job record isolated during dequeue"); isoErr != nil {
+				return nil, isoErr
+			}
 			continue
 		}
-		return j, nil
+		return selected, nil
 	}
-	return nil, rows.Err()
+	return nil, errors.New("too many corrupt job records encountered while dequeuing")
 }
 
 // Called only after the exclusive process lock is acquired. At most eight
@@ -557,8 +607,8 @@ func (q *Queue) Recover(ctx context.Context) error {
 		return err
 	}
 	for _, id := range corruptIDs {
-		if _, execErr := q.db.ExecContext(ctx, "UPDATE jobs SET status='failed' WHERE id=?", id); execErr != nil {
-			return execErr
+		if isoErr := q.isolateCorruptRow(ctx, id, "corrupt job record isolated during recovery"); isoErr != nil {
+			return isoErr
 		}
 	}
 	for _, j := range jobs {
@@ -610,6 +660,7 @@ func (q *Queue) Prune(ctx context.Context, now time.Time) error {
 			return err
 		}
 		var expired []*Job
+		var corruptIDs []string
 		scanned := 0
 		for rows.Next() {
 			var id string
@@ -620,9 +671,10 @@ func (q *Queue) Prune(ctx context.Context, now time.Time) error {
 			cursor = id
 			scanned++
 			j, e := decodeJob(b)
-			if e != nil {
-				err = e
-				break
+			if e != nil || !ValidID(j.ID) || j.ID != id {
+				logger.Warnf("historyexport", "deleting corrupt job record id=%s during prune: %v", id, e)
+				corruptIDs = append(corruptIDs, id)
+				continue
 			}
 			expiry := j.ExpiresAt
 			if j.Status != "done" && j.Status != "expired" {
@@ -638,6 +690,23 @@ func (q *Queue) Prune(ctx context.Context, now time.Time) error {
 		rows.Close()
 		if err != nil {
 			return err
+		}
+		for _, id := range corruptIDs {
+			if ValidID(id) {
+				for _, suffix := range []string{".csv", ".csv.part", ".snapshot", ".spool.db", ".spool.db-wal", ".spool.db-shm"} {
+					p := q.Path(id, suffix)
+					if suffix == ".snapshot" {
+						if err = os.RemoveAll(p); err != nil {
+							return err
+						}
+					} else if err = os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+				}
+			}
+			if _, err = q.db.ExecContext(ctx, "DELETE FROM jobs WHERE id=?", id); err != nil {
+				return err
+			}
 		}
 		for _, j := range expired {
 			id := j.ID

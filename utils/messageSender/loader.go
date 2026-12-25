@@ -11,8 +11,12 @@ func LoadProvider(name string, addition string) error {
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
 	mu.Lock()
-	defer mu.Unlock()
-	return loadProviderFromAdditionLocked(name, addition)
+	prev, err := loadProviderFromAdditionLocked(name, addition)
+	mu.Unlock()
+	if prev != nil {
+		_ = prev.retire()
+	}
+	return err
 }
 
 // UnloadProvider drops a channel that no alert is using, so a saved
@@ -21,36 +25,34 @@ func UnloadProvider(name string) {
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
 	mu.Lock()
-	defer mu.Unlock()
-	provider := providers[name]
-	if provider != nil {
-		_ = provider.Destroy()
-	}
+	holder := providers[name]
 	delete(providers, name)
+	mu.Unlock()
+	if holder != nil {
+		_ = holder.retire()
+	}
 }
 
-func loadProviderFromAdditionLocked(name, addition string) error {
+func loadProviderFromAdditionLocked(name, addition string) (*managedSender, error) {
 	constructor, exists := factory.GetConstructor(name)
 	if !exists {
-		return fmt.Errorf("message sender provider not found: %s", name)
+		return nil, fmt.Errorf("message sender provider not found: %s", name)
 	}
 	provider := constructor()
 	if err := json.Unmarshal([]byte(addition), provider.GetConfiguration()); err != nil {
-		return fmt.Errorf("failed to load config for provider %s: %w", name, err)
+		return nil, fmt.Errorf("failed to load config for provider %s: %w", name, err)
 	}
 	return loadProviderLocked(name, provider)
 }
 
-func loadProviderLocked(name string, provider factory.IMessageSender) error {
+func loadProviderLocked(name string, provider factory.IMessageSender) (*managedSender, error) {
 	if err := provider.Init(); err != nil {
 		_ = provider.Destroy()
-		return fmt.Errorf("failed to init provider %s: %w", name, err)
+		return nil, fmt.Errorf("failed to init provider %s: %w", name, err)
 	}
-	if current, ok := providers[name]; ok && current != nil {
-		_ = current.Destroy()
-	}
-	providers[name] = provider
-	return nil
+	prev := providers[name]
+	providers[name] = newManagedSender(provider)
+	return prev, nil
 }
 
 // 将配置转换为map
