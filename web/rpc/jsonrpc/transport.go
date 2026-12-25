@@ -102,6 +102,43 @@ func CallFromGin(c *gin.Context, method string, params any) *rpc.JsonRpcResponse
 	return dispatchWithSensitive(ctx, c, meta, req)
 }
 
+func bindAdminExecTargets(req *rpc.JsonRpcRequest) ([]string, error) {
+	var params struct {
+		Clients          []string          `json:"clients"`
+		Command          string            `json:"command"`
+		Arguments        []string          `json:"arguments"`
+		Args             []string          `json:"args"`
+		Environment      map[string]string `json:"environment"`
+		Env              map[string]string `json:"env"`
+		WorkingDirectory string            `json:"working_directory"`
+		Cwd              string            `json:"cwd"`
+		TimeoutSeconds   int64             `json:"timeout_seconds"`
+		Timeout          int64             `json:"timeout"`
+		MaxOutputBytes   uint64            `json:"max_output_bytes"`
+		RunAsRoot        bool              `json:"run_as_root"`
+	}
+	if err := req.BindParams(&params); err != nil {
+		return nil, err
+	}
+	args := params.Arguments
+	if len(args) == 0 && len(params.Args) > 0 {
+		args = params.Args
+	}
+	env := params.Environment
+	if len(env) == 0 && len(params.Env) > 0 {
+		env = params.Env
+	}
+	cwd := params.WorkingDirectory
+	if cwd == "" {
+		cwd = params.Cwd
+	}
+	timeoutSeconds := params.TimeoutSeconds
+	if timeoutSeconds == 0 {
+		timeoutSeconds = params.Timeout
+	}
+	return credentialaction.ExecutionTargets(params.Clients, params.Command, args, env, cwd, timeoutSeconds, params.MaxOutputBytes, params.RunAsRoot), nil
+}
+
 // dispatchWithSensitive 在统一分发前对敏感方法补充二次验证，使各调用入口行为一致。
 // 对已通过命名空间权限校验的敏感方法，要求调用方满足敏感操作 2FA。
 // API keys cannot satisfy step-up verification. Dispatch remains authoritative.
@@ -128,15 +165,14 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 			token = c.GetHeader(credentialaction.Header)
 		}
 		if token != "" {
-			var params struct {
-				Clients []string `json:"clients"`
-				Command string   `json:"command"`
+			if req.Method != "admin:exec" {
+				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "unsupported credential action", nil)
 			}
-			if req.Method != "admin:exec" || req.BindParams(&params) != nil {
+			targets, err := bindAdminExecTargets(req)
+			if err != nil {
 				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "unsupported credential action", nil)
 			}
 			bound := rpc.NewContextWithMeta(ctx, meta)
-			targets := credentialaction.ExecutionTargets(params.Clients, params.Command, nil, nil, "", 0, 0, false)
 			if _, err := credentialaction.Consume(bound, token, credential.SensitiveOperation, credentialaction.ScopedResource("rpc:"+req.Method, targets...)); err != nil {
 				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
 			}

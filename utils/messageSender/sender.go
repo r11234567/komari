@@ -20,8 +20,73 @@ import (
 	"gorm.io/gorm"
 )
 
+type managedSender struct {
+	sender    factory.IMessageSender
+	mu        sync.Mutex
+	refs      int64
+	retired   bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newManagedSender(sender factory.IMessageSender) *managedSender {
+	if sender == nil {
+		return nil
+	}
+	return &managedSender{sender: sender}
+}
+
+func (m *managedSender) acquire() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retired {
+		return false
+	}
+	m.refs++
+	return true
+}
+
+func (m *managedSender) release() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.refs--
+	shouldDestroy := m.retired && m.refs == 0
+	m.mu.Unlock()
+	if shouldDestroy {
+		_ = m.destroySender()
+	}
+}
+
+func (m *managedSender) retire() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	m.retired = true
+	shouldDestroy := m.refs == 0
+	m.mu.Unlock()
+	if shouldDestroy {
+		return m.destroySender()
+	}
+	return nil
+}
+
+func (m *managedSender) destroySender() error {
+	m.closeOnce.Do(func() {
+		if m.sender != nil {
+			m.closeErr = m.sender.Destroy()
+		}
+	})
+	return m.closeErr
+}
+
 var (
-	providers                   = map[string]factory.IMessageSender{}
+	providers                   = map[string]*managedSender{}
 	mu                          = sync.Mutex{}
 	providerDeliveryMu          = sync.RWMutex{}
 	once                        = sync.Once{}
@@ -37,19 +102,25 @@ var (
 func CurrentProvider() factory.IMessageSender {
 	mu.Lock()
 	defer mu.Unlock()
-	if provider, ok := providers["email"]; ok {
-		return provider
+	if holder, ok := providers["email"]; ok && holder != nil {
+		return holder.sender
 	}
-	for _, provider := range providers {
-		return provider
+	for _, holder := range providers {
+		if holder != nil {
+			return holder.sender
+		}
 	}
 	return nil
 }
 
-func providerByName(name string) factory.IMessageSender {
+func acquireProvider(name string) *managedSender {
 	mu.Lock()
 	defer mu.Unlock()
-	return providers[name]
+	holder := providers[name]
+	if holder != nil && holder.acquire() {
+		return holder
+	}
+	return nil
 }
 
 func activeShutdownContext() context.Context {
@@ -81,15 +152,19 @@ func Shutdown() error {
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
 	mu.Lock()
-	defer mu.Unlock()
-	var errs []error
-	for name, provider := range providers {
-		if provider != nil {
-			if err := provider.Destroy(); err != nil {
-				errs = append(errs, err)
-			}
+	retired := make([]*managedSender, 0, len(providers))
+	for name, holder := range providers {
+		if holder != nil {
+			retired = append(retired, holder)
 		}
 		delete(providers, name)
+	}
+	mu.Unlock()
+	var errs []error
+	for _, holder := range retired {
+		if err := holder.retire(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -378,13 +453,13 @@ func SyncProviders() error {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
-	for name, provider := range providers {
+	var retired []*managedSender
+	for name, holder := range providers {
 		if _, ok := needed[name]; ok {
 			continue
 		}
-		if provider != nil {
-			_ = provider.Destroy()
+		if holder != nil {
+			retired = append(retired, holder)
 		}
 		delete(providers, name)
 	}
@@ -395,9 +470,17 @@ func SyncProviders() error {
 			errs = append(errs, fmt.Errorf("%s: %w", name, lookupErr))
 			continue
 		}
-		if err := loadProviderFromAdditionLocked(name, cfg.Addition); err != nil {
+		prev, err := loadProviderFromAdditionLocked(name, cfg.Addition)
+		if prev != nil {
+			retired = append(retired, prev)
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
+	}
+	mu.Unlock()
+	for _, holder := range retired {
+		_ = holder.retire()
 	}
 	return errors.Join(errs...)
 }
@@ -407,8 +490,8 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 		return CallNotificationChannel(activeShutdownContext(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
 	}
 
-	provider := providerByName(name)
-	if provider == nil {
+	holder := acquireProvider(name)
+	if holder == nil {
 		cfg, err := database.GetMessageSenderConfigByName(name)
 		if err != nil {
 			return err
@@ -416,14 +499,37 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 		if err := LoadProvider(name, cfg.Addition); err != nil {
 			return err
 		}
-		provider = providerByName(name)
+		holder = acquireProvider(name)
 	}
-	if provider == nil {
+	if holder == nil {
 		return fmt.Errorf("message sender %s is not loaded", name)
 	}
+	defer holder.release()
+	provider := holder.sender
 	ctx := activeShutdownContext()
 	retryBackoffs := [...]time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
 	var err error
+	if eventCtxSender, ok := provider.(factory.IContextEventMessageSender); ok {
+		for attempt := range 3 {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			err = eventCtxSender.SendEventContext(ctx, event)
+			if deliverySucceeded(err) {
+				return nil
+			}
+			if attempt < len(retryBackoffs) {
+				timer := time.NewTimer(retryBackoffs[attempt])
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		return err
+	}
 	if eventSender, ok := provider.(factory.IEventMessageSender); ok {
 		for attempt := range 3 {
 			if err = ctx.Err(); err != nil {
@@ -446,6 +552,27 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 		return err
 	}
 	message := parseTemplate(template, event)
+	if textCtxSender, ok := provider.(factory.IContextMessageSender); ok {
+		for attempt := range 3 {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			err = textCtxSender.SendTextMessageContext(ctx, message, event.Event)
+			if deliverySucceeded(err) {
+				return nil
+			}
+			if attempt < len(retryBackoffs) {
+				timer := time.NewTimer(retryBackoffs[attempt])
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		return err
+	}
 	for attempt := range 3 {
 		if err = ctx.Err(); err != nil {
 			return err

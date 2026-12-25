@@ -150,7 +150,7 @@ func TestSendEventFansOutSelectedChannels(t *testing.T) {
 	prevRoutes := channelsForKind
 	mu.Lock()
 	prevProviders := providers
-	providers = map[string]factory.IMessageSender{}
+	providers = map[string]*managedSender{}
 	mu.Unlock()
 	t.Cleanup(func() {
 		loadNotificationSettings = prevLoad
@@ -170,9 +170,9 @@ func TestSendEventFansOutSelectedChannels(t *testing.T) {
 	okSender := &countingSender{}
 	failSender := &countingSender{err: errors.New("smtp down")}
 	mu.Lock()
-	providers = map[string]factory.IMessageSender{
-		"ok":   okSender,
-		"fail": failSender,
+	providers = map[string]*managedSender{
+		"ok":   newManagedSender(okSender),
+		"fail": newManagedSender(failSender),
 	}
 	mu.Unlock()
 	channelsForKind = func(kind string) ([]string, error) {
@@ -231,10 +231,10 @@ func TestSendEventReachesLaterChannelsWhenAnEarlierOneFails(t *testing.T) {
 	structured := &countingSender{}
 	plain := &textSender{}
 	mu.Lock()
-	providers = map[string]factory.IMessageSender{
-		"failed":     failed,
-		"structured": structured,
-		"plain":      plain,
+	providers = map[string]*managedSender{
+		"failed":     newManagedSender(failed),
+		"structured": newManagedSender(structured),
+		"plain":      newManagedSender(plain),
 	}
 	mu.Unlock()
 	channelsForKind = func(kind string) ([]string, error) {
@@ -304,7 +304,7 @@ func TestSendTestEventTargetsOneChannel(t *testing.T) {
 	}
 	sender := &countingSender{}
 	mu.Lock()
-	providers = map[string]factory.IMessageSender{"email": sender}
+	providers = map[string]*managedSender{"email": newManagedSender(sender)}
 	mu.Unlock()
 	channelsForKind = func(string) ([]string, error) {
 		t.Fatal("test send consulted the route table")

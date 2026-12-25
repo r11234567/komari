@@ -154,3 +154,50 @@ func TestLegacyClientTableMigratesResetAllowanceAndRegionOverride(t *testing.T) 
 	require.NoError(t, db.First(&fresh, "uuid = ?", "new-node").Error)
 	assert.Empty(t, fresh.TrafficLimitType)
 }
+
+func TestEffectiveTrafficLimitRefreshesExpiredPolicyWindow(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:traffic-allowance-expired-policy?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.TrafficPolicyVersion{}))
+
+	oldStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldEnd := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	oldDay := 1
+	newDay := 15
+	client := models.Client{
+		UUID:                 "managed-node",
+		Token:                "tok",
+		TrafficLimit:         1000,
+		TrafficLimitType:     "max",
+		TrafficResetDay:      &oldDay,
+		TrafficResetTime:     "00:00:00",
+		TrafficResetTimezone: "UTC",
+		TrafficPolicyManaged: true,
+		TrafficPolicyStart:   &oldStart,
+		TrafficPolicyEnd:     &oldEnd,
+		// Allowance belongs to old cycle (2026-01-01); should NOT apply to refreshed cycle.
+		TrafficResetAllowance: 500,
+		TrafficResetCycle:     "2026-01-01",
+	}
+	require.NoError(t, db.Create(&client).Error)
+	require.NoError(t, db.Create(&models.TrafficPolicyVersion{
+		Client:    client.UUID,
+		Effective: oldEnd.UnixNano(),
+		Day:       newDay,
+		Clock:     "00:00:00",
+		Timezone:  "UTC",
+	}).Error)
+
+	// now is past oldEnd, so stale client.TrafficPolicyStart/End must trigger refresh.
+	now := time.Date(2026, 2, 20, 12, 0, 0, 0, time.UTC)
+	limit, kind := effectiveTrafficLimitWithDB(db, client, now)
+	assert.Equal(t, int64(1000), limit)
+	assert.Equal(t, "max", kind)
+
+	// Verify with allowance matching the NEW cycle (UTC midnight RFC3339 key) that refresh picked up newDay=15.
+	client.TrafficResetAllowance = 250
+	client.TrafficResetCycle = "2026-02-15T00:00:00Z"
+	limit, kind = effectiveTrafficLimitWithDB(db, client, now)
+	assert.Equal(t, int64(1250), limit)
+	assert.Equal(t, "max", kind)
+}

@@ -73,3 +73,14 @@ func TestRemoveExpiredUploadSessionSkipsLockedAndInFlight(t *testing.T) {
 		t.Fatal("removeExpiredUploadSession must skip an inFlight session")
 	}
 }
+
+func TestRemoveExpiredUploadSessionSkipsActiveChunks(t *testing.T) {
+	active := &uploadSession{
+		ID:           "stage-a-active-chunk",
+		activeChunks: 1,
+		ExpiresAt:    time.Now().Add(-time.Minute),
+	}
+	if removeExpiredUploadSession(active, time.Now()) {
+		t.Fatal("removeExpiredUploadSession must skip a session with activeChunks > 0")
+	}
+}

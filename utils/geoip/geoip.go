@@ -12,9 +12,75 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
+type managedProvider struct {
+	service   GeoIPService
+	mu        sync.Mutex
+	refs      int64
+	retired   bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newManagedProvider(service GeoIPService) *managedProvider {
+	if service == nil {
+		service = &EmptyProvider{}
+	}
+	return &managedProvider{service: service}
+}
+
+func (m *managedProvider) acquire() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retired {
+		return false
+	}
+	m.refs++
+	return true
+}
+
+func (m *managedProvider) release() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.refs--
+	shouldClose := m.retired && m.refs == 0
+	m.mu.Unlock()
+	if shouldClose {
+		_ = m.closeService()
+	}
+}
+
+func (m *managedProvider) retire() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	m.retired = true
+	shouldClose := m.refs == 0
+	m.mu.Unlock()
+	if shouldClose {
+		return m.closeService()
+	}
+	return nil
+}
+
+func (m *managedProvider) closeService() error {
+	m.closeOnce.Do(func() {
+		if m.service != nil {
+			m.closeErr = m.service.Close()
+		}
+	})
+	return m.closeErr
+}
+
 var (
 	providerMu      sync.RWMutex
 	CurrentProvider GeoIPService
+	currentManaged  *managedProvider
 	geoCache        *cache.Cache
 )
 
@@ -24,30 +90,42 @@ type GeoInfo struct {
 }
 
 func init() {
-	CurrentProvider = &EmptyProvider{}
+	empty := &EmptyProvider{}
+	CurrentProvider = empty
+	currentManaged = newManagedProvider(empty)
 	geoCache = cache.New(48*time.Hour, 1*time.Hour)
 }
 
-func currentProvider() GeoIPService {
+func acquireProvider() (*managedProvider, GeoIPService) {
 	providerMu.RLock()
-	p := CurrentProvider
-	providerMu.RUnlock()
-	if p == nil {
-		return &EmptyProvider{}
+	managed := currentManaged
+	raw := CurrentProvider
+	if managed != nil && raw == managed.service && managed.acquire() {
+		providerMu.RUnlock()
+		return managed, managed.service
 	}
-	return p
+	providerMu.RUnlock()
+	if raw == nil {
+		return nil, &EmptyProvider{}
+	}
+	return nil, raw
 }
 
 func swapProvider(next GeoIPService) {
 	if next == nil {
 		next = &EmptyProvider{}
 	}
+	nextManaged := newManagedProvider(next)
 	providerMu.Lock()
-	prev := CurrentProvider
+	prev := currentManaged
+	prevRaw := CurrentProvider
+	currentManaged = nextManaged
 	CurrentProvider = next
 	providerMu.Unlock()
-	if prev != nil && prev != next {
-		_ = prev.Close()
+	if prev != nil && prev.service != next {
+		_ = prev.retire()
+	} else if prev == nil && prevRaw != nil && prevRaw != next {
+		_ = prevRaw.Close()
 	}
 }
 
@@ -149,18 +227,28 @@ func InitGeoIp() {
 
 // Shutdown 关闭当前 GeoIP provider 持有的资源（如 mmdb 文件句柄）。供关闭流程调用。
 func Shutdown() error {
+	empty := &EmptyProvider{}
+	nextManaged := newManagedProvider(empty)
 	providerMu.Lock()
-	prev := CurrentProvider
-	CurrentProvider = &EmptyProvider{}
+	prev := currentManaged
+	prevRaw := CurrentProvider
+	currentManaged = nextManaged
+	CurrentProvider = empty
 	providerMu.Unlock()
-	if prev == nil {
+	if prev != nil {
+		return prev.retire()
+	}
+	if prevRaw == nil {
 		return nil
 	}
-	return prev.Close()
+	return prevRaw.Close()
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
-	provider := currentProvider()
+	holder, provider := acquireProvider()
+	if holder != nil {
+		defer holder.release()
+	}
 	providerName := provider.Name()
 	cacheKey := providerName + ":" + ip.String()
 
@@ -176,7 +264,11 @@ func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 }
 
 func UpdateDatabase() error {
-	err := currentProvider().UpdateDatabase()
+	holder, provider := acquireProvider()
+	if holder != nil {
+		defer holder.release()
+	}
+	err := provider.UpdateDatabase()
 	if err == nil {
 		geoCache.Flush()
 		logger.Info("geoip", "cache cleared due to database update")

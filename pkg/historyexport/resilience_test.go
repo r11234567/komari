@@ -2,6 +2,8 @@ package historyexport
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding"
 	"os"
 	"path/filepath"
 	"testing"
@@ -106,5 +108,135 @@ func TestQueueRecoverIsolatesCorruptRecordAndOpenOutput(t *testing.T) {
 	_ = f.Close()
 	if info.Size() != 3 {
 		t.Fatalf("size=%d, want 3", info.Size())
+	}
+}
+
+func TestRecoverPruneAndNextIsolateCorruptRows(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "exports")
+	q, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+
+	now := time.Now().UTC()
+	corruptRunningID := "deadbeef0000000000000011"
+	corruptQueuedID := "deadbeef0000000000000012"
+	invalidID := "not-a-valid-hex-id"
+	healthyID := "deadbeef0000000000000013"
+
+	// 1) Corrupt running row (triggers E2E R-01: Recover -> Prune crash loop).
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		corruptRunningID, "u1", "d1", now.Add(-2*time.Minute).Unix(), "running", "", "{corrupt-running"); err != nil {
+		t.Fatal(err)
+	}
+	// 2) Corrupt row with invalid ID in running state (must be deleted safely).
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		invalidID, "u1", "d2", now.Add(-2*time.Minute).Unix(), "running", "", "{corrupt-invalid-id"); err != nil {
+		t.Fatal(err)
+	}
+	// 3) Corrupt queued row ordered ahead of a healthy queued job.
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		corruptQueuedID, "u1", "d3", now.Add(-1*time.Minute).Unix(), "queued", "", "{corrupt-queued"); err != nil {
+		t.Fatal(err)
+	}
+	// 4) Healthy queued job behind the corrupt rows.
+	healthy := &Job{
+		Request:       Request{Owner: "u1", UUID: "node-1", Mode: "raw"},
+		ID:            healthyID,
+		Status:        "queued",
+		Phase:         "queued",
+		ProgressKind:  "indeterminate",
+		CreatedAt:     now,
+		FormatVersion: FormatVersion,
+	}
+	healthyBody, err := encodeJob(healthy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		healthyID, "u1", "d4", now.Unix(), "queued", "", healthyBody); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recover must rewrite corruptRunningID to a valid failed body and delete invalidID.
+	if err := q.Recover(ctx); err != nil {
+		t.Fatalf("Recover failed: %v", err)
+	}
+	// Prune must succeed without choking on the failed row (or any corrupt terminal row).
+	if err := q.Prune(ctx, now); err != nil {
+		t.Fatalf("Prune failed after Recover: %v", err)
+	}
+	var count int
+	if err := q.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE id=?", invalidID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("invalid ID row should have been deleted, count=%d", count)
+	}
+	// Inject another corrupt terminal row directly and ensure Prune deletes it too.
+	corruptFailedID := "deadbeef0000000000000014"
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		corruptFailedID, "u1", "d5", now.Unix(), "failed", "", "{corrupt-failed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Prune(ctx, now); err != nil {
+		t.Fatalf("Prune failed on direct corrupt failed row: %v", err)
+	}
+	if err := q.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE id=?", corruptFailedID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("corrupt failed row should have been deleted by Prune, count=%d", count)
+	}
+
+	// Next must isolate corruptQueuedID and return the healthy job.
+	got, err := q.Next(ctx, "")
+	if err != nil {
+		t.Fatalf("Next failed: %v", err)
+	}
+	if got == nil || got.ID != healthyID {
+		t.Fatalf("Next returned %v, want %s", got, healthyID)
+	}
+	// List must also succeed without choking if a row is corrupt.
+	if _, err := q.List(ctx, "u1"); err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+}
+
+func TestVerifyCheckpointTracksInProcessIOBudget(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "exports")
+	q, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+
+	id := "deadbeef0000000000000021"
+	payload := []byte("header,value\nnode-1,42\n")
+	if err := os.WriteFile(q.Path(id, ".csv.part"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, _ = h.Write(payload)
+	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &Job{
+		ID:        id,
+		Status:    "recovering",
+		Phase:     "decoding_and_generating",
+		Committed: Commit{Offset: int64(len(payload)), Hash: state},
+	}
+	budget := &ioBudget{rate: 1 << 30, inProcess: true}
+	w := &Worker{Queue: q, io: budget}
+	if err := w.verifyCheckpoint(ctx, j); err != nil {
+		t.Fatalf("verifyCheckpoint failed: %v", err)
+	}
+	if got := budget.tracked.Load(); got != int64(len(payload)) {
+		t.Fatalf("tracked=%d, want %d", got, len(payload))
 	}
 }

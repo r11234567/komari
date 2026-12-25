@@ -11,6 +11,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/trafficreset"
+	logger "github.com/komari-monitor/komari/utils/log"
 	"gorm.io/gorm"
 )
 
@@ -89,14 +90,22 @@ func applyClientDisplayFieldsAndPersist(db *gorm.DB, clients []models.Client, no
 // EffectiveTrafficLimit returns the active quota and counting method for the
 // current billing cycle without changing historical traffic measurements.
 func EffectiveTrafficLimit(client models.Client, now time.Time) (int64, string) {
-	if client.TrafficPolicyManaged && client.TrafficPolicyStart == nil {
-		if db := dbcore.GetDBInstance(); db != nil {
-			if schedule, err := trafficledger.TrafficScheduleAt(context.Background(), db, client, now); err == nil {
-				client.TrafficResetDay = &schedule.Day
-				client.TrafficResetTime = trafficreset.FormatClock(schedule.Hour, schedule.Minute, schedule.Second)
-				client.TrafficResetTimezone = schedule.Timezone
-				client.TrafficPolicyStart, client.TrafficPolicyEnd = &schedule.StartsAt, &schedule.EndsAt
-			}
+	return effectiveTrafficLimitWithDB(dbcore.GetDBInstance(), client, now)
+}
+
+func effectiveTrafficLimitWithDB(db *gorm.DB, client models.Client, now time.Time) (int64, string) {
+	needsSchedule := client.TrafficPolicyStart == nil ||
+		client.TrafficPolicyEnd == nil ||
+		!now.Before(*client.TrafficPolicyEnd) ||
+		now.Before(*client.TrafficPolicyStart)
+	if client.TrafficPolicyManaged && needsSchedule && db != nil {
+		if schedule, err := trafficledger.TrafficScheduleAt(context.Background(), db, client, now); err == nil {
+			client.TrafficResetDay = &schedule.Day
+			client.TrafficResetTime = trafficreset.FormatClock(schedule.Hour, schedule.Minute, schedule.Second)
+			client.TrafficResetTimezone = schedule.Timezone
+			client.TrafficPolicyStart, client.TrafficPolicyEnd = &schedule.StartsAt, &schedule.EndsAt
+		} else {
+			logger.Warnf("traffic-allowance", "failed to resolve traffic schedule for client %s: %v", client.UUID, err)
 		}
 	}
 	applyClientDisplayFields(&client, now)

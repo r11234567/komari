@@ -144,7 +144,7 @@ func TestDigestFlushReachesEveryChannel(t *testing.T) {
 	restore := installDigestTest(t, structured, true, queued)
 	defer restore()
 	mu.Lock()
-	providers["plain"] = plain
+	providers["plain"] = newManagedSender(plain)
 	mu.Unlock()
 	channelsForKind = func(kind string) ([]string, error) {
 		if kind == KindLoad {
@@ -225,7 +225,7 @@ func installDigestTest(t *testing.T, sender *recordingSender, digest bool, queue
 	prevSchedule := scheduleDigest
 	mu.Lock()
 	prevProviders := providers
-	providers = map[string]factory.IMessageSender{"ok": sender}
+	providers = map[string]*managedSender{"ok": newManagedSender(sender)}
 	mu.Unlock()
 	digestMu.Lock()
 	prevBatches := digestBatches
