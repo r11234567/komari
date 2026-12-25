@@ -3,11 +3,36 @@ package agentupgrade
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/r11234567/komari-proto/signatures"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
+
+func openTestConfigDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "agent-upgrade.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	if err != nil {
+		t.Fatalf("open test sqlite: %v", err)
+	}
+	config.SetDb(gdb)
+	resetStatusStoreForTest()
+	t.Cleanup(func() {
+		resetStatusStoreForTest()
+		if sqlDB, err := gdb.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	return gdb
+}
 
 func TestStatusMonotonicityAndCompletedAbsorbing(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(nil)
@@ -39,13 +64,13 @@ func TestStatusMonotonicityAndCompletedAbsorbing(t *testing.T) {
 	resolveKey := func(string) ([]byte, int32, error) {
 		return pub, int32(signatures.Ed25519), nil
 	}
-	expectNonce := func(string) (string, bool) {
-		return nonce, true
+	expectNonce := func(string) (string, string, bool) {
+		return nonce, "v2.5.0", true
 	}
 
 	clearAgentStatus(agentID)
 	t.Cleanup(func() { clearAgentStatus(agentID) })
-	recordScheduledNonce(agentID, nonce, now.Add(time.Hour))
+	recordScheduledNonce(agentID, nonce, "v2.5.0", now.Add(time.Hour))
 
 	if err := VerifyAndRecordStatus(makeReport("completed", "done"), now, resolveKey, expectNonce); err != nil {
 		t.Fatalf("record completed: %v", err)
@@ -65,7 +90,7 @@ func TestStatusMonotonicityAndCompletedAbsorbing(t *testing.T) {
 	// Non-terminal must not overwrite failed for the same nonce either.
 	nonce2 := "nonce-mono-2"
 	nonce = nonce2
-	recordScheduledNonce(agentID, nonce2, now.Add(time.Hour))
+	recordScheduledNonce(agentID, nonce2, "v2.5.0", now.Add(time.Hour))
 	if err := VerifyAndRecordStatus(makeReport("failed", "boom"), now, resolveKey, expectNonce); err != nil {
 		t.Fatalf("record failed: %v", err)
 	}
@@ -74,5 +99,222 @@ func TestStatusMonotonicityAndCompletedAbsorbing(t *testing.T) {
 	}
 	if got := ListStatuses()[agentID]; got.Phase != "failed" {
 		t.Fatalf("expected failed phase to stay intact against non-terminal regression, got %q", got.Phase)
+	}
+}
+
+func TestCancelKeepStatusForNoncePreservesNewerIntent(t *testing.T) {
+	openTestConfigDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	agentID := "agent-au01"
+	intents := map[string]SignedUpgradeIntent{
+		agentID: {
+			AgentID:       agentID,
+			TargetVersion: "v2.6.0",
+			Nonce:         "nonce-new",
+			IssuedAt:      now.Format(time.RFC3339),
+			ExpiresAt:     now.Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+	storeMu.Lock()
+	if err := saveIntentsLocked(intents); err != nil {
+		storeMu.Unlock()
+		t.Fatal(err)
+	}
+	storeMu.Unlock()
+
+	// Stale nonce must NOT clear the newly scheduled intent.
+	if err := CancelKeepStatusForNonce(agentID, "nonce-old"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Get(agentID)
+	if err != nil || got == nil || got.Nonce != "nonce-new" {
+		t.Fatalf("stale nonce cleared newer intent: got=%+v err=%v", got, err)
+	}
+
+	// Matching nonce clears the intent.
+	if err := CancelKeepStatusForNonce(agentID, "nonce-new"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Get(agentID)
+	if err != nil || got != nil {
+		t.Fatalf("matching nonce did not clear intent: got=%+v err=%v", got, err)
+	}
+}
+
+func TestStatusPersistenceSurvivesRestartAndBlocksRegression(t *testing.T) {
+	openTestConfigDB(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	agentID := "agent-au02"
+	nonce := "nonce-au02-1"
+
+	makeReport := func(phase, version, msg string) UpgradeStatusReport {
+		r := UpgradeStatusReport{
+			AgentID:       agentID,
+			Nonce:         nonce,
+			TargetVersion: version,
+			Phase:         phase,
+			Message:       msg,
+			ReportedAt:    now.Format(time.RFC3339),
+			Algorithm:     "Ed25519",
+		}
+		payload, err := StatusSigningBytes(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, payload))
+		return r
+	}
+	resolveKey := func(string) ([]byte, int32, error) { return pub, int32(signatures.Ed25519), nil }
+	expectIntent := func(string) (string, string, bool) { return nonce, "v2.6.0", true }
+
+	if err := VerifyAndRecordStatus(makeReport("failed", "v2.6.0", "health check failed"), now, resolveKey, expectIntent); err != nil {
+		t.Fatalf("record failed status: %v", err)
+	}
+
+	// Simulate panel restart by wiping all in-memory status state.
+	resetStatusStoreForTest()
+
+	got, ok := ListStatuses()[agentID]
+	if !ok || got.Phase != "failed" || got.Nonce != nonce {
+		t.Fatalf("expected failed status restored from SQLite, got ok=%v status=%+v", ok, got)
+	}
+
+	// Subsequent non-terminal report for the same nonce must NOT overwrite persisted failed status.
+	if err := VerifyAndRecordStatus(makeReport("downloading", "v2.6.0", "replayed"), now, resolveKey, expectIntent); err != nil {
+		t.Fatalf("ignore replayed downloading after restart: %v", err)
+	}
+	if got := ListStatuses()[agentID]; got.Phase != "failed" {
+		t.Fatalf("persisted failed phase regressed to %q after restart", got.Phase)
+	}
+}
+
+func TestVerifyAndRecordStatusRejectsTargetVersionMismatch(t *testing.T) {
+	openTestConfigDB(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	agentID := "agent-au03"
+	nonce := "nonce-au03-1"
+
+	makeReport := func(version, phase string) UpgradeStatusReport {
+		r := UpgradeStatusReport{
+			AgentID:       agentID,
+			Nonce:         nonce,
+			TargetVersion: version,
+			Phase:         phase,
+			Message:       "status",
+			ReportedAt:    now.Format(time.RFC3339),
+			Algorithm:     "Ed25519",
+		}
+		payload, err := StatusSigningBytes(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, payload))
+		return r
+	}
+	resolveKey := func(string) ([]byte, int32, error) { return pub, int32(signatures.Ed25519), nil }
+	expectIntent := func(string) (string, string, bool) { return nonce, "v2.6.0", true }
+
+	if err := VerifyAndRecordStatus(makeReport("v9.9.9-fake", "completed"), now, resolveKey, expectIntent); err == nil {
+		t.Fatal("expected forged target_version to be rejected")
+	}
+	if _, exists := ListStatuses()[agentID]; exists {
+		t.Fatal("forged target_version must not be stored")
+	}
+
+	// Leading-"v" normalized equivalent must be accepted.
+	if err := VerifyAndRecordStatus(makeReport("2.6.0", "completed"), now, resolveKey, expectIntent); err != nil {
+		t.Fatalf("expected normalized target_version match to succeed: %v", err)
+	}
+	if got := ListStatuses()[agentID]; got.Phase != "completed" {
+		t.Fatalf("expected completed phase, got %+v", got)
+	}
+}
+
+func TestCorruptUpgradeConfigsQuarantineAndSelfHeal(t *testing.T) {
+	openTestConfigDB(t)
+	if err := config.Set(ConfigKey, "{corrupt-intents"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set(StatusConfigKey, "{corrupt-statuses"); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := ListActive(nil)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("expected ListActive to self-heal corrupt JSON, got len=%d err=%v", len(active), err)
+	}
+	if backup, err := config.GetAs[string](CorruptIntentsBackupKey, ""); err != nil || backup != "{corrupt-intents" {
+		t.Fatalf("expected corrupt intents backup, got %q (err=%v)", backup, err)
+	}
+	if raw, err := config.GetAs[string](ConfigKey, ""); err != nil || strings.TrimSpace(raw) != "{}" {
+		t.Fatalf("expected intents reset to empty object, got %q (err=%v)", raw, err)
+	}
+	if got, err := Get("any"); err != nil || got != nil {
+		t.Fatalf("expected Get to succeed after self-heal, got %+v err=%v", got, err)
+	}
+	if err := Cancel("any"); err != nil {
+		t.Fatalf("expected Cancel to succeed after self-heal, got %v", err)
+	}
+
+	// Status store self-healing.
+	resetStatusStoreForTest()
+	if statuses := ListStatuses(); len(statuses) != 0 {
+		t.Fatalf("expected empty statuses after self-heal, got %+v", statuses)
+	}
+	if backup, err := config.GetAs[string](CorruptStatusesBackupKey, ""); err != nil || backup != "{corrupt-statuses" {
+		t.Fatalf("expected corrupt statuses backup, got %q (err=%v)", backup, err)
+	}
+	var parsed map[string]any
+	rawStatuses, err := config.GetAs[string](StatusConfigKey, "")
+	if err != nil || json.Unmarshal([]byte(rawStatuses), &parsed) != nil || len(parsed) != 0 {
+		t.Fatalf("expected statuses reset to empty JSON object, got %q (err=%v)", rawStatuses, err)
+	}
+}
+
+func TestValidateTargetForNode(t *testing.T) {
+	cases := []struct {
+		name           string
+		node           NodeInfo
+		target         string
+		allowDowngrade bool
+		wantErr        bool
+	}{
+		{"valid linux semver upgrade", NodeInfo{UUID: "n1", OS: "Ubuntu 24.04", Version: "2.5.0"}, "v2.6.0", false, false},
+		{"reject windows", NodeInfo{UUID: "n2", OS: "Microsoft Windows Server 2022", Version: "2.5.0"}, "2.6.0", false, true},
+		{"reject macos", NodeInfo{UUID: "n3", OS: "macOS 15", Version: "2.5.0"}, "2.6.0", false, true},
+		{"reject docker", NodeInfo{UUID: "n4", OS: "Debian 12", Virtualization: "docker", Version: "2.5.0"}, "2.6.0", false, true},
+		{"reject podman", NodeInfo{UUID: "n5", OS: "Alpine", Virtualization: "podman", Version: "2.5.0"}, "2.6.0", false, true},
+		{"reject containerd", NodeInfo{UUID: "n6", OS: "Debian 12", Virtualization: "containerd", Version: "2.5.0"}, "2.6.0", false, true},
+		{"reject legacy 1.2.100", NodeInfo{UUID: "n7", OS: "Debian 12", Version: "1.2.100"}, "2.6.0", false, true},
+		{"reject same version", NodeInfo{UUID: "n8", OS: "Debian 12", Version: "v2.6.0"}, "2.6.0", false, true},
+		{"reject semver downgrade", NodeInfo{UUID: "n9", OS: "Debian 12", Version: "2.6.0"}, "1.0.0", false, true},
+		{"allow semver downgrade when explicit", NodeInfo{UUID: "n9", OS: "Debian 12", Version: "2.6.0"}, "1.0.0", true, false},
+		{"allow snapshot to newer snapshot", NodeInfo{UUID: "n10", OS: "Debian 12", Version: "Snapshot-2612230953"}, "Snapshot-2612251200", false, false},
+		{"reject snapshot downgrade", NodeInfo{UUID: "n11", OS: "Debian 12", Version: "Snapshot-2612251200"}, "Snapshot-2612230953", false, true},
+		{"reject stable to snapshot", NodeInfo{UUID: "n12", OS: "Debian 12", Version: "2.6.0"}, "Snapshot-2612251200", false, true},
+		{"allow snapshot to semver", NodeInfo{UUID: "n13", OS: "Debian 12", Version: "Snapshot-2612251200"}, "2.6.0", false, false},
+		{"reject invalid tag", NodeInfo{UUID: "n14", OS: "Debian 12", Version: "2.5.0"}, "latest", false, true},
+		{"reject arbitrary non-semver tag", NodeInfo{UUID: "n15", OS: "Debian 12", Version: "2.5.0"}, "custom-branch", false, true},
+		{"reject prerelease downgrade", NodeInfo{UUID: "n16", OS: "Debian 12", Version: "2.6.0"}, "2.6.0-rc.1", false, true},
+		{"allow prerelease to stable", NodeInfo{UUID: "n17", OS: "Debian 12", Version: "2.6.0-rc.1"}, "2.6.0", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateTargetForNode(tc.node, tc.target, tc.allowDowngrade)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
 	}
 }

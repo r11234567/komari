@@ -19,18 +19,21 @@ import (
 
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/config"
+	logger "github.com/komari-monitor/komari/utils/log"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/signatures"
 )
 
 const (
-	ConfigKey             = "agent_upgrade_intents"
-	IntentSchema          = "komari-agent-upgrade-v1"
-	IntentTTL             = 24 * time.Hour
-	latestCacheTTL        = 10 * time.Minute
-	latestErrorCacheTTL   = 1 * time.Minute
-	latestReleaseMaxBytes = 2 << 20
-	latestReleaseEP       = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
+	ConfigKey               = "agent_upgrade_intents"
+	CorruptIntentsBackupKey = "agent_upgrade_intents_corrupt_backup"
+	maxCorruptBackupBytes   = 64 << 10
+	IntentSchema            = "komari-agent-upgrade-v1"
+	IntentTTL               = 24 * time.Hour
+	latestCacheTTL          = 10 * time.Minute
+	latestErrorCacheTTL     = 1 * time.Minute
+	latestReleaseMaxBytes   = 2 << 20
+	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
 )
 
 var (
@@ -151,6 +154,13 @@ func SignIntent(agentID, targetVersion string, now time.Time, signer func(agentI
 	return intent, nil
 }
 
+func truncateCorruptBackup(raw string) string {
+	if len(raw) <= maxCorruptBackupBytes {
+		return raw
+	}
+	return raw[:maxCorruptBackupBytes]
+}
+
 func loadIntentsLocked() (map[string]SignedUpgradeIntent, error) {
 	raw, err := config.GetAs[string](ConfigKey, "")
 	if err != nil {
@@ -161,7 +171,10 @@ func loadIntentsLocked() (map[string]SignedUpgradeIntent, error) {
 	}
 	var out map[string]SignedUpgradeIntent
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return nil, fmt.Errorf("corrupt agent upgrade intents: %w", err)
+		logger.Warnf("agent-upgrade", "corrupt %s config (%d bytes); quarantining and resetting to empty map: %v", ConfigKey, len(raw), err)
+		_ = config.Set(CorruptIntentsBackupKey, truncateCorruptBackup(raw))
+		_ = saveIntentsLocked(make(map[string]SignedUpgradeIntent))
+		return make(map[string]SignedUpgradeIntent), nil
 	}
 	if out == nil {
 		out = make(map[string]SignedUpgradeIntent)
@@ -188,7 +201,7 @@ func isExpired(intent SignedUpgradeIntent, now time.Time) bool {
 // Schedule creates and persists signed upgrade intents for the given agents.
 func Schedule(agentIDs []string, targetVersion string) ([]SignedUpgradeIntent, error) {
 	targetVersion = strings.TrimSpace(targetVersion)
-	if err := ValidateReleaseTag(targetVersion); err != nil {
+	if err := ValidateTargetTagFormat(targetVersion); err != nil {
 		return nil, err
 	}
 	if len(agentIDs) == 0 {
@@ -219,7 +232,7 @@ func Schedule(agentIDs []string, targetVersion string) ([]SignedUpgradeIntent, e
 		return nil, err
 	}
 	for _, intent := range created {
-		recordScheduledNonce(intent.AgentID, intent.Nonce, now.Add(IntentTTL))
+		recordScheduledNonce(intent.AgentID, intent.Nonce, intent.TargetVersion, now.Add(IntentTTL))
 	}
 	return created, nil
 }

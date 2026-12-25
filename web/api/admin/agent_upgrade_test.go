@@ -59,3 +59,33 @@ func TestReportAgentUpgradeStatusBodySizeLimit(t *testing.T) {
 		t.Fatalf("oversized payload (%d bytes) should return HTTP 400 invalid upgrade status payload; got HTTP %d: %s", len(oversized), wOver.Code, wOver.Body.String())
 	}
 }
+
+func TestScheduleAgentUpgradesValidationRejectsBadRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	post := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/agent-upgrades", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		c.Request = req
+		ScheduleAgentUpgrades(c)
+		return w
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"invalid target latest", `{"agent_ids":["a1"],"target_version":"latest"}`},
+		{"non-semver target", `{"agent_ids":["a1"],"target_version":"not-a-tag"}`},
+		{"empty agent_ids", `{"agent_ids":[],"target_version":"v2.6.0"}`},
+		{"blank agent_id element", `{"agent_ids":["   "],"target_version":"v2.6.0"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := post(tc.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected HTTP 400 for %s, got HTTP %d: %s", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+}
