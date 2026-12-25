@@ -283,9 +283,9 @@ func TestCorruptRawSQLiteConfigsQuarantineAndSelfHeal(t *testing.T) {
 	gdb := openTestConfigDB(t)
 
 	cases := []struct {
-		name           string
-		rawIntents     string
-		rawStatuses    string
+		name        string
+		rawIntents  string
+		rawStatuses string
 	}{
 		{
 			name:        "raw malformed json",
