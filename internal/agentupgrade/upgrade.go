@@ -161,9 +161,25 @@ func truncateCorruptBackup(raw string) string {
 	return raw[:maxCorruptBackupBytes]
 }
 
+func isConfigJSONDecodeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+}
+
 func loadIntentsLocked() (map[string]SignedUpgradeIntent, error) {
 	raw, err := config.GetAs[string](ConfigKey, "")
 	if err != nil {
+		if isConfigJSONDecodeError(err) {
+			corruptRaw, _, _ := config.GetRaw(ConfigKey)
+			logger.Warnf("agent-upgrade", "corrupt outer %s config (%d bytes); quarantining and resetting to empty map: %v", ConfigKey, len(corruptRaw), err)
+			_ = config.Set(CorruptIntentsBackupKey, truncateCorruptBackup(corruptRaw))
+			_ = saveIntentsLocked(make(map[string]SignedUpgradeIntent))
+			return make(map[string]SignedUpgradeIntent), nil
+		}
 		return nil, err
 	}
 	if strings.TrimSpace(raw) == "" {

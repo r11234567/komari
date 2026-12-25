@@ -121,6 +121,14 @@ func ensureStatusesLoadedLocked(now time.Time) {
 		return
 	}
 	if err != nil {
+		if isConfigJSONDecodeError(err) {
+			corruptRaw, _, _ := config.GetRaw(StatusConfigKey)
+			logger.Warnf("agent-upgrade", "corrupt outer %s config (%d bytes); quarantining and resetting to empty map: %v", StatusConfigKey, len(corruptRaw), err)
+			_ = config.Set(CorruptStatusesBackupKey, truncateCorruptBackup(corruptRaw))
+			_ = config.Set(StatusConfigKey, "{}")
+			statusStore.loaded = true
+			return
+		}
 		logger.Warnf("agent-upgrade", "failed to load %s config: %v", StatusConfigKey, err)
 		return
 	}

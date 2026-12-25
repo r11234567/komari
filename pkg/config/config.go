@@ -205,6 +205,20 @@ func deleteCachedKey(targetDB *gorm.DB, key string) {
 	cacheMu.Unlock()
 }
 
+// GetRaw returns the raw stored value string for key from the configs table
+// without JSON unmarshaling. Intended for recovery/quarantine paths when
+// GetAs fails due to corrupt JSON in the backing database.
+func GetRaw(key string) (string, bool, error) {
+	if isRetiredKey(key) {
+		return "", false, fmt.Errorf("setting %q is retired", key)
+	}
+	raw, found, _, err := getCachedRaw(key)
+	if err != nil {
+		return "", false, err
+	}
+	return raw, found, nil
+}
+
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
 func GetAs[T any](key string, defaul ...any) (T, error) {
 	var t T
