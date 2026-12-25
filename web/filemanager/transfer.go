@@ -302,11 +302,6 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		respondTransferError(c, ErrUnknownToken)
 		return
 	}
-	if session.activeChunks > 0 {
-		session.mu.Unlock()
-		api.RespondError(c, http.StatusConflict, "upload chunk transfer is still in progress")
-		return
-	}
 	chunkSize := session.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = DefaultTransferChunkSize
