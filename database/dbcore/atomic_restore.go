@@ -36,7 +36,7 @@ func atomicRestoreCheckpoint(name string) error {
 
 // initializeDataLayout runs before the database, stores and listeners open.
 func initializeDataLayout() error {
-	root, err := filepath.Abs(datadir.Root)
+	root, err := filepath.Abs(flags.EffectiveDataDir())
 	if err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func restorePrimaryPath(root string) (string, error) {
 }
 
 func SupportsAtomicRestore() error {
-	root, err := filepath.Abs(datadir.Root)
+	root, err := filepath.Abs(flags.EffectiveDataDir())
 	if err != nil {
 		return err
 	}

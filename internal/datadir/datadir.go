@@ -93,22 +93,55 @@ func ValidGeneration(name string) bool {
 	return ok && id != "" && strings.Trim(id, "0123456789abcdef-") == ""
 }
 
+func relativeToLogicalDataRoot(path string) (string, bool) {
+	if filepath.IsAbs(path) {
+		return "", false
+	}
+	clean := filepath.Clean(path)
+	if clean == "data" {
+		return ".", true
+	}
+	if rest, ok := strings.CutPrefix(clean, "data"+string(filepath.Separator)); ok {
+		return rest, true
+	}
+	return "", false
+}
+
 func (l Layout) Resolve(path string) string {
-	if path == "" || l.Dir == l.Root {
+	if path == "" {
 		return path
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
+	absDefault, defaultErr := filepath.Abs(Root)
+	absRoot := l.Root
+	if resolvedRoot, err := filepath.Abs(l.Root); err == nil {
+		absRoot = resolvedRoot
+	}
+	sameAsDefaultRoot := defaultErr == nil && absRoot == absDefault
+	if l.Dir == l.Root && sameAsDefaultRoot {
 		return path
 	}
-	rel, err := filepath.Rel(l.Root, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return path
+	rel, matched := relativeToLogicalDataRoot(path)
+	if !matched {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return path
+		}
+		var relErr error
+		rel, relErr = filepath.Rel(absRoot, abs)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return path
+		}
+	}
+	if rel == "." {
+		return l.Dir
 	}
 	first, _, _ := strings.Cut(rel, string(filepath.Separator))
 	switch first {
 	case Generations, Manifest, "security-epoch.json", "backup.zip", ".restore-inbox", ".restore-rejected", ".restore-lock", ".uploading", ".pre-restore-backups":
-		return path
+		if sameAsDefaultRoot {
+			return path
+		}
+		return filepath.Join(absRoot, rel)
 	}
 	return filepath.Join(l.Dir, rel)
 }
@@ -117,6 +150,20 @@ var pinned atomic.Pointer[Layout]
 
 // Pin selects the layout before any process-owned stores are opened.
 func Pin(layout Layout) { pinned.Store(&layout) }
+
+// SwapPinned atomically replaces the pinned layout and returns the previous one.
+func SwapPinned(layout *Layout) *Layout { return pinned.Swap(layout) }
+
+// IsPinned reports whether a runtime data layout has been pinned.
+func IsPinned() bool { return pinned.Load() != nil }
+
+// ActiveRoot returns the pinned root directory, or the default Root if unpinned.
+func ActiveRoot() string {
+	if layout := pinned.Load(); layout != nil && layout.Root != "" {
+		return layout.Root
+	}
+	return Root
+}
 
 func Resolve(path string) string {
 	if layout := pinned.Load(); layout != nil {

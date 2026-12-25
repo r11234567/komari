@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/web/api"
 )
@@ -31,7 +32,7 @@ const (
 func RegisterMode(r *gin.Engine, mode Mode) {
 	// The active generation only changes when a staged restore is published.
 	// A restart by itself does not prove that the archive was accepted.
-	layout, err := datadir.Open(datadir.Root)
+	layout, err := datadir.Open(flags.EffectiveDataDir())
 	generation := ""
 	if err == nil {
 		generation = layout.Pointer.Generation

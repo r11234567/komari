@@ -38,4 +38,5 @@ func Execute() {
 func init() {
 	RootCmd.PersistentFlags().StringVarP(&flags.DatabaseType, "db-type", "t", "sqlite", "Database type (sqlite)")
 	RootCmd.PersistentFlags().StringVarP(&flags.DatabaseFile, "database", "d", "./data/komari.db", "SQLite database file path")
+	RootCmd.PersistentFlags().StringVar(&flags.DataDir, "data-dir", "", "Persistent data directory (defaults to the directory of -d when custom, else ./data) [env: KOMARI_DATA_DIR]")
 }

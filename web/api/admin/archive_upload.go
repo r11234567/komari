@@ -3,9 +3,9 @@ package admin
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/internal/plugin"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/web/backup"
@@ -52,7 +52,7 @@ func finalizeBackupUpload(session upload.Session) (upload.Result, error) {
 	return upload.Result{
 		Message: "Backup uploaded successfully. The server is shutting down cleanly to apply the backup on startup (restart the process if not supervised).",
 		Data: map[string]any{
-			"path":                filepath.Join(".", "data", "backup.zip"),
+			"path":                datadir.Resolve("./data/backup.zip"),
 			"restart_required":    true,
 			"manual_restart_note": "If running outside a container or process supervisor, restart Komari manually after shutdown completes.",
 		},

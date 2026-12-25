@@ -9,6 +9,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 func TestChunksRetryOwnershipAndOrderedMerge(t *testing.T) {
@@ -209,6 +212,92 @@ func TestStoreDefaultRootResolvesViaDatadirAtRuntime(t *testing.T) {
 		t.Fatalf("session dir missing under second cwd: %v", err)
 	}
 	if err := s.Cancel("owner", session2.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreDefaultRootFollowsCustomDatabaseDirAndReadOnlyCWD(t *testing.T) {
+	origDBType, origDBFile, origDataDir := flags.DatabaseType, flags.DatabaseFile, flags.DataDir
+	origPinned := datadir.SwapPinned(nil)
+	t.Cleanup(func() {
+		flags.DatabaseType, flags.DatabaseFile, flags.DataDir = origDBType, origDBFile, origDataDir
+		datadir.SwapPinned(origPinned)
+	})
+
+	customDir := filepath.Join(t.TempDir(), "custom-data")
+	flags.DatabaseType = flags.DatabaseTypeSQLite
+	flags.DataDir = ""
+	flags.DatabaseFile = filepath.Join(customDir, "komari.db")
+
+	// Scenario A: read-only CWD (0555) with -d pointing to customDir/komari.db and pinned layout.
+	readonlyCwd := t.TempDir()
+	if err := os.Chmod(readonlyCwd, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(readonlyCwd, 0o755) })
+	t.Chdir(readonlyCwd)
+
+	layout, err := datadir.Open(flags.EffectiveDataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	datadir.Pin(layout)
+
+	s := NewStore("")
+	sessionA, err := s.Init("owner", PurposePlugin, "p.zip", 1)
+	if err != nil {
+		t.Fatalf("Init under read-only CWD failed: %v", err)
+	}
+	wantDirA := filepath.Join(customDir, ".uploading", sessionA.ID)
+	if filepath.Clean(sessionA.Directory) != filepath.Clean(wantDirA) {
+		t.Fatalf("sessionA dir = %q, want %q", sessionA.Directory, wantDirA)
+	}
+	if err := s.SaveChunk("owner", sessionA.ID, 0, bytes.NewReader([]byte("a"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(customDir, ".uploading", sessionA.ID, "0.part")); err != nil {
+		t.Fatalf("chunk missing in customDir/.uploading: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(readonlyCwd, "data")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected data dir leaked into readonlyCwd: err=%v", err)
+	}
+	if _, err := s.Finalize("owner", sessionA.ID, func(sess Session) (Result, error) {
+		return Result{Message: "ok"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scenario B: separate writable CWD with -d customDir/komari.db must NOT leak to CWD/data/.uploading.
+	writableCwd := t.TempDir()
+	t.Chdir(writableCwd)
+	sessionB, err := s.Init("owner", PurposePlugin, "p.zip", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(customDir, ".uploading", sessionB.ID)); err != nil {
+		t.Fatalf("sessionB missing in customDir/.uploading: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(writableCwd, "data")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected data dir leaked into writableCwd: err=%v", err)
+	}
+	if err := s.Cancel("owner", sessionB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify unpinned fallback when only flags.DatabaseFile is configured.
+	datadir.SwapPinned(nil)
+	sUnpinned := NewStore("")
+	sessionC, err := sUnpinned.Init("owner", PurposePlugin, "p.zip", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(customDir, ".uploading", sessionC.ID)); err != nil {
+		t.Fatalf("unpinned sessionC missing in customDir/.uploading: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(writableCwd, "data")); !os.IsNotExist(err) {
+		t.Fatalf("unpinned fallback leaked data dir into writableCwd: err=%v", err)
+	}
+	if err := sUnpinned.Cancel("owner", sessionC.ID); err != nil {
 		t.Fatal(err)
 	}
 }

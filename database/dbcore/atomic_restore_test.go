@@ -373,3 +373,32 @@ func TestAtomicRestorePreservesBackupIdentityOnlyBeforeFirstRun(t *testing.T) {
 		})
 	}
 }
+
+func TestInitializeDataLayoutCustomDatabaseInReadOnlyCWD(t *testing.T) {
+	origDBType, origDBFile, origDataDir := flags.DatabaseType, flags.DatabaseFile, flags.DataDir
+	origPinned := datadir.SwapPinned(nil)
+	t.Cleanup(func() {
+		closeDataOwner()
+		flags.DatabaseType, flags.DatabaseFile, flags.DataDir = origDBType, origDBFile, origDataDir
+		datadir.SwapPinned(origPinned)
+	})
+
+	customDir := filepath.Join(t.TempDir(), "custom-data")
+	flags.DatabaseType = flags.DatabaseTypeSQLite
+	flags.DataDir = ""
+	flags.DatabaseFile = filepath.Join(customDir, "komari.db")
+
+	readonlyCwd := t.TempDir()
+	require.NoError(t, os.Chmod(readonlyCwd, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(readonlyCwd, 0o755) })
+	t.Chdir(readonlyCwd)
+
+	require.NoError(t, initializeDataLayout())
+	_, err := os.Stat(filepath.Join(customDir, ".restore-lock"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(readonlyCwd, "data"))
+	require.True(t, os.IsNotExist(err), "expected no data dir in readonlyCwd, got err=%v", err)
+	require.Equal(t, filepath.Join(customDir, ".uploading"), datadir.Resolve("./data/.uploading"))
+	require.Equal(t, filepath.Join(customDir, "theme"), datadir.Resolve("./data/theme"))
+	require.Equal(t, filepath.Join(customDir, "traffic-evidence", "store.db"), datadir.Resolve("./data/traffic-evidence/store.db"))
+}

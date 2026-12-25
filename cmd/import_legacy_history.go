@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
 	"github.com/komari-monitor/komari/database/models"
@@ -48,14 +49,15 @@ var ImportLegacyHistoryCmd = &cobra.Command{
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("source database is not a regular file")
 		}
-		pending, err := dbcore.PendingRestore(datadir.Root)
+		dataRoot := flags.EffectiveDataDir()
+		pending, err := dbcore.PendingRestore(dataRoot)
 		if err != nil {
 			return err
 		}
 		if pending {
 			return fmt.Errorf("complete the queued restore before importing legacy history")
 		}
-		layout, err := datadir.Open(datadir.Root)
+		layout, err := datadir.Open(dataRoot)
 		if err != nil {
 			return err
 		}

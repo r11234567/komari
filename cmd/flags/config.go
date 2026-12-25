@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -18,6 +19,7 @@ var (
 	// 数据库配置
 	DatabaseType string // 数据库类型：sqlite
 	DatabaseFile string // SQLite数据库文件路径
+	DataDir      string // 自定义数据根目录（为空时跟随 -d 所在目录或 ./data）
 
 	Listen                           string
 	PanelListen                      string
@@ -214,6 +216,44 @@ func IsSQLite() bool {
 
 func SupportedDatabaseTypes() string {
 	return DatabaseTypeSQLite
+}
+
+// EffectiveDataDir returns the root directory for Komari's persistent runtime
+// files (.uploading, .restore-lock, theme, plugin, exports-v2, telemetry, etc.).
+// Priority: explicit --data-dir / KOMARI_DATA_DIR, then the directory of a
+// custom file-backed -d/--database SQLite path, falling back to "./data".
+func EffectiveDataDir() string {
+	if dir := firstNonEmptyTrimmed(DataDir, os.Getenv("KOMARI_DATA_DIR")); dir != "" {
+		return filepath.Clean(dir)
+	}
+	if IsSQLite() {
+		raw := strings.TrimSpace(DatabaseFile)
+		if raw == "" || raw == ":memory:" {
+			return "./data"
+		}
+		if rest, isURI := strings.CutPrefix(raw, "file:"); isURI {
+			pathPart, query, hasQuery := strings.Cut(rest, "?")
+			if hasQuery {
+				if parsed, err := url.ParseQuery(query); err == nil && strings.EqualFold(parsed.Get("mode"), "memory") {
+					return "./data"
+				}
+			}
+			unescaped, err := url.PathUnescape(pathPart)
+			if err != nil {
+				return "./data"
+			}
+			raw = strings.TrimSpace(unescaped)
+			if raw == "" || raw == ":memory:" {
+				return "./data"
+			}
+		}
+		dir := filepath.Dir(filepath.Clean(raw))
+		if dir == "" || dir == "data" {
+			return "./data"
+		}
+		return dir
+	}
+	return "./data"
 }
 
 // NativePasskeyConfigured selects the native store even if RP settings are incomplete.

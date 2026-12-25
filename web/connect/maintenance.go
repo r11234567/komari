@@ -16,6 +16,7 @@ import (
 	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/database/trafficevidence"
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 	adminv1 "github.com/r11234567/komari-proto/gen/go/komari/admin/v1"
@@ -149,7 +150,7 @@ func (s *maintenanceService) GetDatabaseStatus(ctx context.Context, _ *connect.R
 		}
 		result.TrafficMonitoringRetention = &adminv1.TrafficMonitoringRetention{HourDays: retention.HourDays, IncidentHours: retention.IncidentHours}
 		result.TrafficMonitoringStorage = &adminv1.TrafficMonitoringStorage{
-			Path: "./data/traffic-evidence/store.db", Bytes: status.Bytes, CleanupFailed: status.CleanupFailed,
+			Path: datadir.Resolve("./data/traffic-evidence/store.db"), Bytes: status.Bytes, CleanupFailed: status.CleanupFailed,
 		}
 		if !status.OldestHour.IsZero() {
 			result.TrafficMonitoringStorage.OldestHour = timestamppb.New(status.OldestHour)

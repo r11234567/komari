@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/datadir"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/backup"
@@ -22,7 +23,7 @@ func UploadBackup(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"status":              "success",
 		"message":             "Backup uploaded successfully. The server is shutting down cleanly to apply the backup on startup (restart the process if not supervised).",
-		"path":                "./data/backup.zip",
+		"path":                datadir.Resolve("./data/backup.zip"),
 		"restart_required":    true,
 		"manual_restart_note": "If running outside a container or process supervisor, restart Komari manually after shutdown completes.",
 	})

@@ -1,6 +1,9 @@
 package flags
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestNormalizeDatabaseType(t *testing.T) {
 	tests := map[string]string{
@@ -79,5 +82,48 @@ func TestPanelListenerAndOriginNormalization(t *testing.T) {
 	t.Setenv("KOMARI_PANEL_ORIGIN", "https://panel.example.com/subpath")
 	if err := ValidateListenerConfig(); err == nil {
 		t.Fatal("ValidateListenerConfig() accepted origin with non-root path")
+	}
+}
+
+func TestEffectiveDataDir(t *testing.T) {
+	origDBType, origDBFile, origDataDir := DatabaseType, DatabaseFile, DataDir
+	t.Cleanup(func() {
+		DatabaseType, DatabaseFile, DataDir = origDBType, origDBFile, origDataDir
+	})
+
+	DatabaseType = DatabaseTypeSQLite
+	DataDir = ""
+	t.Setenv("KOMARI_DATA_DIR", "")
+
+	customDB := filepath.Join(t.TempDir(), "custom", "komari.db")
+	customDir := filepath.Dir(customDB)
+	explicitDir := filepath.Join(t.TempDir(), "explicit-data")
+
+	cases := []struct {
+		name    string
+		dbFile  string
+		dataDir string
+		envDir  string
+		want    string
+	}{
+		{"default relative db", "./data/komari.db", "", "", "./data"},
+		{"empty db", "", "", "", "./data"},
+		{"memory sentinel", ":memory:", "", "", "./data"},
+		{"memory uri", "file:task_cleanup_time?mode=memory&cache=shared", "", "", "./data"},
+		{"custom file db", customDB, "", "", customDir},
+		{"custom file uri", "file:" + filepath.ToSlash(customDB) + "?cache=shared", "", "", filepath.Dir(filepath.Clean(filepath.ToSlash(customDB)))},
+		{"explicit flag wins over db", customDB, explicitDir, "", explicitDir},
+		{"env wins over db", customDB, "", explicitDir, explicitDir},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			DatabaseFile = tc.dbFile
+			DataDir = tc.dataDir
+			t.Setenv("KOMARI_DATA_DIR", tc.envDir)
+			if got := EffectiveDataDir(); got != tc.want {
+				t.Fatalf("EffectiveDataDir() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
