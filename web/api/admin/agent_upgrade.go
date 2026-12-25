@@ -51,6 +51,10 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.AllowDowngrade {
+		api.RespondError(c, http.StatusBadRequest, "panel-managed upgrades do not support allow_downgrade; run sudo komari-host sync-panel-upgrade --allow-downgrade on the host instead")
+		return
+	}
 	targetVersion := strings.TrimSpace(req.TargetVersion)
 	if err := agentupgrade.ValidateTargetTagFormat(targetVersion); err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
@@ -94,7 +98,7 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 			OS:             client.OS,
 			Virtualization: client.Virtualization,
 			Version:        client.Version,
-		}, targetVersion, req.AllowDowngrade); err != nil {
+		}, targetVersion); err != nil {
 			api.RespondError(c, http.StatusBadRequest, err.Error())
 			return
 		}

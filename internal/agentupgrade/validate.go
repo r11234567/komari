@@ -171,13 +171,16 @@ func isLegacySemver(version string) bool {
 }
 
 // ValidateTargetTagFormat requires a valid release tag matching either a
-// three-part SemVer release or a Snapshot-<timestamp> tag.
+// three-part SemVer release newer than 1.2.100 or a Snapshot-<timestamp> tag.
 func ValidateTargetTagFormat(targetVersion string) error {
 	target := strings.TrimSpace(targetVersion)
 	if err := ValidateReleaseTag(target); err != nil {
 		return err
 	}
 	if _, err := parseSemver(target); err == nil {
+		if isLegacySemver(target) {
+			return fmt.Errorf("target release version %q is too old for panel-managed upgrades (requires > 1.2.100)", target)
+		}
 		return nil
 	}
 	if _, ok := parseSnapshotTimestamp(target); ok {
@@ -202,8 +205,9 @@ func ValidateNodeSupport(node NodeInfo) error {
 }
 
 // ValidateTargetForNode checks target tag format, platform eligibility, and
-// version monotonicity unless allowDowngrade is explicitly set.
-func ValidateTargetForNode(node NodeInfo, targetVersion string, allowDowngrade bool) error {
+// monotonic upgrade ordering. Panel-managed upgrades never permit downgrades;
+// downgrading requires running komari-host --allow-downgrade over local SSH.
+func ValidateTargetForNode(node NodeInfo, targetVersion string) error {
 	target := strings.TrimSpace(targetVersion)
 	if err := ValidateTargetTagFormat(target); err != nil {
 		return err
@@ -212,7 +216,7 @@ func ValidateTargetForNode(node NodeInfo, targetVersion string, allowDowngrade b
 		return err
 	}
 	current := strings.TrimSpace(node.Version)
-	if current == "" || allowDowngrade {
+	if current == "" {
 		return nil
 	}
 	if NormalizeVersion(target) == NormalizeVersion(current) {
@@ -232,18 +236,18 @@ func ValidateTargetForNode(node NodeInfo, targetVersion string, allowDowngrade b
 			return fmt.Errorf("agent %s is already running version %s", node.UUID, current)
 		}
 		if cmp < 0 {
-			return fmt.Errorf("refusing to downgrade agent %s from %s to %s without allow_downgrade", node.UUID, current, target)
+			return fmt.Errorf("refusing to downgrade agent %s from %s to %s; run komari-host sync-panel-upgrade --allow-downgrade on the host instead", node.UUID, current, target)
 		}
 		return nil
 	}
 	if targetIsSnap && currentIsSnap {
 		if targetSnap <= currentSnap {
-			return fmt.Errorf("refusing to downgrade or reinstall snapshot on agent %s from %s to %s without allow_downgrade", node.UUID, current, target)
+			return fmt.Errorf("refusing to downgrade or reinstall snapshot on agent %s from %s to %s", node.UUID, current, target)
 		}
 		return nil
 	}
 	if currentSemverErr == nil && targetIsSnap {
-		return fmt.Errorf("refusing to switch agent %s from stable version %s to snapshot %s without allow_downgrade", node.UUID, current, target)
+		return fmt.Errorf("refusing to switch agent %s from stable version %s to snapshot %s", node.UUID, current, target)
 	}
 	if currentSemverErr != nil && targetSemverErr == nil {
 		return nil
