@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,36 +187,55 @@ func copyPersistentFilesFrom(dataDir, contentDir string, scope backupScope) erro
 
 var mainSQLiteBackupTimeout = 2 * time.Minute
 
-func isFileBackedSQLitePath(path string) bool {
-	trimmed := strings.TrimSpace(path)
+func escapeSQLiteURIPath(path string) string {
+	slashed := filepath.ToSlash(path)
+	slashed = strings.ReplaceAll(slashed, "%", "%25")
+	slashed = strings.ReplaceAll(slashed, "?", "%3F")
+	slashed = strings.ReplaceAll(slashed, "#", "%23")
+	return slashed
+}
+
+func buildReadOnlySQLiteDSN(sourcePath string) (string, bool, error) {
+	trimmed := strings.TrimSpace(sourcePath)
 	if trimmed == "" || trimmed == ":memory:" {
-		return false
+		return "", false, nil
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory") {
-		return false
+	if strings.HasPrefix(lower, "file::memory:") {
+		return "", false, nil
 	}
-	if strings.HasPrefix(lower, "file:") && strings.Contains(lower, "mode=") {
-		return false
+	if strings.HasPrefix(lower, "file:") {
+		rest := trimmed[len("file:"):]
+		uriPath, rawQuery, _ := strings.Cut(rest, "?")
+		if strings.EqualFold(uriPath, ":memory:") {
+			return "", false, nil
+		}
+		q, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return "", false, nil
+		}
+		if strings.EqualFold(q.Get("mode"), "memory") {
+			return "", false, nil
+		}
+		q.Set("mode", "ro")
+		q.Set("_busy_timeout", "5000")
+		q.Set("_txlock", "deferred")
+		return "file:" + uriPath + "?" + q.Encode(), true, nil
 	}
-	return true
+	absSource, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve main database source path: %w", err)
+	}
+	return fmt.Sprintf("file:%s?mode=ro&_busy_timeout=5000&_txlock=deferred", escapeSQLiteURIPath(absSource)), true, nil
 }
 
 func backupSQLiteFromPath(ctx context.Context, sourcePath, destination string) error {
-	trimmed := strings.TrimSpace(sourcePath)
-	var dsn string
-	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
-		separator := "?"
-		if strings.Contains(trimmed, "?") {
-			separator = "&"
-		}
-		dsn = trimmed + separator + "mode=ro&_busy_timeout=5000&_txlock=deferred"
-	} else {
-		absSource, err := filepath.Abs(trimmed)
-		if err != nil {
-			return fmt.Errorf("resolve main database source path: %w", err)
-		}
-		dsn = fmt.Sprintf("file:%s?mode=ro&_busy_timeout=5000&_txlock=deferred", filepath.ToSlash(absSource))
+	dsn, ok, err := buildReadOnlySQLiteDSN(sourcePath)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("unsupported SQLite backup source %q", sourcePath)
 	}
 	roDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -246,7 +266,9 @@ func backupMainSQLite(ctx context.Context, destination string) error {
 		return fmt.Errorf("resolve main database backup path: %w", err)
 	}
 	sourcePath := dbcore.SQLiteDatabaseFile()
-	if isFileBackedSQLitePath(sourcePath) {
+	if _, ok, err := buildReadOnlySQLiteDSN(sourcePath); err != nil {
+		return err
+	} else if ok {
 		return backupSQLiteFromPath(backupCtx, sourcePath, absolute)
 	}
 	sqlDB, err := db.DB()

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -524,5 +525,81 @@ func TestBackupMainSQLiteHonorsContextCancellation(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(dstPath); !os.IsNotExist(statErr) {
 		t.Fatalf("partial backup file left behind after cancel: %v", statErr)
+	}
+}
+
+func TestBuildReadOnlySQLiteDSNAndSpecialPathBackup(t *testing.T) {
+	// Plain path containing %, ?, # must be URI-escaped in order.
+	dsn, ok, err := buildReadOnlySQLiteDSN(filepath.Join("dir#1?q%2", "komari.db"))
+	if err != nil || !ok {
+		t.Fatalf("expected valid escaped DSN: dsn=%q ok=%v err=%v", dsn, ok, err)
+	}
+	if !strings.Contains(dsn, "dir%231%3Fq%252/komari.db?mode=ro") {
+		t.Fatalf("special URI characters were not escaped properly: %q", dsn)
+	}
+
+	// Custom file: URI with mode=rwc should be downgraded to mode=ro while keeping other params.
+	customDSN, ok, err := buildReadOnlySQLiteDSN("file:./data/komari.db?mode=rwc&cache=shared")
+	if err != nil || !ok {
+		t.Fatalf("expected custom file URI to stay on read-only path: dsn=%q ok=%v err=%v", customDSN, ok, err)
+	}
+	if !strings.Contains(customDSN, "mode=ro") || strings.Contains(customDSN, "mode=rwc") || !strings.Contains(customDSN, "cache=shared") {
+		t.Fatalf("custom URI parameters not normalized as expected: %q", customDSN)
+	}
+
+	// In-memory paths must return ok=false to fall back to the primary pool.
+	for _, mem := range []string{"", ":memory:", "file::memory:?cache=shared", "file:test.db?mode=memory"} {
+		if _, ok, err := buildReadOnlySQLiteDSN(mem); err != nil || ok {
+			t.Fatalf("expected %q to fall back (ok=false), got ok=%v err=%v", mem, ok, err)
+		}
+	}
+
+	// Real WAL backup from a directory containing # and %, both as plain path and as mode=rwc URI.
+	specialDir := filepath.Join(t.TempDir(), "dir#1%backup")
+	if err := os.MkdirAll(specialDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(specialDir, "komari.db")
+	escapedSrc := escapeSQLiteURIPath(srcPath)
+	primary, err := sql.Open("sqlite3", "file:"+escapedSrc+"?_busy_timeout=5000&_txlock=immediate&_journal_mode=WAL&_synchronous=NORMAL")
+	if err != nil {
+		t.Fatalf("open special-path sqlite: %v", err)
+	}
+	defer primary.Close()
+	primary.SetMaxOpenConns(1)
+	primary.SetMaxIdleConns(1)
+	if _, err := primary.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'special');`); err != nil {
+		t.Fatalf("seed special-path sqlite: %v", err)
+	}
+	tx, err := primary.Begin()
+	if err != nil {
+		t.Fatalf("begin primary tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"plain special path", srcPath},
+		{"custom mode=rwc uri", "file:" + escapedSrc + "?mode=rwc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dstPath := filepath.Join(t.TempDir(), "out.db")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := backupSQLiteFromPath(ctx, tc.src, dstPath); err != nil {
+				t.Fatalf("backup failed for %s: %v", tc.src, err)
+			}
+			snap, err := sql.Open("sqlite3", dstPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snap.Close()
+			var val string
+			if err := snap.QueryRow(`SELECT val FROM items WHERE id = 1`).Scan(&val); err != nil || val != "special" {
+				t.Fatalf("snapshot mismatch: val=%q err=%v", val, err)
+			}
+		})
 	}
 }
