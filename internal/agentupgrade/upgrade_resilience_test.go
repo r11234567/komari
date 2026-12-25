@@ -281,34 +281,35 @@ func TestCorruptUpgradeConfigsQuarantineAndSelfHeal(t *testing.T) {
 
 func TestValidateTargetForNode(t *testing.T) {
 	cases := []struct {
-		name           string
-		node           NodeInfo
-		target         string
-		allowDowngrade bool
-		wantErr        bool
+		name    string
+		node    NodeInfo
+		target  string
+		wantErr bool
 	}{
-		{"valid linux semver upgrade", NodeInfo{UUID: "n1", OS: "Ubuntu 24.04", Version: "2.5.0"}, "v2.6.0", false, false},
-		{"reject windows", NodeInfo{UUID: "n2", OS: "Microsoft Windows Server 2022", Version: "2.5.0"}, "2.6.0", false, true},
-		{"reject macos", NodeInfo{UUID: "n3", OS: "macOS 15", Version: "2.5.0"}, "2.6.0", false, true},
-		{"reject docker", NodeInfo{UUID: "n4", OS: "Debian 12", Virtualization: "docker", Version: "2.5.0"}, "2.6.0", false, true},
-		{"reject podman", NodeInfo{UUID: "n5", OS: "Alpine", Virtualization: "podman", Version: "2.5.0"}, "2.6.0", false, true},
-		{"reject containerd", NodeInfo{UUID: "n6", OS: "Debian 12", Virtualization: "containerd", Version: "2.5.0"}, "2.6.0", false, true},
-		{"reject legacy 1.2.100", NodeInfo{UUID: "n7", OS: "Debian 12", Version: "1.2.100"}, "2.6.0", false, true},
-		{"reject same version", NodeInfo{UUID: "n8", OS: "Debian 12", Version: "v2.6.0"}, "2.6.0", false, true},
-		{"reject semver downgrade", NodeInfo{UUID: "n9", OS: "Debian 12", Version: "2.6.0"}, "1.0.0", false, true},
-		{"allow semver downgrade when explicit", NodeInfo{UUID: "n9", OS: "Debian 12", Version: "2.6.0"}, "1.0.0", true, false},
-		{"allow snapshot to newer snapshot", NodeInfo{UUID: "n10", OS: "Debian 12", Version: "Snapshot-2612230953"}, "Snapshot-2612251200", false, false},
-		{"reject snapshot downgrade", NodeInfo{UUID: "n11", OS: "Debian 12", Version: "Snapshot-2612251200"}, "Snapshot-2612230953", false, true},
-		{"reject stable to snapshot", NodeInfo{UUID: "n12", OS: "Debian 12", Version: "2.6.0"}, "Snapshot-2612251200", false, true},
-		{"allow snapshot to semver", NodeInfo{UUID: "n13", OS: "Debian 12", Version: "Snapshot-2612251200"}, "2.6.0", false, false},
-		{"reject invalid tag", NodeInfo{UUID: "n14", OS: "Debian 12", Version: "2.5.0"}, "latest", false, true},
-		{"reject arbitrary non-semver tag", NodeInfo{UUID: "n15", OS: "Debian 12", Version: "2.5.0"}, "custom-branch", false, true},
-		{"reject prerelease downgrade", NodeInfo{UUID: "n16", OS: "Debian 12", Version: "2.6.0"}, "2.6.0-rc.1", false, true},
-		{"allow prerelease to stable", NodeInfo{UUID: "n17", OS: "Debian 12", Version: "2.6.0-rc.1"}, "2.6.0", false, false},
+		{"valid linux semver upgrade", NodeInfo{UUID: "n1", OS: "Ubuntu 24.04", Version: "2.5.0"}, "v2.6.0", false},
+		{"reject windows", NodeInfo{UUID: "n2", OS: "Microsoft Windows Server 2022", Version: "2.5.0"}, "2.6.0", true},
+		{"reject macos", NodeInfo{UUID: "n3", OS: "macOS 15", Version: "2.5.0"}, "2.6.0", true},
+		{"reject docker", NodeInfo{UUID: "n4", OS: "Debian 12", Virtualization: "docker", Version: "2.5.0"}, "2.6.0", true},
+		{"reject podman", NodeInfo{UUID: "n5", OS: "Alpine", Virtualization: "podman", Version: "2.5.0"}, "2.6.0", true},
+		{"reject containerd", NodeInfo{UUID: "n6", OS: "Debian 12", Virtualization: "containerd", Version: "2.5.0"}, "2.6.0", true},
+		{"reject legacy 1.2.100", NodeInfo{UUID: "n7", OS: "Debian 12", Version: "1.2.100"}, "2.6.0", true},
+		{"reject same version", NodeInfo{UUID: "n8", OS: "Debian 12", Version: "v2.6.0"}, "2.6.0", true},
+		{"reject semver downgrade", NodeInfo{UUID: "n9", OS: "Debian 12", Version: "2.6.0"}, "1.2.101", true},
+		{"allow snapshot to newer snapshot", NodeInfo{UUID: "n10", OS: "Debian 12", Version: "Snapshot-2612230953"}, "Snapshot-2612251200", false},
+		{"reject snapshot downgrade", NodeInfo{UUID: "n11", OS: "Debian 12", Version: "Snapshot-2612251200"}, "Snapshot-2612230953", true},
+		{"reject stable to snapshot", NodeInfo{UUID: "n12", OS: "Debian 12", Version: "2.6.0"}, "Snapshot-2612251200", true},
+		{"allow snapshot to supported semver", NodeInfo{UUID: "n13", OS: "Debian 12", Version: "Snapshot-2612251200"}, "1.2.101", false},
+		{"reject snapshot to legacy 1.2.100", NodeInfo{UUID: "n13a", OS: "Debian 12", Version: "Snapshot-2612251200"}, "1.2.100", true},
+		{"reject snapshot to legacy v1.2.98", NodeInfo{UUID: "n13b", OS: "Debian 12", Version: "Snapshot-2612251200"}, "v1.2.98", true},
+		{"reject unknown current to legacy 1.2.100", NodeInfo{UUID: "n13c", OS: "Debian 12"}, "1.2.100", true},
+		{"reject invalid tag", NodeInfo{UUID: "n14", OS: "Debian 12", Version: "2.5.0"}, "latest", true},
+		{"reject arbitrary non-semver tag", NodeInfo{UUID: "n15", OS: "Debian 12", Version: "2.5.0"}, "custom-branch", true},
+		{"reject prerelease downgrade", NodeInfo{UUID: "n16", OS: "Debian 12", Version: "2.6.0"}, "2.6.0-rc.1", true},
+		{"allow prerelease to stable", NodeInfo{UUID: "n17", OS: "Debian 12", Version: "2.6.0-rc.1"}, "2.6.0", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateTargetForNode(tc.node, tc.target, tc.allowDowngrade)
+			err := ValidateTargetForNode(tc.node, tc.target)
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}

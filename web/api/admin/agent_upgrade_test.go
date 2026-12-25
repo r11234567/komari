@@ -78,6 +78,8 @@ func TestScheduleAgentUpgradesValidationRejectsBadRequests(t *testing.T) {
 	}{
 		{"invalid target latest", `{"agent_ids":["a1"],"target_version":"latest"}`},
 		{"non-semver target", `{"agent_ids":["a1"],"target_version":"not-a-tag"}`},
+		{"reject allow_downgrade true", `{"agent_ids":["a1"],"target_version":"v2.6.0","allow_downgrade":true}`},
+		{"reject legacy target 1.2.100", `{"agent_ids":["a1"],"target_version":"1.2.100"}`},
 		{"empty agent_ids", `{"agent_ids":[],"target_version":"v2.6.0"}`},
 		{"blank agent_id element", `{"agent_ids":["   "],"target_version":"v2.6.0"}`},
 	} {
