@@ -25,6 +25,7 @@ var (
 	mu                          = sync.Mutex{}
 	providerDeliveryMu          = sync.RWMutex{}
 	once                        = sync.Once{}
+	shutdownMu                  sync.Mutex
 	shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
 	loadNotificationSettings    = config.GetMany
 	writeSendAudit              = func(ip, actor, level, event string, fields map[string]string) {
@@ -51,9 +52,31 @@ func providerByName(name string) factory.IMessageSender {
 	return providers[name]
 }
 
+func activeShutdownContext() context.Context {
+	shutdownMu.Lock()
+	defer shutdownMu.Unlock()
+	if shutdownCtx == nil {
+		shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	}
+	return shutdownCtx
+}
+
+func resetShutdownContext() {
+	shutdownMu.Lock()
+	defer shutdownMu.Unlock()
+	if shutdownCtx == nil || shutdownCtx.Err() != nil {
+		shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	}
+}
+
 // Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
 func Shutdown() error {
-	shutdownCancel()
+	shutdownMu.Lock()
+	cancel := shutdownCancel
+	shutdownMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	flushDigestBatches()
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
@@ -72,6 +95,7 @@ func Shutdown() error {
 }
 
 func Initialize() {
+	resetShutdownContext()
 	if err := EnsureRoutes(); err != nil {
 		logger.Errorf("message-sender", "Failed to migrate routes: %v", err)
 		return
@@ -333,6 +357,7 @@ func notificationDeliverySettings() (map[string]any, string, error) {
 
 // SyncProviders loads every channel selected by the route table and drops the rest.
 func SyncProviders() error {
+	resetShutdownContext()
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
 	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
@@ -379,7 +404,7 @@ func SyncProviders() error {
 
 func deliverTo(name string, event models.EventMessage, template string) error {
 	if NotificationChannelRegistered(name) {
-		return CallNotificationChannel(shutdownCtx, name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
+		return CallNotificationChannel(activeShutdownContext(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
 	}
 
 	provider := providerByName(name)
@@ -396,7 +421,7 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 	if provider == nil {
 		return fmt.Errorf("message sender %s is not loaded", name)
 	}
-	ctx := shutdownCtx
+	ctx := activeShutdownContext()
 	retryBackoffs := [...]time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
 	var err error
 	if eventSender, ok := provider.(factory.IEventMessageSender); ok {

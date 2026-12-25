@@ -296,7 +296,7 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		return
 	}
 	session.mu.Lock()
-	if session.closed {
+	if session.closed || session.inFlight {
 		session.mu.Unlock()
 		respondTransferError(c, ErrUnknownToken)
 		return

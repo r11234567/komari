@@ -43,19 +43,21 @@ func TestInProcessIOBudgetUsesTrackedBytes(t *testing.T) {
 func TestQueueRecoverIsolatesCorruptRecordAndOpenOutput(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "exports")
-	q, err := Open(ctx, dir)
+	q, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer q.Close()
 
 	// Insert one corrupt running row and one valid running row.
-	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,status,created,updated,body) VALUES(?,?,?,?,?,?)",
-		"corrupt00000000000000001", "u1", "running", time.Now().Unix(), time.Now().Unix(), "{not-json"); err != nil {
+	corruptID := "deadbeef0000000000000001"
+	goodID := "deadbeef0000000000000002"
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		corruptID, "u1", "dedupe-corrupt", time.Now().Unix(), "running", "", "{not-json"); err != nil {
 		t.Fatal(err)
 	}
 	good := &Job{
-		ID:            "good00000000000000000001",
+		ID:            goodID,
 		Owner:         "u1",
 		UUID:          "node-1",
 		Status:        "running",
@@ -63,7 +65,12 @@ func TestQueueRecoverIsolatesCorruptRecordAndOpenOutput(t *testing.T) {
 		ExpiresAt:     time.Now().UTC().Add(time.Hour),
 		FormatVersion: FormatVersion,
 	}
-	if err := q.Save(ctx, good); err != nil {
+	goodBody, err := encodeJob(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.db.ExecContext(ctx, "INSERT INTO jobs(id,owner,dedupe,created,status,control,body) VALUES(?,?,?,?,?,?,?)",
+		goodID, "u1", "dedupe-good", time.Now().Unix(), "running", "", goodBody); err != nil {
 		t.Fatal(err)
 	}
 
@@ -71,7 +78,7 @@ func TestQueueRecoverIsolatesCorruptRecordAndOpenOutput(t *testing.T) {
 		t.Fatalf("Recover must isolate corrupt row instead of failing: %v", err)
 	}
 	var corruptStatus, goodStatus string
-	if err := q.db.QueryRowContext(ctx, "SELECT status FROM jobs WHERE id=?", "corrupt00000000000000001").Scan(&corruptStatus); err != nil {
+	if err := q.db.QueryRowContext(ctx, "SELECT status FROM jobs WHERE id=?", corruptID).Scan(&corruptStatus); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.db.QueryRowContext(ctx, "SELECT status FROM jobs WHERE id=?", good.ID).Scan(&goodStatus); err != nil {

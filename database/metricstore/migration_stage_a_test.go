@@ -8,9 +8,6 @@ import (
 )
 
 func TestSameMetricTargetSQLiteCanonicalization(t *testing.T) {
-	dir := t.TempDir()
-	datadir.SetDataDirForTest(dir)
-
 	rel := TargetFingerprint(&MetricStoreConfig{Driver: "sqlite", DSN: "./data/metrics.db"})
 	absPath, err := filepath.Abs(datadir.Resolve("./data/metrics.db"))
 	if err != nil {
@@ -21,12 +18,13 @@ func TestSameMetricTargetSQLiteCanonicalization(t *testing.T) {
 		t.Fatalf("expected relative %q and absolute %q SQLite paths to match", rel, abs)
 	}
 
-	other := TargetFingerprint(&MetricStoreConfig{Driver: "sqlite", DSN: filepath.Join(dir, "other.db")})
+	otherPath := filepath.Join(filepath.Dir(absPath), "other.db")
+	other := TargetFingerprint(&MetricStoreConfig{Driver: "sqlite", DSN: otherPath})
 	if sameMetricTarget(rel, other) {
 		t.Fatalf("expected different SQLite paths %q and %q not to match", rel, other)
 	}
 
-	if sameMetricTarget("sqlite|:memory:", "sqlite|:memory:") != true {
+	if !sameMetricTarget("sqlite|:memory:", "sqlite|:memory:") {
 		t.Fatal("identical memory targets should match")
 	}
 	if sameMetricTarget("sqlite|:memory:", abs) {

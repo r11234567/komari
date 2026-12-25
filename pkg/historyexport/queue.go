@@ -542,7 +542,7 @@ func (q *Queue) Recover(ctx context.Context) error {
 			break
 		}
 		j, decodeErr := decodeJob(b)
-		if decodeErr != nil {
+		if decodeErr != nil || !ValidID(j.ID) || j.ID != id {
 			logger.Warnf("historyexport", "isolating corrupt job record id=%s during recovery: %v", id, decodeErr)
 			corruptIDs = append(corruptIDs, id)
 			continue
