@@ -5,11 +5,23 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
+	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/pkg/historyexport"
 	"github.com/spf13/cobra"
 )
+
+func resolveExportWorkerQueueDir(queueFlag string, queueChanged bool) string {
+	if !queueChanged {
+		if effectiveRoot := flags.EffectiveDataDir(); filepath.Clean(effectiveRoot) != filepath.Clean(datadir.Root) {
+			return filepath.Join(effectiveRoot, "exports-v2")
+		}
+	}
+	return queueFlag
+}
 
 func init() {
 	var dir, instance string
@@ -23,10 +35,11 @@ func init() {
 		if _, e = historyexport.VerifyResources(self, instance); e != nil {
 			return e
 		}
+		queueDir := resolveExportWorkerQueueDir(dir, cmd.Flags().Changed("queue"))
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		for {
-			q, err := historyexport.OpenWorkerQueue(ctx, dir)
+			q, err := historyexport.OpenWorkerQueue(ctx, queueDir)
 			if errors.Is(err, context.Canceled) {
 				return nil
 			}

@@ -29,6 +29,9 @@ func TestLayoutResolveDefaultAndCustomRoots(t *testing.T) {
 	if got := defaultGen.Resolve("./data/.uploading"); got != "./data/.uploading" {
 		t.Fatalf("default gen Resolve(.uploading) = %q, want ./data/.uploading", got)
 	}
+	if got := defaultGen.Resolve("./data/.upgrade-backups"); got != "./data/.upgrade-backups" {
+		t.Fatalf("default gen Resolve(.upgrade-backups) = %q, want ./data/.upgrade-backups", got)
+	}
 	if got := defaultGen.Resolve("./data/theme"); got != filepath.Join(genDir, "theme") {
 		t.Fatalf("default gen Resolve(theme) = %q, want %q", got, filepath.Join(genDir, "theme"))
 	}
@@ -40,6 +43,7 @@ func TestLayoutResolveDefaultAndCustomRoots(t *testing.T) {
 		"./data":                           customRoot,
 		"data":                             customRoot,
 		"./data/.uploading":                filepath.Join(customRoot, ".uploading"),
+		"./data/.upgrade-backups":          filepath.Join(customRoot, ".upgrade-backups"),
 		"./data/backup.zip":                filepath.Join(customRoot, "backup.zip"),
 		"./data/.restore-lock":             filepath.Join(customRoot, ".restore-lock"),
 		"./data/theme":                     filepath.Join(customRoot, "theme"),
@@ -61,6 +65,9 @@ func TestLayoutResolveDefaultAndCustomRoots(t *testing.T) {
 	customGen := Layout{Root: customRoot, Dir: customGenDir, Custom: true}
 	if got := customGen.Resolve("./data/.uploading"); got != filepath.Join(customRoot, ".uploading") {
 		t.Fatalf("custom gen Resolve(.uploading) = %q, want %q", got, filepath.Join(customRoot, ".uploading"))
+	}
+	if got := customGen.Resolve("./data/.upgrade-backups"); got != filepath.Join(customRoot, ".upgrade-backups") {
+		t.Fatalf("custom gen Resolve(.upgrade-backups) = %q, want %q", got, filepath.Join(customRoot, ".upgrade-backups"))
 	}
 	if got := customGen.Resolve("./data/backup.zip"); got != filepath.Join(customRoot, "backup.zip") {
 		t.Fatalf("custom gen Resolve(backup.zip) = %q, want %q", got, filepath.Join(customRoot, "backup.zip"))

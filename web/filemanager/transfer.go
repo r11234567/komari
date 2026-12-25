@@ -20,7 +20,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/internal/datadir"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/safepath"
 	"github.com/komari-monitor/komari/web/api"
@@ -146,7 +148,13 @@ type persistedUploadSession struct {
 var uploadSessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 func uploadSessionDirectory() (string, error) {
-	absDir, err := filepath.Abs(filepath.Join("data", ".uploading"))
+	dir := datadir.Resolve("./data/.uploading")
+	if !datadir.IsPinned() {
+		if customRoot := flags.EffectiveDataDir(); customRoot != "" && customRoot != datadir.Root {
+			dir = filepath.Join(customRoot, ".uploading")
+		}
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
