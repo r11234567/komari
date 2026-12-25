@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/internal/agentupgrade"
 	"github.com/komari-monitor/komari/web/api"
 )
@@ -42,21 +43,70 @@ func ListAgentUpgrades(c *gin.Context) {
 
 func ScheduleAgentUpgrades(c *gin.Context) {
 	var req struct {
-		AgentIDs      []string `json:"agent_ids"`
-		TargetVersion string   `json:"target_version"`
+		AgentIDs       []string `json:"agent_ids"`
+		TargetVersion  string   `json:"target_version"`
+		AllowDowngrade bool     `json:"allow_downgrade"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := agentupgrade.Schedule(req.AgentIDs, req.TargetVersion)
+	targetVersion := strings.TrimSpace(req.TargetVersion)
+	if err := agentupgrade.ValidateTargetTagFormat(targetVersion); err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.AgentIDs) == 0 {
+		api.RespondError(c, http.StatusBadRequest, "at least one agent_id is required")
+		return
+	}
+	seen := make(map[string]struct{}, len(req.AgentIDs))
+	deduped := make([]string, 0, len(req.AgentIDs))
+	for _, rawID := range req.AgentIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			api.RespondError(c, http.StatusBadRequest, "agent_id must not be empty")
+			return
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		deduped = append(deduped, id)
+	}
+	for _, id := range deduped {
+		client, err := clients.GetClientByUUID(id)
+		if err != nil || strings.TrimSpace(client.UUID) == "" {
+			api.RespondError(c, http.StatusBadRequest, "agent "+id+" does not exist")
+			return
+		}
+		cred, err := enrollment.GetCredential(id)
+		if err != nil {
+			api.RespondError(c, http.StatusBadRequest, "agent "+id+" has no active enrollment credential")
+			return
+		}
+		if cred.RevokedAt != nil {
+			api.RespondError(c, http.StatusBadRequest, "agent "+id+" credentials are revoked")
+			return
+		}
+		if err := agentupgrade.ValidateTargetForNode(agentupgrade.NodeInfo{
+			UUID:           client.UUID,
+			OS:             client.OS,
+			Virtualization: client.Virtualization,
+			Version:        client.Version,
+		}, targetVersion, req.AllowDowngrade); err != nil {
+			api.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	created, err := agentupgrade.Schedule(deduped, targetVersion)
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	actor, _ := c.Get("uuid")
 	actorStr, _ := actor.(string)
-	auditlog.Log(requestmeta.ClientIP(c.Request), actorStr, "schedule agent upgrade to "+strings.TrimSpace(req.TargetVersion)+" for "+strings.Join(req.AgentIDs, ","), "warn")
+	auditlog.Log(requestmeta.ClientIP(c.Request), actorStr, "schedule agent upgrade to "+targetVersion+" for "+strings.Join(deduped, ","), "warn")
 	api.RespondSuccess(c, gin.H{"intents": created})
 }
 

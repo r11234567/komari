@@ -11,17 +11,21 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/enrollment"
+	"github.com/komari-monitor/komari/pkg/config"
 	logger "github.com/komari-monitor/komari/utils/log"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/signatures"
+	"gorm.io/gorm"
 )
 
 const (
-	StatusSchema         = "komari-agent-upgrade-status-v1"
-	statusTTL            = 24 * time.Hour
-	maxStatusMessageLen  = 512
-	maxStatusSkew        = 15 * time.Minute
-	maxStoredStatusCount = 4096
+	StatusSchema             = "komari-agent-upgrade-status-v1"
+	StatusConfigKey          = "agent_upgrade_statuses"
+	CorruptStatusesBackupKey = "agent_upgrade_statuses_corrupt_backup"
+	statusTTL                = 24 * time.Hour
+	maxStatusMessageLen      = 512
+	maxStatusSkew            = 15 * time.Minute
+	maxStoredStatusCount     = 4096
 )
 
 var allowedStatusPhases = map[string]bool{
@@ -78,19 +82,82 @@ type statusEntry struct {
 	expiresAt time.Time
 }
 
+type persistedStatusEntry struct {
+	Status    UpgradeStatus `json:"status"`
+	ExpiresAt time.Time     `json:"expires_at"`
+}
+
+type scheduledNonceEntry struct {
+	nonce         string
+	targetVersion string
+	expiresAt     time.Time
+}
+
 var statusStore = struct {
 	mu      sync.Mutex
+	loaded  bool
 	entries map[string]statusEntry
-	nonces  map[string]struct {
-		nonce     string
-		expiresAt time.Time
-	}
+	nonces  map[string]scheduledNonceEntry
 }{
 	entries: make(map[string]statusEntry),
-	nonces: make(map[string]struct {
-		nonce     string
-		expiresAt time.Time
-	}),
+	nonces:  make(map[string]scheduledNonceEntry),
+}
+
+func resetStatusStoreForTest() {
+	statusStore.mu.Lock()
+	defer statusStore.mu.Unlock()
+	statusStore.loaded = false
+	statusStore.entries = make(map[string]statusEntry)
+	statusStore.nonces = make(map[string]scheduledNonceEntry)
+}
+
+func ensureStatusesLoadedLocked(now time.Time) {
+	if statusStore.loaded {
+		return
+	}
+	raw, err := config.GetAs[string](StatusConfigKey, "")
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// Database is not initialized yet (e.g., pure unit tests).
+		return
+	}
+	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to load %s config: %v", StatusConfigKey, err)
+		return
+	}
+	statusStore.loaded = true
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var stored map[string]persistedStatusEntry
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		logger.Warnf("agent-upgrade", "corrupt %s config (%d bytes); quarantining and resetting to empty map: %v", StatusConfigKey, len(raw), err)
+		_ = config.Set(CorruptStatusesBackupKey, truncateCorruptBackup(raw))
+		_ = config.Set(StatusConfigKey, "{}")
+		return
+	}
+	for id, item := range stored {
+		if !item.ExpiresAt.After(now) {
+			continue
+		}
+		if _, exists := statusStore.entries[id]; !exists {
+			statusStore.entries[id] = statusEntry{status: item.Status, expiresAt: item.ExpiresAt}
+		}
+	}
+}
+
+func persistStatusesLocked() {
+	encodedMap := make(map[string]persistedStatusEntry, len(statusStore.entries))
+	for id, entry := range statusStore.entries {
+		encodedMap[id] = persistedStatusEntry{Status: entry.status, ExpiresAt: entry.expiresAt}
+	}
+	encoded, err := json.Marshal(encodedMap)
+	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to marshal %s: %v", StatusConfigKey, err)
+		return
+	}
+	if err := config.Set(StatusConfigKey, string(encoded)); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		logger.Warnf("agent-upgrade", "failed to persist %s: %v", StatusConfigKey, err)
+	}
 }
 
 // StatusSigningBytes returns the deterministic JSON tuple signed by the Agent.
@@ -124,27 +191,39 @@ func parseAlgorithmName(name string) (securityv1.SignatureAlgorithm, error) {
 	}
 }
 
-func recordScheduledNonce(agentID, nonce string, expiresAt time.Time) {
+func recordScheduledNonce(agentID, nonce, targetVersion string, expiresAt time.Time) {
+	now := time.Now().UTC()
 	statusStore.mu.Lock()
 	defer statusStore.mu.Unlock()
-	statusStore.nonces[agentID] = struct {
-		nonce     string
-		expiresAt time.Time
-	}{nonce: nonce, expiresAt: expiresAt}
+	ensureStatusesLoadedLocked(now)
+	statusStore.nonces[agentID] = scheduledNonceEntry{
+		nonce:         nonce,
+		targetVersion: targetVersion,
+		expiresAt:     expiresAt,
+	}
 	delete(statusStore.entries, agentID)
+	persistStatusesLocked()
 }
 
 func clearAgentStatus(agentID string) {
+	now := time.Now().UTC()
 	statusStore.mu.Lock()
 	defer statusStore.mu.Unlock()
+	ensureStatusesLoadedLocked(now)
+	_, hadEntry := statusStore.entries[agentID]
 	delete(statusStore.entries, agentID)
 	delete(statusStore.nonces, agentID)
+	if hadEntry {
+		persistStatusesLocked()
+	}
 }
 
-func sweepStatusesLocked(now time.Time) {
+func sweepStatusesLocked(now time.Time) bool {
+	removed := false
 	for id, entry := range statusStore.entries {
 		if !entry.expiresAt.After(now) {
 			delete(statusStore.entries, id)
+			removed = true
 		}
 	}
 	for id, entry := range statusStore.nonces {
@@ -152,15 +231,16 @@ func sweepStatusesLocked(now time.Time) {
 			delete(statusStore.nonces, id)
 		}
 	}
+	return removed
 }
 
 // VerifyAndRecordStatus verifies a signed upgrade status report against the
-// Agent's registered public key and expected intent nonce, then stores it.
+// Agent's registered public key, expected intent nonce, and target version, then stores it.
 func VerifyAndRecordStatus(
 	report UpgradeStatusReport,
 	now time.Time,
 	resolvePubKey func(agentID string) ([]byte, int32, error),
-	expectedNonce func(agentID string) (string, bool),
+	expectedIntent func(agentID string) (nonce string, targetVersion string, ok bool),
 ) error {
 	report.AgentID = strings.TrimSpace(report.AgentID)
 	report.Nonce = strings.TrimSpace(report.Nonce)
@@ -210,25 +290,42 @@ func VerifyAndRecordStatus(
 		return errors.New("invalid status signature")
 	}
 
-	// Ensure nonce matches the active intent or recently scheduled nonce.
+	// Ensure both nonce and target_version match the active intent or recently scheduled nonce.
 	nonceMatched := false
-	if expectedNonce != nil {
-		if want, ok := expectedNonce(report.AgentID); ok && want == report.Nonce {
+	versionMatched := false
+	if expectedIntent != nil {
+		if wantNonce, wantVersion, ok := expectedIntent(report.AgentID); ok && wantNonce == report.Nonce {
 			nonceMatched = true
+			versionMatched = NormalizeVersion(report.TargetVersion) == NormalizeVersion(wantVersion)
 		}
 	}
 	statusStore.mu.Lock()
-	sweepStatusesLocked(now)
+	ensureStatusesLoadedLocked(now)
+	swept := sweepStatusesLocked(now)
 	if !nonceMatched {
 		if recent, ok := statusStore.nonces[report.AgentID]; ok && recent.nonce == report.Nonce && recent.expiresAt.After(now) {
 			nonceMatched = true
+			versionMatched = NormalizeVersion(report.TargetVersion) == NormalizeVersion(recent.targetVersion)
 		}
 	}
 	if !nonceMatched {
+		if swept {
+			persistStatusesLocked()
+		}
 		statusStore.mu.Unlock()
 		return errors.New("upgrade status nonce does not match an active intent")
 	}
+	if !versionMatched {
+		if swept {
+			persistStatusesLocked()
+		}
+		statusStore.mu.Unlock()
+		return errors.New("upgrade status target_version does not match the active intent")
+	}
 	if existing, ok := statusStore.entries[report.AgentID]; ok && !statusTransitionAllowed(existing.status, report.Nonce, report.Phase) {
+		if swept {
+			persistStatusesLocked()
+		}
 		statusStore.mu.Unlock()
 		return nil
 	}
@@ -249,9 +346,10 @@ func VerifyAndRecordStatus(
 		},
 		expiresAt: now.Add(statusTTL),
 	}
-	if report.Phase == "completed" {
+	if isTerminalPhase(report.Phase) {
 		delete(statusStore.nonces, report.AgentID)
 	}
+	persistStatusesLocked()
 	statusStore.mu.Unlock()
 	return nil
 }
@@ -273,20 +371,20 @@ func RecordStatus(report UpgradeStatusReport) error {
 			}
 			return pub, cred.KeyAlgorithm, nil
 		},
-		func(agentID string) (string, bool) {
+		func(agentID string) (string, string, bool) {
 			intent, err := Get(agentID)
 			if err != nil || intent == nil {
-				return "", false
+				return "", "", false
 			}
-			return intent.Nonce, true
+			return intent.Nonce, intent.TargetVersion, true
 		},
 	)
 	if err != nil {
 		return err
 	}
-	if report.Phase == "completed" {
-		if cancelErr := CancelKeepStatus(report.AgentID); cancelErr != nil {
-			logger.Warnf("agent-upgrade", "failed to clear completed upgrade intent for %s: %v", report.AgentID, cancelErr)
+	if isTerminalPhase(strings.TrimSpace(report.Phase)) {
+		if cancelErr := CancelKeepStatusForNonce(report.AgentID, strings.TrimSpace(report.Nonce)); cancelErr != nil {
+			logger.Warnf("agent-upgrade", "failed to clear terminal upgrade intent for %s: %v", report.AgentID, cancelErr)
 		}
 	}
 	return nil
@@ -294,6 +392,13 @@ func RecordStatus(report UpgradeStatusReport) error {
 
 // CancelKeepStatus removes the active intent without clearing the recorded status.
 func CancelKeepStatus(agentID string) error {
+	return CancelKeepStatusForNonce(agentID, "")
+}
+
+// CancelKeepStatusForNonce removes the active intent without clearing the
+// recorded status. When nonce is non-empty, it only removes a matching intent so
+// a late terminal report cannot clear a newly scheduled upgrade.
+func CancelKeepStatusForNonce(agentID, nonce string) error {
 	agentID = strings.TrimSpace(agentID)
 	if agentID == "" {
 		return errors.New("agent_id is required")
@@ -304,7 +409,11 @@ func CancelKeepStatus(agentID string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := intents[agentID]; !ok {
+	item, ok := intents[agentID]
+	if !ok {
+		return nil
+	}
+	if nonce != "" && item.Nonce != nonce {
 		return nil
 	}
 	delete(intents, agentID)
@@ -316,7 +425,10 @@ func ListStatuses() map[string]UpgradeStatus {
 	now := time.Now().UTC()
 	statusStore.mu.Lock()
 	defer statusStore.mu.Unlock()
-	sweepStatusesLocked(now)
+	ensureStatusesLoadedLocked(now)
+	if sweepStatusesLocked(now) {
+		persistStatusesLocked()
+	}
 	out := make(map[string]UpgradeStatus, len(statusStore.entries))
 	for id, entry := range statusStore.entries {
 		out[id] = entry.status

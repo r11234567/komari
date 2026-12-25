@@ -102,7 +102,7 @@ func TestVerifyAndRecordStatusAndFallback(t *testing.T) {
 			report.Signature = base64.StdEncoding.EncodeToString(sig)
 
 			resolve := func(string) ([]byte, int32, error) { return pub, tc.algCode, nil }
-			expect := func(string) (string, bool) { return "nonce-ok", true }
+			expect := func(string) (string, string, bool) { return "nonce-ok", "1.2.101", true }
 
 			if err := VerifyAndRecordStatus(report, now, resolve, expect); err != nil {
 				t.Fatalf("expected valid status report, got %v", err)
