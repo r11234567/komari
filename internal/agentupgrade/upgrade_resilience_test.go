@@ -279,6 +279,109 @@ func TestCorruptUpgradeConfigsQuarantineAndSelfHeal(t *testing.T) {
 	}
 }
 
+func TestCorruptRawSQLiteConfigsQuarantineAndSelfHeal(t *testing.T) {
+	gdb := openTestConfigDB(t)
+
+	cases := []struct {
+		name           string
+		rawIntents     string
+		rawStatuses    string
+	}{
+		{
+			name:        "raw malformed json",
+			rawIntents:  "{corrupt_intents_json",
+			rawStatuses: "{corrupt_statuses_json",
+		},
+		{
+			name:        "non-string json object",
+			rawIntents:  `{"wrong":"type"}`,
+			rawStatuses: `{"wrong":"type"}`,
+		},
+		{
+			name:        "non-string json array",
+			rawIntents:  `[1,2,3]`,
+			rawStatuses: `[1,2,3]`,
+		},
+		{
+			name:        "non-string json number",
+			rawIntents:  `123`,
+			rawStatuses: `123`,
+		},
+		{
+			name:        "bare empty string column",
+			rawIntents:  ``,
+			rawStatuses: ``,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := gdb.Exec("INSERT OR REPLACE INTO configs (key, value) VALUES (?, ?)", ConfigKey, tc.rawIntents).Error; err != nil {
+				t.Fatalf("write raw intents: %v", err)
+			}
+			if err := gdb.Exec("INSERT OR REPLACE INTO configs (key, value) VALUES (?, ?)", StatusConfigKey, tc.rawStatuses).Error; err != nil {
+				t.Fatalf("write raw statuses: %v", err)
+			}
+			// Simulate cold restart by clearing both config cache and status store.
+			config.InvalidateCache()
+			resetStatusStoreForTest()
+
+			active, err := ListActive(nil)
+			if err != nil || len(active) != 0 {
+				t.Fatalf("expected ListActive to self-heal raw %q, got len=%d err=%v", tc.rawIntents, len(active), err)
+			}
+			if backup, err := config.GetAs[string](CorruptIntentsBackupKey, ""); err != nil || backup != tc.rawIntents {
+				t.Fatalf("expected corrupt intents backup %q, got %q (err=%v)", tc.rawIntents, backup, err)
+			}
+			config.InvalidateCache()
+			if raw, err := config.GetAs[string](ConfigKey, ""); err != nil || strings.TrimSpace(raw) != "{}" {
+				t.Fatalf("expected intents reset to empty object after reload, got %q (err=%v)", raw, err)
+			}
+			if got, err := Get("any"); err != nil || got != nil {
+				t.Fatalf("expected Get to succeed after self-heal, got %+v err=%v", got, err)
+			}
+			if err := Cancel("any"); err != nil {
+				t.Fatalf("expected Cancel to succeed after self-heal, got %v", err)
+			}
+
+			// Status store self-healing after cold restart.
+			resetStatusStoreForTest()
+			if statuses := ListStatuses(); len(statuses) != 0 {
+				t.Fatalf("expected empty statuses after self-heal, got %+v", statuses)
+			}
+			statusStore.mu.Lock()
+			loaded := statusStore.loaded
+			statusStore.mu.Unlock()
+			if !loaded {
+				t.Fatal("expected statusStore.loaded to be true after outer-JSON self-heal")
+			}
+			if backup, err := config.GetAs[string](CorruptStatusesBackupKey, ""); err != nil || backup != tc.rawStatuses {
+				t.Fatalf("expected corrupt statuses backup %q, got %q (err=%v)", tc.rawStatuses, backup, err)
+			}
+			config.InvalidateCache()
+			resetStatusStoreForTest()
+			var parsed map[string]any
+			rawStatuses, err := config.GetAs[string](StatusConfigKey, "")
+			if err != nil || json.Unmarshal([]byte(rawStatuses), &parsed) != nil || len(parsed) != 0 {
+				t.Fatalf("expected statuses reset to empty JSON object after reload, got %q (err=%v)", rawStatuses, err)
+			}
+		})
+	}
+
+	// Non-JSON DB errors must still propagate instead of being swallowed or wiping data.
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close sql.DB: %v", err)
+	}
+	config.InvalidateCache()
+	if _, err := ListActive(nil); err == nil {
+		t.Fatal("expected ListActive to return error when SQLite DB is closed")
+	}
+}
+
 func TestValidateTargetForNode(t *testing.T) {
 	cases := []struct {
 		name    string
