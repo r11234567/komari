@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 const ChunkSize int64 = 5 * 1024 * 1024
@@ -58,19 +59,29 @@ type ownedSession struct {
 // Operations serialize disk writes, retry replacement, merge/finalize and cancel.
 // Multipart bodies are bounded and parsed before acquiring this lock.
 type Store struct {
-	mu          sync.Mutex
-	Root        string
-	MaxSize     int64
-	sessions    map[string]ownedSession
-	initialized bool
-	now         func() time.Time
+	mu              sync.Mutex
+	Root            string
+	MaxSize         int64
+	sessions        map[string]ownedSession
+	initialized     bool
+	initializedRoot string
+	now             func() time.Time
 }
+
+const defaultUploadPath = "./data/.uploading"
 
 func NewStore(root string) *Store {
 	return &Store{Root: root, MaxSize: 256 << 20, sessions: make(map[string]ownedSession), now: time.Now}
 }
 
-var DefaultStore = NewStore(filepath.Join(".", "data", ".uploading"))
+func (s *Store) rootDir() string {
+	if strings.TrimSpace(s.Root) != "" {
+		return s.Root
+	}
+	return datadir.Resolve(defaultUploadPath)
+}
+
+var DefaultStore = NewStore("")
 
 func (s *Store) Sweep() {
 	s.mu.Lock()
@@ -110,11 +121,16 @@ func (s *Store) Init(owner string, purpose Purpose, filename string, size int64)
 	if owner == "" {
 		return Session{}, ErrNotFound
 	}
-	if !s.initialized {
-		if err := os.MkdirAll(s.Root, 0700); err != nil {
+	root := s.rootDir()
+	initKey := root
+	if abs, err := filepath.Abs(root); err == nil {
+		initKey = abs
+	}
+	if !s.initialized || s.initializedRoot != initKey {
+		if err := os.MkdirAll(root, 0700); err != nil {
 			return Session{}, err
 		}
-		entries, err := os.ReadDir(s.Root)
+		entries, err := os.ReadDir(root)
 		if err != nil {
 			return Session{}, err
 		}
@@ -122,12 +138,13 @@ func (s *Store) Init(owner string, purpose Purpose, filename string, size int64)
 		// generated directories; upload IDs never become caller-controlled paths.
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), "upload-") {
-				if err := os.RemoveAll(filepath.Join(s.Root, entry.Name())); err != nil {
+				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
 					return Session{}, err
 				}
 			}
 		}
 		s.initialized = true
+		s.initializedRoot = initKey
 	}
 	s.sweepLocked()
 	if !isKnownPurpose(purpose) {
@@ -157,7 +174,7 @@ func (s *Store) Init(owner string, purpose Purpose, filename string, size int64)
 		return Session{}, fmt.Errorf("upload staging quota exceeded")
 	}
 	id := "upload-" + uuid.NewString()
-	directory := filepath.Join(s.Root, id)
+	directory := filepath.Join(root, id)
 	if err := os.Mkdir(directory, 0700); err != nil {
 		return Session{}, err
 	}
@@ -303,7 +320,10 @@ func (s *Store) load(uploadID string) (Session, error) {
 	if !validUploadID(uploadID) {
 		return Session{}, fmt.Errorf("invalid upload id")
 	}
-	directory := filepath.Join(s.Root, uploadID)
+	directory := filepath.Join(s.rootDir(), uploadID)
+	if owned, ok := s.sessions[uploadID]; ok && owned.directory != "" {
+		directory = owned.directory
+	}
 	data, err := os.ReadFile(filepath.Join(directory, "upload.json"))
 	if err != nil {
 		if os.IsNotExist(err) {

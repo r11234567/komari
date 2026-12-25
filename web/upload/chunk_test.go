@@ -162,3 +162,53 @@ func TestRestartOnlyRemovesOwnedOrphanDirectories(t *testing.T) {
 		t.Fatal("unrelated file removed")
 	}
 }
+
+func TestStoreDefaultRootResolvesViaDatadirAtRuntime(t *testing.T) {
+	firstRoot := t.TempDir()
+	t.Chdir(firstRoot)
+
+	s := NewStore("")
+	session, err := s.Init("owner", PurposePlugin, "p.zip", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir := filepath.Join("data", ".uploading", session.ID)
+	if filepath.Clean(session.Directory) != filepath.Clean(wantDir) {
+		t.Fatalf("session dir = %q, want %q", session.Directory, wantDir)
+	}
+	if err := s.SaveChunk("owner", session.ID, 0, bytes.NewReader([]byte("x"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(firstRoot, "data", ".uploading", session.ID, "0.part")); err != nil {
+		t.Fatalf("chunk not stored under first cwd data dir: %v", err)
+	}
+	res, err := s.Finalize("owner", session.ID, func(sess Session) (Result, error) {
+		if _, err := os.Stat(sess.ArchivePath); err != nil {
+			return Result{}, err
+		}
+		return Result{Message: "ok"}, nil
+	})
+	if err != nil || res.Message != "ok" {
+		t.Fatalf("finalize first root: res=%+v err=%v", res, err)
+	}
+
+	// Changing cwd triggers a fresh runtime root resolution via datadir.Resolve.
+	secondRoot := t.TempDir()
+	t.Chdir(secondRoot)
+	session2, err := s.Init("owner", PurposePlugin, "p.zip", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveChunk("owner", session2.ID, 0, bytes.NewReader([]byte("y"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(secondRoot, "data", ".uploading", session2.ID, "0.part")); err != nil {
+		t.Fatalf("chunk not stored under second cwd data dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(secondRoot, "data", ".uploading", session2.ID)); err != nil {
+		t.Fatalf("session dir missing under second cwd: %v", err)
+	}
+	if err := s.Cancel("owner", session2.ID); err != nil {
+		t.Fatal(err)
+	}
+}

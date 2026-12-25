@@ -18,6 +18,12 @@ import (
 	"gorm.io/gorm"
 )
 
+// maxCalibrationBytes matches JS Number.MAX_SAFE_INTEGER (2^53 - 1, ~9 PB)
+// to prevent Go int64 overflow on subsequent agent deltas and JS precision errors.
+const maxCalibrationBytes int64 = (1 << 53) - 1
+
+var errCalibrationBytesOutOfRange = errors.New("calibration traffic exceeds maximum safe range")
+
 type trafficCalibrationRequest struct {
 	TargetUp     *int64     `json:"target_up"`
 	TargetDown   *int64     `json:"target_down"`
@@ -78,6 +84,10 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		return
 	}
 	if err := validateCalibrationRequest(request); err != nil {
+		if errors.Is(err, errCalibrationBytesOutOfRange) {
+			api.RespondError(c, http.StatusBadRequest, "流量数值超出支持范围")
+			return
+		}
 		api.RespondError(c, http.StatusBadRequest, "请输入非负总量，或同时输入非负的上传和下载；两种方式不能混用")
 		return
 	}
@@ -103,6 +113,10 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		return
 	}
 	countingType := trafficledger.TrafficCountingRule(client)
+	if request.TargetTotal == nil && countingType == "sum" && *request.TargetUp > maxCalibrationBytes-*request.TargetDown {
+		api.RespondError(c, http.StatusBadRequest, "流量数值超出支持范围")
+		return
+	}
 	if request.TargetTotal != nil && countingType == "" {
 		api.RespondError(c, http.StatusConflict, "请先设置正数月度流量限额和计费规则")
 		return
@@ -158,10 +172,16 @@ func validateCalibrationRequest(request trafficCalibrationRequest) error {
 		if *request.TargetTotal < 0 || request.TargetUp != nil || request.TargetDown != nil {
 			return fmt.Errorf("provide either a nonnegative total or both directions")
 		}
+		if *request.TargetTotal > maxCalibrationBytes {
+			return errCalibrationBytesOutOfRange
+		}
 		return nil
 	}
 	if request.TargetUp == nil || request.TargetDown == nil || *request.TargetUp < 0 || *request.TargetDown < 0 {
 		return fmt.Errorf("both nonnegative directions are required")
+	}
+	if *request.TargetUp > maxCalibrationBytes || *request.TargetDown > maxCalibrationBytes {
+		return errCalibrationBytesOutOfRange
 	}
 	return nil
 }
