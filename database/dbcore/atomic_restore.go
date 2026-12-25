@@ -36,7 +36,8 @@ func atomicRestoreCheckpoint(name string) error {
 
 // initializeDataLayout runs before the database, stores and listeners open.
 func initializeDataLayout() error {
-	root, err := filepath.Abs(flags.EffectiveDataDir())
+	effectiveRoot := flags.EffectiveDataDir()
+	root, err := filepath.Abs(effectiveRoot)
 	if err != nil {
 		return err
 	}
@@ -55,6 +56,7 @@ func initializeDataLayout() error {
 		release()
 		return err
 	}
+	layout.Custom = filepath.Clean(effectiveRoot) != filepath.Clean(datadir.Root)
 	if err := pruneSupersededGenerations(layout); err != nil {
 		logger.Warnf("dbcore", "[restore] reclaim superseded generations: %v", err)
 	}

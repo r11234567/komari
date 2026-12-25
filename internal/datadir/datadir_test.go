@@ -35,7 +35,7 @@ func TestLayoutResolveDefaultAndCustomRoots(t *testing.T) {
 
 	// Custom root, no active generation: logical ./data/... maps into custom root even from another CWD.
 	customRoot := filepath.Join(t.TempDir(), "custom-data")
-	customLayout := Layout{Root: customRoot, Dir: customRoot}
+	customLayout := Layout{Root: customRoot, Dir: customRoot, Custom: true}
 	for rel, want := range map[string]string{
 		"./data":                           customRoot,
 		"data":                             customRoot,
@@ -58,7 +58,7 @@ func TestLayoutResolveDefaultAndCustomRoots(t *testing.T) {
 
 	// Custom root with active generation: control entries stay at custom root, content maps to custom gen-*.
 	customGenDir := filepath.Join(customRoot, Generations, "gen-bbb222")
-	customGen := Layout{Root: customRoot, Dir: customGenDir}
+	customGen := Layout{Root: customRoot, Dir: customGenDir, Custom: true}
 	if got := customGen.Resolve("./data/.uploading"); got != filepath.Join(customRoot, ".uploading") {
 		t.Fatalf("custom gen Resolve(.uploading) = %q, want %q", got, filepath.Join(customRoot, ".uploading"))
 	}

@@ -33,6 +33,7 @@ type Pointer struct {
 type Layout struct {
 	Root    string
 	Dir     string
+	Custom  bool
 	Pointer Pointer
 }
 
@@ -108,17 +109,12 @@ func relativeToLogicalDataRoot(path string) (string, bool) {
 }
 
 func (l Layout) Resolve(path string) string {
-	if path == "" {
+	if path == "" || (l.Dir == l.Root && !l.Custom) {
 		return path
 	}
-	absDefault, defaultErr := filepath.Abs(Root)
 	absRoot := l.Root
 	if resolvedRoot, err := filepath.Abs(l.Root); err == nil {
 		absRoot = resolvedRoot
-	}
-	sameAsDefaultRoot := defaultErr == nil && absRoot == absDefault
-	if l.Dir == l.Root && sameAsDefaultRoot {
-		return path
 	}
 	rel, matched := relativeToLogicalDataRoot(path)
 	if !matched {
@@ -138,7 +134,7 @@ func (l Layout) Resolve(path string) string {
 	first, _, _ := strings.Cut(rel, string(filepath.Separator))
 	switch first {
 	case Generations, Manifest, "security-epoch.json", "backup.zip", ".restore-inbox", ".restore-rejected", ".restore-lock", ".uploading", ".pre-restore-backups":
-		if sameAsDefaultRoot {
+		if !l.Custom {
 			return path
 		}
 		return filepath.Join(absRoot, rel)
@@ -156,6 +152,12 @@ func SwapPinned(layout *Layout) *Layout { return pinned.Swap(layout) }
 
 // IsPinned reports whether a runtime data layout has been pinned.
 func IsPinned() bool { return pinned.Load() != nil }
+
+// IsCustomPinned reports whether the pinned layout uses a custom data root.
+func IsCustomPinned() bool {
+	layout := pinned.Load()
+	return layout != nil && layout.Custom
+}
 
 // ActiveRoot returns the pinned root directory, or the default Root if unpinned.
 func ActiveRoot() string {

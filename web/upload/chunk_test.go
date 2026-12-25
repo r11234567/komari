@@ -241,6 +241,7 @@ func TestStoreDefaultRootFollowsCustomDatabaseDirAndReadOnlyCWD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	layout.Custom = true
 	datadir.Pin(layout)
 
 	s := NewStore("")
