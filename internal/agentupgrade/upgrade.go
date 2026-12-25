@@ -161,7 +161,7 @@ func loadIntentsLocked() (map[string]SignedUpgradeIntent, error) {
 	}
 	var out map[string]SignedUpgradeIntent
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return make(map[string]SignedUpgradeIntent), nil
+		return nil, fmt.Errorf("corrupt agent upgrade intents: %w", err)
 	}
 	if out == nil {
 		out = make(map[string]SignedUpgradeIntent)

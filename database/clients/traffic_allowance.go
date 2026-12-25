@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/trafficreset"
@@ -88,6 +89,16 @@ func applyClientDisplayFieldsAndPersist(db *gorm.DB, clients []models.Client, no
 // EffectiveTrafficLimit returns the active quota and counting method for the
 // current billing cycle without changing historical traffic measurements.
 func EffectiveTrafficLimit(client models.Client, now time.Time) (int64, string) {
+	if client.TrafficPolicyManaged && client.TrafficPolicyStart == nil {
+		if db := dbcore.GetDBInstance(); db != nil {
+			if schedule, err := trafficledger.TrafficScheduleAt(context.Background(), db, client, now); err == nil {
+				client.TrafficResetDay = &schedule.Day
+				client.TrafficResetTime = trafficreset.FormatClock(schedule.Hour, schedule.Minute, schedule.Second)
+				client.TrafficResetTimezone = schedule.Timezone
+				client.TrafficPolicyStart, client.TrafficPolicyEnd = &schedule.StartsAt, &schedule.EndsAt
+			}
+		}
+	}
 	applyClientDisplayFields(&client, now)
 	if client.EffectiveTrafficType == "" {
 		return 0, ""

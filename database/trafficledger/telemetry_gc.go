@@ -37,14 +37,15 @@ func PruneTelemetrySlices(ctx context.Context, now time.Time, limit int) (int, e
 		specs := []struct {
 			model                any
 			key, through, filter string
+			deleteExtra          string
 			cutoff, retention    int64
 			watermark            string
 			order                string
 		}{
-			{&models.TelemetryTrafficSlice{}, "start", "end", "end < ?", now.AddDate(0, 0, -TelemetryHourlyRetentionDays).UnixNano(), int64(TelemetryHourlyRetentionDays * 24 * time.Hour), "hourly_pruned_through", "end, client, start"},
-			{&models.TelemetryTrafficMinute{}, "start", "start + 60000000000", "start < ?", now.Add(-telemetryMinuteRetention).Truncate(time.Minute).UnixNano(), int64(telemetryMinuteRetention), "minute_pruned_through", "start, client"},
-			{&models.TelemetryTrafficTail{}, "observed", "observed + 1", "observed < ?", now.Add(-telemetryTailRetention).UnixNano(), int64(telemetryTailRetention), "tail_pruned_through", "observed, client"},
-			{&models.TelemetryTrafficGap{}, "end", "end", "end < ? AND kind <> 'unallocated'", now.AddDate(0, 0, -35).UnixNano(), int64(35 * 24 * time.Hour), "", "end, client"},
+			{&models.TelemetryTrafficSlice{}, "start", "end", "end < ?", "", now.AddDate(0, 0, -TelemetryHourlyRetentionDays).UnixNano(), int64(TelemetryHourlyRetentionDays * 24 * time.Hour), "hourly_pruned_through", "end, client, start"},
+			{&models.TelemetryTrafficMinute{}, "start", "start + 60000000000", "start < ?", "", now.Add(-telemetryMinuteRetention).Truncate(time.Minute).UnixNano(), int64(telemetryMinuteRetention), "minute_pruned_through", "start, client"},
+			{&models.TelemetryTrafficTail{}, "observed", "observed + 1", "observed < ?", "", now.Add(-telemetryTailRetention).UnixNano(), int64(telemetryTailRetention), "tail_pruned_through", "observed, client"},
+			{&models.TelemetryTrafficGap{}, "end", "end", "end < ? AND kind <> 'unallocated'", "kind <> 'unallocated'", now.AddDate(0, 0, -35).UnixNano(), int64(35 * 24 * time.Hour), "", "end, client"},
 		}
 		var candidates []trafficPruneRow
 		for kind, spec := range specs {
@@ -92,7 +93,11 @@ func PruneTelemetrySlices(ctx context.Context, now time.Time, limit int) (int, e
 				}
 			}
 			if len(keys) > 0 {
-				result := tx.Where("(client, "+spec.key+") IN ?", keys).Delete(spec.model)
+				q := tx.Where("(client, "+spec.key+") IN ?", keys)
+				if spec.deleteExtra != "" {
+					q = q.Where(spec.deleteExtra)
+				}
+				result := q.Delete(spec.model)
 				if result.Error != nil {
 					return result.Error
 				}

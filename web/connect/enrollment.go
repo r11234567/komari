@@ -115,7 +115,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 	preauthToken := strings.TrimSpace(req.Header().Get("X-Komari-Preauth-Token"))
 	preauthAdmin := ""
 	if preauthToken != "" {
-		adminUUID, ok := enrollment.ConsumePreauth(preauthToken, dbcore.CurrentSecurityEpoch())
+		adminUUID, ok := enrollment.ValidatePreauth(preauthToken, dbcore.CurrentSecurityEpoch())
 		if !ok {
 			return nil, connectError(connect.CodeUnauthenticated, errors.New("pre-authorization token is invalid or expired"))
 		}
@@ -140,16 +140,23 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 
 	pollInterval := enrollment.PollInterval
 	if preauthAdmin != "" && requestedClient == "" {
+		consumedAdmin, ok := enrollment.ConsumePreauth(preauthToken, dbcore.CurrentSecurityEpoch())
+		if !ok {
+			return nil, connectError(connect.CodeUnauthenticated, errors.New("pre-authorization token is invalid or expired"))
+		}
+		preauthAdmin = consumedAdmin
 		name := strings.TrimSpace(attempt.Hostname)
 		if name == "" {
 			name = "agent-" + strings.ReplaceAll(attempt.UserCode, "-", "")
 		}
 		newUUID, _, createErr := clients.CreateClientWithName(name)
 		if createErr != nil {
+			enrollment.RefundPreauth(preauthToken)
 			return nil, connectError(connect.CodeInternal, createErr)
 		}
 		if _, approveErr := enrollment.Approve(attempt.UserCode, newUUID, preauthAdmin, true); approveErr != nil {
 			_ = clients.DeleteClient(newUUID)
+			enrollment.RefundPreauth(preauthToken)
 			return nil, connectError(connect.CodeFailedPrecondition, approveErr)
 		}
 		enrollment.RecordPreauthNode(preauthToken, newUUID, name)

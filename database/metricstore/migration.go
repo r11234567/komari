@@ -3,8 +3,10 @@ package metricstore
 import (
 	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
+	"path/filepath"
 	"strings"
 
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/pkg/config"
 )
 
@@ -20,6 +22,35 @@ func targetFingerprint(cfg *MetricStoreConfig) string {
 	driver := ResolveDriverFromConfig(cfg.Driver, cfg.DSN)
 	dsn := strings.TrimSpace(cfg.DSN)
 	return fmt.Sprintf("%s|%s", driver, dsn)
+}
+
+// TargetFingerprint returns the normalized target fingerprint string for cfg.
+func TargetFingerprint(cfg *MetricStoreConfig) string {
+	return targetFingerprint(cfg)
+}
+
+func sameMetricTarget(a, b string) bool {
+	if a == b {
+		return true
+	}
+	da, pa, oka := strings.Cut(a, "|")
+	db, pb, okb := strings.Cut(b, "|")
+	if !oka || !okb || da != "sqlite" || db != "sqlite" {
+		return false
+	}
+	pa = strings.TrimSpace(pa)
+	pb = strings.TrimSpace(pb)
+	if pa == "" || pb == "" || pa == ":memory:" || pb == ":memory:" || strings.HasPrefix(pa, "file:") || strings.HasPrefix(pb, "file:") {
+		return false
+	}
+	ra := filepath.Clean(datadir.Resolve(pa))
+	rb := filepath.Clean(datadir.Resolve(pb))
+	if ra == rb {
+		return true
+	}
+	aa, errA := filepath.Abs(ra)
+	ab, errB := filepath.Abs(rb)
+	return errA == nil && errB == nil && filepath.Clean(aa) == filepath.Clean(ab)
 }
 
 // RunStartupMigration 在服务启动时检查 metrics 存储后端是否发生变化，
@@ -50,7 +81,7 @@ func RunStartupMigration() error {
 	saved, _ := config.GetAs[string](MigrationTargetKey, "")
 
 	// 数据已完整位于当前目标：无需搬运。
-	if saved == current {
+	if sameMetricTarget(saved, current) {
 		return nil
 	}
 
@@ -60,7 +91,7 @@ func RunStartupMigration() error {
 		prev = defaultSQLiteFingerprint()
 	}
 
-	if prev != current {
+	if !sameMetricTarget(prev, current) {
 		if err := migrateFromPreviousStore(prev, cfg, s); err != nil {
 			return err
 		}

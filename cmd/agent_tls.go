@@ -65,7 +65,7 @@ func newAgentTLSServer(addr string, handler http.Handler, cfg *tls.Config) *http
 		MaxHeaderBytes:    64 << 10,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: 128,
-			SendPingTimeout:      time.Minute,
+			SendPingTimeout:      30 * time.Second,
 			PingTimeout:          15 * time.Second,
 		},
 	}

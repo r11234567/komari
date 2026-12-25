@@ -114,6 +114,55 @@ func IssuePreauth(adminUUID string, epoch uint64) (string, time.Time, error) {
 	return token, expiresAt, nil
 }
 
+// ValidatePreauth checks whether token is valid and has remaining uses without
+// decrementing its quota.
+func ValidatePreauth(token string, epoch uint64) (string, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	hash := sha256.Sum256([]byte(token))
+
+	preauthStore.mu.Lock()
+	defer preauthStore.mu.Unlock()
+	now := preauthStore.now().UTC()
+	entry, ok := preauthStore.entries[hash]
+	if !ok {
+		return "", false
+	}
+	if !entry.expiresAt.After(now) || entry.epoch != epoch {
+		delete(preauthStore.entries, hash)
+		return "", false
+	}
+	if entry.remainingUses <= 0 {
+		return "", false
+	}
+	return entry.adminUUID, true
+}
+
+// RefundPreauth restores one consumed slot on token when auto-approval fails.
+func RefundPreauth(token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	hash := sha256.Sum256([]byte(token))
+
+	preauthStore.mu.Lock()
+	defer preauthStore.mu.Unlock()
+	entry, ok := preauthStore.entries[hash]
+	if !ok {
+		return
+	}
+	if entry.usedCount > 0 {
+		entry.usedCount--
+	}
+	if entry.remainingUses < entry.maxUses {
+		entry.remainingUses++
+	}
+	preauthStore.entries[hash] = entry
+}
+
 // ConsumePreauth validates and decrements a pre-authorization token.
 func ConsumePreauth(token string, epoch uint64) (string, bool) {
 	token = strings.TrimSpace(token)
@@ -182,7 +231,7 @@ func GetActivePreauthStatus(adminUUID string, epoch uint64) (PreauthStatus, bool
 			nodes := make([]PreauthEnrolledNode, len(entry.enrolledNodes))
 			copy(nodes, entry.enrolledNodes)
 			return PreauthStatus{
-				Active:        true,
+				Active:        entry.remainingUses > 0,
 				ExpiresAt:     entry.expiresAt,
 				UsedCount:     entry.usedCount,
 				RemainingUses: entry.remainingUses,

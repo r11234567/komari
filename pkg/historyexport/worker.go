@@ -266,7 +266,7 @@ func (w *Worker) Step(parent context.Context, j *Job) error {
 				cancel(nil)
 				return errors.New("I/O budget must be between 64 KiB/s and 64 MiB/s")
 			}
-			w.io = &ioBudget{rate: rate}
+			w.io = &ioBudget{rate: rate, inProcess: w.InProcess}
 		}
 		if w.InProcess {
 			ctx = metric.WithTelemetryWorkYield(ctx, func(yieldCtx context.Context) error {
@@ -639,6 +639,20 @@ type outputWriter struct {
 // Validate only the durable prefix on process recovery, before truncating any
 // unconfirmed tail. Missing bytes and same-size corruption must never become a
 // downloadable CSV. This read shares the worker's CPU and logical I/O budgets.
+// escapeCSVFormula neutralizes spreadsheet formula injection on untrusted text
+// cells while leaving numeric strings untouched.
+func escapeCSVFormula(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
+	}
+}
+
 func (w *Worker) verifyCheckpoint(ctx context.Context, j *Job) error {
 	j.Verification = nil
 	if j.Committed.Offset == 0 {
@@ -744,6 +758,9 @@ func (o *outputWriter) Write(b []byte) (int, error) {
 	if n > 0 {
 		o.h.Write(b[:n])
 		o.n += int64(n)
+		if o.budget != nil && o.budget.inProcess {
+			o.budget.add(int64(n))
+		}
 	}
 	// A legacy single-stream unit can produce hundreds of MiB before its
 	// checkpoint. Bound dirty/clean output cache during that unit as well.
@@ -893,7 +910,7 @@ func (w *Worker) step(ctx context.Context, j *Job) error {
 				if len(r.Gaps) > 0 {
 					coverage = "partial"
 				}
-				if e = c.Write([]string{p.Bucket.UTC().Format(time.RFC3339Nano), p.Bucket.Add(interval).UTC().Format(time.RFC3339Nano), p.EntityID, p.MetricName, string(tags), strconv.FormatFloat(p.Value, 'g', -1, 64), snapshot.UnitsByMetric[p.MetricName], string(j.Aggregation), strconv.Itoa(p.Count), strconv.FormatFloat(interval.Seconds(), 'f', 0, 64), r.Resolution.String(), coverage, string(metadata)}); e != nil {
+				if e = c.Write([]string{p.Bucket.UTC().Format(time.RFC3339Nano), p.Bucket.Add(interval).UTC().Format(time.RFC3339Nano), escapeCSVFormula(p.EntityID), escapeCSVFormula(p.MetricName), escapeCSVFormula(string(tags)), strconv.FormatFloat(p.Value, 'g', -1, 64), escapeCSVFormula(snapshot.UnitsByMetric[p.MetricName]), escapeCSVFormula(string(j.Aggregation)), strconv.Itoa(p.Count), strconv.FormatFloat(interval.Seconds(), 'f', 0, 64), escapeCSVFormula(r.Resolution.String()), coverage, escapeCSVFormula(string(metadata))}); e != nil {
 					return e
 				}
 				j.WrittenRows++
@@ -916,7 +933,13 @@ func (w *Worker) step(ctx context.Context, j *Job) error {
 		batchBytes := int64(0)
 		for i := firstUnit; i < len(snapshot.Units); i++ {
 			lastSave := time.Now()
-			e = metric.VisitExportInputProgress(metric.WithTelemetryEntities(ctx, []string{j.UUID}), w.Queue.Path(j.ID, ".snapshot"), snapshot, i, func(records, bytes int64) { j.DecodedRecords += records; j.ScannedInputBytes += bytes }, func(ob metric.ExportObservation) error {
+			e = metric.VisitExportInputProgress(metric.WithTelemetryEntities(ctx, []string{j.UUID}), w.Queue.Path(j.ID, ".snapshot"), snapshot, i, func(records, bytes int64) {
+				j.DecodedRecords += records
+				j.ScannedInputBytes += bytes
+				if w.io != nil && w.io.inProcess {
+					w.io.add(bytes)
+				}
+			}, func(ob metric.ExportObservation) error {
 				if e := ctx.Err(); e != nil {
 					return e
 				}
@@ -927,7 +950,7 @@ func (w *Worker) step(ctx context.Context, j *Job) error {
 				if !ob.Received.IsZero() {
 					received = ob.Received.UTC().Format(time.RFC3339Nano)
 				}
-				if e := c.Write([]string{ob.Identity, p.Timestamp.UTC().Format(time.RFC3339Nano), received, p.EntityID, p.MetricName, string(tags), string(labels), strconv.FormatFloat(p.Value, 'g', -1, 64), ob.Unit}); e != nil {
+				if e := c.Write([]string{escapeCSVFormula(ob.Identity), p.Timestamp.UTC().Format(time.RFC3339Nano), received, escapeCSVFormula(p.EntityID), escapeCSVFormula(p.MetricName), escapeCSVFormula(string(tags)), escapeCSVFormula(string(labels)), strconv.FormatFloat(p.Value, 'g', -1, 64), escapeCSVFormula(ob.Unit)}); e != nil {
 					return e
 				}
 				j.WrittenRows++
@@ -1155,7 +1178,7 @@ func (w *Worker) sample(ctx context.Context, j *Job, snapshot metric.ExportSnaps
 		key := name + "\x00" + tags
 		positions[key] = len(header)
 		keys = append(keys, key)
-		header = append(header, name+" "+tags+" ("+unit+")")
+		header = append(header, escapeCSVFormula(name+" "+tags+" ("+unit+")"))
 	}
 	re := rows.Err()
 	rows.Close()
@@ -1177,8 +1200,8 @@ func (w *Worker) sample(ctx context.Context, j *Job, snapshot metric.ExportSnaps
 		header = []string{"Server", "Time (UTC)"}
 		groups := []string{"", ""}
 		for _, column := range legacy {
-			header = append(header, column.label)
-			groups = append(groups, column.group)
+			header = append(header, escapeCSVFormula(column.label))
+			groups = append(groups, escapeCSVFormula(column.group))
 		}
 		if len(legacy) > 2048 {
 			return errors.New("legacy CSV exceeds 2048-column budget")
@@ -1254,7 +1277,7 @@ func (w *Worker) sample(ctx context.Context, j *Job, snapshot metric.ExportSnaps
 				return e
 			}
 			record = make([]string, len(header))
-			record[0] = j.NodeName
+			record[0] = escapeCSVFormula(j.NodeName)
 			record[1] = time.Unix(0, slot).UTC().Format(time.RFC3339Nano)
 			current = slot
 		}

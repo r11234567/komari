@@ -21,12 +21,13 @@ import (
 )
 
 var (
-	providers                = map[string]factory.IMessageSender{}
-	mu                       = sync.Mutex{}
-	providerDeliveryMu       = sync.RWMutex{}
-	once                     = sync.Once{}
-	loadNotificationSettings = config.GetMany
-	writeSendAudit           = func(ip, actor, level, event string, fields map[string]string) {
+	providers                   = map[string]factory.IMessageSender{}
+	mu                          = sync.Mutex{}
+	providerDeliveryMu          = sync.RWMutex{}
+	once                        = sync.Once{}
+	shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
+	loadNotificationSettings    = config.GetMany
+	writeSendAudit              = func(ip, actor, level, event string, fields map[string]string) {
 		auditlog.Log(ip, actor, fmt.Sprintf("%s %v", event, fields), level)
 	}
 	channelsForKind = storedChannels
@@ -52,6 +53,7 @@ func providerByName(name string) factory.IMessageSender {
 
 // Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
 func Shutdown() error {
+	shutdownCancel()
 	flushDigestBatches()
 	providerDeliveryMu.Lock()
 	defer providerDeliveryMu.Unlock()
@@ -377,7 +379,7 @@ func SyncProviders() error {
 
 func deliverTo(name string, event models.EventMessage, template string) error {
 	if NotificationChannelRegistered(name) {
-		return CallNotificationChannel(context.Background(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
+		return CallNotificationChannel(shutdownCtx, name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
 	}
 
 	provider := providerByName(name)
@@ -391,27 +393,50 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 		}
 		provider = providerByName(name)
 	}
-	providerDeliveryMu.RLock()
-	defer providerDeliveryMu.RUnlock()
-	provider = providerByName(name)
 	if provider == nil {
 		return fmt.Errorf("message sender %s is not loaded", name)
 	}
+	ctx := shutdownCtx
+	retryBackoffs := [...]time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
 	var err error
 	if eventSender, ok := provider.(factory.IEventMessageSender); ok {
-		for range 3 {
+		for attempt := range 3 {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
 			err = eventSender.SendEvent(event)
 			if deliverySucceeded(err) {
 				return nil
+			}
+			if attempt < len(retryBackoffs) {
+				timer := time.NewTimer(retryBackoffs[attempt])
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
 			}
 		}
 		return err
 	}
 	message := parseTemplate(template, event)
-	for range 3 {
+	for attempt := range 3 {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		err = provider.SendTextMessage(message, event.Event)
 		if deliverySucceeded(err) {
 			return nil
+		}
+		if attempt < len(retryBackoffs) {
+			timer := time.NewTimer(retryBackoffs[attempt])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return err

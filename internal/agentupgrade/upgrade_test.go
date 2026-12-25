@@ -55,7 +55,7 @@ func TestSignIntentRoundTripAndValidation(t *testing.T) {
 }
 
 func TestVerifyAndRecordStatusAndFallback(t *testing.T) {
-	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	t.Cleanup(func() {
 		clearAgentStatus("agent-pq")
 		clearAgentStatus("agent-ed")

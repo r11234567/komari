@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/pkg/metric"
+	logger "github.com/komari-monitor/komari/utils/log"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -528,20 +529,23 @@ func (q *Queue) Recover(ctx context.Context) error {
 		return err
 	}
 	defer release()
-	rows, err := q.db.QueryContext(ctx, "SELECT body FROM jobs WHERE status IN ('running','publishing','recovering') LIMIT 8")
+	rows, err := q.db.QueryContext(ctx, "SELECT id, body FROM jobs WHERE status IN ('running','publishing','recovering') LIMIT 8")
 	if err != nil {
 		return err
 	}
 	var jobs []*Job
+	var corruptIDs []string
 	for rows.Next() {
+		var id string
 		var b []byte
-		if err = rows.Scan(&b); err != nil {
+		if err = rows.Scan(&id, &b); err != nil {
 			break
 		}
-		var j *Job
-		j, err = decodeJob(b)
-		if err != nil {
-			break
+		j, decodeErr := decodeJob(b)
+		if decodeErr != nil {
+			logger.Warnf("historyexport", "isolating corrupt job record id=%s during recovery: %v", id, decodeErr)
+			corruptIDs = append(corruptIDs, id)
+			continue
 		}
 		jobs = append(jobs, j)
 	}
@@ -552,6 +556,11 @@ func (q *Queue) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	for _, id := range corruptIDs {
+		if _, execErr := q.db.ExecContext(ctx, "UPDATE jobs SET status='failed' WHERE id=?", id); execErr != nil {
+			return execErr
+		}
+	}
 	for _, j := range jobs {
 		j.Status, j.ProgressKind, j.WaitReason = "recovering", "indeterminate", "checkpoint_validation"
 		j.recovered(time.Now())
@@ -560,6 +569,33 @@ func (q *Queue) Recover(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// OpenOutput acquires the queue lock while opening the completed CSV file so
+// callers can verify existence before emitting integrity headers.
+func (q *Queue) OpenOutput(ctx context.Context, id string) (*os.File, os.FileInfo, error) {
+	if !ValidID(id) {
+		return nil, nil, ErrNotFound
+	}
+	release, err := q.guard(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+	f, err := os.Open(q.Path(id, ".csv"))
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, ErrNotFound
+	}
+	return f, info, nil
 }
 func (q *Queue) Prune(ctx context.Context, now time.Time) error {
 	release, err := q.guard(ctx)

@@ -166,6 +166,9 @@ func (a *App) Bootstrap() error {
 	if err := dbcore.Initialize(); err != nil {
 		return fmt.Errorf("failed to initialize database: %w", err)
 	}
+	if err := tasks.ReconcileInterruptedTasks(time.Now().UTC()); err != nil {
+		logger.Warnf("execution", "failed to reconcile interrupted task results: %v", err)
+	}
 	a.dbReady = true
 	a.addCleanup("database", dbcore.CloseContext)
 	if flags.StartupDashboardIsolation().PanelListen == "" {

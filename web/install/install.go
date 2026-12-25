@@ -270,10 +270,11 @@ func (c *Controller) createAccountAndSettings(request *completeRequest, cfg *met
 		return err
 	}
 	settings := map[string]any{
-		appconfig.SitenameKey:         request.Sitename,
-		appconfig.DescriptionKey:      request.Description,
-		metricstore.MetricDBDriverKey: cfg.Driver,
-		metricstore.MetricDBDSNKey:    cfg.DSN,
+		appconfig.SitenameKey:          request.Sitename,
+		appconfig.DescriptionKey:       request.Description,
+		metricstore.MetricDBDriverKey:  cfg.Driver,
+		metricstore.MetricDBDSNKey:     cfg.DSN,
+		metricstore.MigrationTargetKey: metricstore.TargetFingerprint(cfg),
 	}
 	if err := appconfig.SetMany(settings); err != nil {
 		_ = accounts.DeleteAccountByUsernameWithDB(c.db, user.Username)
