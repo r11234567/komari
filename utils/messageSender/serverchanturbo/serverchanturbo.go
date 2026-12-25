@@ -2,6 +2,7 @@ package serverchanturbo
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -35,6 +36,16 @@ func (s *ServerChanTurboSender) Destroy() error { return nil }
 
 // SendTextMessage 固定以 JSON 发送，仅组装 title 与 desp，支持可选 channel/noip/openid
 func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
+	return s.SendTextMessageContext(context.Background(), message, title)
+}
+
+func (s *ServerChanTurboSender) SendTextMessageContext(ctx context.Context, message, title string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	apiURL := strings.TrimSpace(s.Addition.APIURL)
 	if apiURL == "" {
 		return fmt.Errorf("未配置 Server酱 Turbo 接口地址(api_url)")
@@ -69,7 +80,7 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 	if err != nil {
 		return fmt.Errorf("serverchanturbo: 初始化 HTTP 客户端失败: %v", err)
 	}
-	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("serverchanturbo: 创建请求失败: %v", err)
 	}
@@ -78,6 +89,9 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("serverchanturbo: 发送请求失败: %v", err)
 	}
 	defer resp.Body.Close()
@@ -100,5 +114,6 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 	return nil
 }
 
-// 确保实现 IMessageSender 接口
+// 确保实现 IMessageSender 和 IContextMessageSender 接口
 var _ factory.IMessageSender = (*ServerChanTurboSender)(nil)
+var _ factory.IContextMessageSender = (*ServerChanTurboSender)(nil)

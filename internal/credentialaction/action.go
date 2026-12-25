@@ -191,8 +191,7 @@ func ExecutionSpecDigest(command string, arguments []string, environment map[str
 // ExecutionTargets binds the execution step-up authorization proof to target
 // agents, root selection, and the full canonical execution specification.
 func ExecutionTargets(agentIDs []string, command string, arguments []string, environment map[string]string, workingDirectory string, timeoutSeconds int64, maxOutputBytes uint64, runAsRoot bool) []string {
-	targets := make([]string, 0, len(agentIDs)+2)
-	targets = append(targets, agentIDs...)
+	targets := append([]string(nil), agentIDs...)
 	if runAsRoot {
 		targets = append(targets, "run-as:root")
 	}

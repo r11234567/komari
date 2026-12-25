@@ -2,6 +2,7 @@ package serverchan3
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -36,6 +37,16 @@ func (s *ServerChan3Sender) Destroy() error { return nil }
 // SendTextMessage 发送文本消息（携带标题）。
 // 简化为固定 JSON POST：内部仅组装 {"title": ..., "desp": ...}，不允许用户自定义请求体或内容类型。
 func (s *ServerChan3Sender) SendTextMessage(message, title string) error {
+	return s.SendTextMessageContext(context.Background(), message, title)
+}
+
+func (s *ServerChan3Sender) SendTextMessageContext(ctx context.Context, message, title string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	apiURL := strings.TrimSpace(s.Addition.APIURL)
 	if apiURL == "" {
 		return fmt.Errorf("未配置 Server酱³ 接口地址(api_url)")
@@ -76,7 +87,7 @@ func (s *ServerChan3Sender) SendTextMessage(message, title string) error {
 	if err != nil {
 		return fmt.Errorf("初始化 HTTP 客户端失败: %v", err)
 	}
-	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("创建请求失败: %v", err)
 	}
@@ -85,6 +96,9 @@ func (s *ServerChan3Sender) SendTextMessage(message, title string) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("发送请求失败: %v", err)
 	}
 	defer resp.Body.Close()
@@ -110,5 +124,6 @@ func (s *ServerChan3Sender) SendTextMessage(message, title string) error {
 
 // 之前的模板、表单解析与手动转义工具不再需要，简化实现
 
-// 确保实现 IMessageSender 接口
+// 确保实现 IMessageSender 和 IContextMessageSender 接口
 var _ factory.IMessageSender = (*ServerChan3Sender)(nil)
+var _ factory.IContextMessageSender = (*ServerChan3Sender)(nil)

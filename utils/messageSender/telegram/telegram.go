@@ -1,11 +1,13 @@
 package telegram
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/utils/messageSender/factory"
@@ -35,6 +37,16 @@ func (t *TelegramSender) Destroy() error {
 }
 
 func (t *TelegramSender) SendTextMessage(message, title string) error {
+	return t.SendTextMessageContext(context.Background(), message, title)
+}
+
+func (t *TelegramSender) SendTextMessageContext(ctx context.Context, message, title string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fullMessage := message
 	if title != "" {
 		fullMessage = fmt.Sprintf("<b>%s</b>\n%s", title, message)
@@ -60,8 +72,16 @@ func (t *TelegramSender) SendTextMessage(message, title string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := client.PostForm(endpoint, data)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(data.Encode()))
 	if err != nil {
+		return fmt.Errorf("failed to create Telegram request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		var requestError *url.Error
 		if errors.As(err, &requestError) {
 			err = requestError.Err
@@ -102,5 +122,6 @@ func init() {
 	})
 }
 
-// 确保实现了 IMessageSender 接口
+// 确保实现了 IMessageSender 和 IContextMessageSender 接口
 var _ factory.IMessageSender = (*TelegramSender)(nil)
+var _ factory.IContextMessageSender = (*TelegramSender)(nil)

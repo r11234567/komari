@@ -8,8 +8,8 @@ import (
 )
 
 func LoadProvider(name string, addition string) error {
-	providerDeliveryMu.Lock()
-	defer providerDeliveryMu.Unlock()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	mu.Lock()
 	prev, err := loadProviderFromAdditionLocked(name, addition)
 	mu.Unlock()
@@ -22,8 +22,8 @@ func LoadProvider(name string, addition string) error {
 // UnloadProvider drops a channel that no alert is using, so a saved
 // connection is not initialized until a route selects it.
 func UnloadProvider(name string) {
-	providerDeliveryMu.Lock()
-	defer providerDeliveryMu.Unlock()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	mu.Lock()
 	holder := providers[name]
 	delete(providers, name)

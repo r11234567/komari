@@ -88,7 +88,7 @@ func (m *managedSender) destroySender() error {
 var (
 	providers                   = map[string]*managedSender{}
 	mu                          = sync.Mutex{}
-	providerDeliveryMu          = sync.RWMutex{}
+	lifecycleMu                 = sync.Mutex{}
 	once                        = sync.Once{}
 	shutdownMu                  sync.Mutex
 	shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
@@ -149,8 +149,8 @@ func Shutdown() error {
 		cancel()
 	}
 	flushDigestBatches()
-	providerDeliveryMu.Lock()
-	defer providerDeliveryMu.Unlock()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	mu.Lock()
 	retired := make([]*managedSender, 0, len(providers))
 	for name, holder := range providers {
@@ -433,8 +433,8 @@ func notificationDeliverySettings() (map[string]any, string, error) {
 // SyncProviders loads every channel selected by the route table and drops the rest.
 func SyncProviders() error {
 	resetShutdownContext()
-	providerDeliveryMu.Lock()
-	defer providerDeliveryMu.Unlock()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

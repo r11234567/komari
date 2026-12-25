@@ -239,14 +239,17 @@ func (q *Queue) Create(ctx context.Context, r Request) (*Job, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	var priorID string
 	var prior []byte
-	err = tx.QueryRowContext(ctx, "SELECT body FROM jobs WHERE owner=? AND dedupe=? AND status IN ('queued','running','paused','publishing','recovering','retry_wait','done') ORDER BY created DESC LIMIT 1", r.Owner, hex.EncodeToString(key[:])).Scan(&prior)
+	err = tx.QueryRowContext(ctx, "SELECT id, body FROM jobs WHERE owner=? AND dedupe=? AND status IN ('queued','running','paused','publishing','recovering','retry_wait','done') ORDER BY created DESC LIMIT 1", r.Owner, hex.EncodeToString(key[:])).Scan(&priorID, &prior)
 	if err == nil {
 		old, e := decodeJob(prior)
-		if e != nil {
-			return nil, e
-		}
-		if old.Status != "done" || time.Now().Before(old.ExpiresAt) {
+		if e != nil || !ValidID(old.ID) || old.ID != priorID {
+			logger.Warnf("historyexport", "isolating corrupt job record id=%s during dedupe: %v", priorID, e)
+			if isoErr := isolateCorruptRowExec(ctx, tx, priorID, r.Owner, "corrupt job record isolated during dedupe"); isoErr != nil {
+				return nil, isoErr
+			}
+		} else if old.Status != "done" || time.Now().Before(old.ExpiresAt) {
 			return old, nil
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -307,7 +310,8 @@ func (q *Queue) Get(ctx context.Context, owner, id string) (*Job, error) {
 	}
 	j, e := decodeJob(b)
 	if e != nil {
-		return nil, e
+		logger.Warnf("historyexport", "corrupt job record id=%s during get: %v", id, e)
+		return nil, ErrNotFound
 	}
 	q.decorate(j, control)
 	return j, nil
@@ -395,7 +399,14 @@ func (q *Queue) Control(ctx context.Context, owner, id, action string) error {
 	}
 	j, err := decodeJob(b)
 	if err != nil {
-		return err
+		logger.Warnf("historyexport", "isolating corrupt job record id=%s during control: %v", id, err)
+		if isoErr := isolateCorruptRowExec(ctx, tx, id, owner, "corrupt job record isolated during control"); isoErr != nil {
+			return isoErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		return errors.New("export record was corrupt and has been marked failed; create a new task")
 	}
 	if j.Status == "done" || j.Status == "expired" || j.Status == "publishing" {
 		return errors.New("export is already published")
@@ -491,16 +502,18 @@ func (q *Queue) FencePublication(ctx context.Context, j *Job) error {
 	return tx.Commit()
 }
 
-// isolateCorruptRow replaces an undecodable job body with a valid minimal
-// failed record (or deletes rows with invalid IDs so Prune/Path never panic).
-// Caller must hold q.guard.
-func (q *Queue) isolateCorruptRow(ctx context.Context, id, reason string) error {
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func isolateCorruptRowExec(ctx context.Context, exec sqlExecer, id, owner, reason string) error {
 	if !ValidID(id) {
-		_, err := q.db.ExecContext(ctx, "DELETE FROM jobs WHERE id=?", id)
+		_, err := exec.ExecContext(ctx, "DELETE FROM jobs WHERE id=?", id)
 		return err
 	}
 	now := time.Now().UTC()
 	body, err := encodeJob(&Job{
+		Request:      Request{Owner: owner},
 		ID:           id,
 		Status:       "failed",
 		Phase:        "failed",
@@ -513,8 +526,15 @@ func (q *Queue) isolateCorruptRow(ctx context.Context, id, reason string) error 
 	if err != nil {
 		return err
 	}
-	_, err = q.db.ExecContext(ctx, "UPDATE jobs SET status='failed', body=? WHERE id=?", body, id)
+	_, err = exec.ExecContext(ctx, "UPDATE jobs SET status='failed', control='', body=? WHERE id=?", body, id)
 	return err
+}
+
+// isolateCorruptRow replaces an undecodable job body with a valid minimal
+// failed record preserving owner and clearing control (or deletes rows with
+// invalid IDs so Prune/Path never panic). Caller must hold q.guard.
+func (q *Queue) isolateCorruptRow(ctx context.Context, id, owner, reason string) error {
+	return isolateCorruptRowExec(ctx, q.db, id, owner, reason)
 }
 
 // Next alternates accounts at each durable checkpoint. A crashed worker's
@@ -525,24 +545,27 @@ func (q *Queue) Next(ctx context.Context, lastOwner string) (*Job, error) {
 		return nil, err
 	}
 	defer release()
-	for range 16 {
-		rows, err := q.db.QueryContext(ctx, "SELECT id,body,control FROM jobs WHERE status IN ('queued','running','paused','publishing','recovering','retry_wait') AND control<>'pause' ORDER BY CASE WHEN control='cancel' THEN 0 ELSE 1 END,CASE WHEN owner=? THEN 1 ELSE 0 END,created LIMIT 8", lastOwner)
+	for range 128 {
+		rows, err := q.db.QueryContext(ctx, "SELECT id,owner,body,control FROM jobs WHERE status IN ('queued','running','paused','publishing','recovering','retry_wait') AND control<>'pause' ORDER BY CASE WHEN control='cancel' THEN 0 ELSE 1 END,CASE WHEN owner=? THEN 1 ELSE 0 END,created LIMIT 8", lastOwner)
 		if err != nil {
 			return nil, err
 		}
 		var corruptID string
+		var corruptOwner string
 		var corruptErr error
 		var selected *Job
 		for rows.Next() {
 			var id string
+			var owner string
 			var b []byte
 			var control string
-			if err = rows.Scan(&id, &b, &control); err != nil {
+			if err = rows.Scan(&id, &owner, &b, &control); err != nil {
 				break
 			}
 			j, e := decodeJob(b)
 			if e != nil || !ValidID(j.ID) || j.ID != id {
 				corruptID = id
+				corruptOwner = owner
 				corruptErr = e
 				break
 			}
@@ -561,7 +584,7 @@ func (q *Queue) Next(ctx context.Context, lastOwner string) (*Job, error) {
 		}
 		if corruptID != "" {
 			logger.Warnf("historyexport", "isolating corrupt job record id=%s during dequeue: %v", corruptID, corruptErr)
-			if isoErr := q.isolateCorruptRow(ctx, corruptID, "corrupt job record isolated during dequeue"); isoErr != nil {
+			if isoErr := q.isolateCorruptRow(ctx, corruptID, corruptOwner, "corrupt job record isolated during dequeue"); isoErr != nil {
 				return nil, isoErr
 			}
 			continue
@@ -571,33 +594,42 @@ func (q *Queue) Next(ctx context.Context, lastOwner string) (*Job, error) {
 	return nil, errors.New("too many corrupt job records encountered while dequeuing")
 }
 
-// Called only after the exclusive process lock is acquired. At most eight
-// active tasks exist, and only interrupted work needs checkpoint validation.
+// Called only after the exclusive process lock is acquired. Scans all active
+// statuses (including paused/control='pause') so corrupt rows cannot escape
+// isolation and permanently consume queue slots.
 func (q *Queue) Recover(ctx context.Context) error {
 	release, err := q.guard(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
-	rows, err := q.db.QueryContext(ctx, "SELECT id, body FROM jobs WHERE status IN ('running','publishing','recovering') LIMIT 8")
+	rows, err := q.db.QueryContext(ctx, "SELECT id, owner, status, body FROM jobs WHERE status IN ('queued','running','paused','publishing','recovering','retry_wait')")
 	if err != nil {
 		return err
 	}
+	type corruptRow struct {
+		id    string
+		owner string
+	}
 	var jobs []*Job
-	var corruptIDs []string
+	var corruptRows []corruptRow
 	for rows.Next() {
 		var id string
+		var owner string
+		var status string
 		var b []byte
-		if err = rows.Scan(&id, &b); err != nil {
+		if err = rows.Scan(&id, &owner, &status, &b); err != nil {
 			break
 		}
 		j, decodeErr := decodeJob(b)
 		if decodeErr != nil || !ValidID(j.ID) || j.ID != id {
 			logger.Warnf("historyexport", "isolating corrupt job record id=%s during recovery: %v", id, decodeErr)
-			corruptIDs = append(corruptIDs, id)
+			corruptRows = append(corruptRows, corruptRow{id: id, owner: owner})
 			continue
 		}
-		jobs = append(jobs, j)
+		if status == "running" || status == "publishing" || status == "recovering" {
+			jobs = append(jobs, j)
+		}
 	}
 	if err == nil {
 		err = rows.Err()
@@ -606,8 +638,8 @@ func (q *Queue) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range corruptIDs {
-		if isoErr := q.isolateCorruptRow(ctx, id, "corrupt job record isolated during recovery"); isoErr != nil {
+	for _, c := range corruptRows {
+		if isoErr := q.isolateCorruptRow(ctx, c.id, c.owner, "corrupt job record isolated during recovery"); isoErr != nil {
 			return isoErr
 		}
 	}

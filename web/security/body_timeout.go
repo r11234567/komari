@@ -20,6 +20,7 @@ func isLongLivedOrLargeUploadPath(path string) bool {
 		strings.HasPrefix(path, "/api/admin/plugin/market/install") ||
 		strings.HasPrefix(path, "/api/admin/update/mmdb") ||
 		strings.HasPrefix(path, "/api/admin/update/favicon") ||
+		strings.HasPrefix(path, "/api/admin/return-route/rules/update") ||
 		strings.HasPrefix(path, "/api/admin/history-exports/") ||
 		strings.HasPrefix(path, "/api/admin/debug/pprof/") ||
 		strings.HasPrefix(path, "/api/install/restore") ||
