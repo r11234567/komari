@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -448,5 +449,80 @@ func TestFullBackupIncludesPluginsAndRestoresPasskeyCredentials(t *testing.T) {
 	}
 	if snapshot.Running {
 		t.Fatal("passkeycredential.Read must not report retired legacy plugin as running")
+	}
+}
+
+func TestBackupMainSQLiteDoesNotBlockPrimaryConnectionPool(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "komari.db")
+	dstPath := filepath.Join(dir, "backup.db")
+
+	primary, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(srcPath)+"?_busy_timeout=5000&_txlock=immediate&_journal_mode=WAL&_synchronous=NORMAL")
+	if err != nil {
+		t.Fatalf("open primary sqlite: %v", err)
+	}
+	defer primary.Close()
+	primary.SetMaxOpenConns(1)
+	primary.SetMaxIdleConns(1)
+
+	if _, err := primary.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'committed');`); err != nil {
+		t.Fatalf("seed primary sqlite: %v", err)
+	}
+
+	// Simulate an active transaction occupying the single primary pool connection.
+	tx, err := primary.Begin()
+	if err != nil {
+		t.Fatalf("begin primary tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("query in primary tx failed: count=%d err=%v", count, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := backupSQLiteFromPath(ctx, srcPath, dstPath); err != nil {
+		t.Fatalf("backupSQLiteFromPath blocked or failed while primary pool occupied: %v", err)
+	}
+
+	// Verify the snapshot contains the committed row.
+	snap, err := sql.Open("sqlite3", dstPath)
+	if err != nil {
+		t.Fatalf("open snapshot: %v", err)
+	}
+	defer snap.Close()
+	var name string
+	if err := snap.QueryRow(`SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("read snapshot row: %v", err)
+	}
+	if name != "committed" {
+		t.Fatalf("snapshot row = %q, want %q", name, "committed")
+	}
+}
+
+func TestBackupMainSQLiteHonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "komari.db")
+	dstPath := filepath.Join(dir, "canceled.db")
+
+	primary, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(srcPath)+"?_journal_mode=WAL")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := primary.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'row');`); err != nil {
+		primary.Close()
+		t.Fatalf("seed sqlite: %v", err)
+	}
+	_ = primary.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = backupSQLiteFromPath(ctx, srcPath, dstPath)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, statErr := os.Lstat(dstPath); !os.IsNotExist(statErr) {
+		t.Fatalf("partial backup file left behind after cancel: %v", statErr)
 	}
 }
