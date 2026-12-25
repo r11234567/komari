@@ -133,7 +133,7 @@ func (l Layout) Resolve(path string) string {
 	}
 	first, _, _ := strings.Cut(rel, string(filepath.Separator))
 	switch first {
-	case Generations, Manifest, "security-epoch.json", "backup.zip", ".restore-inbox", ".restore-rejected", ".restore-lock", ".uploading", ".pre-restore-backups":
+	case Generations, Manifest, "security-epoch.json", "backup.zip", ".restore-inbox", ".restore-rejected", ".restore-lock", ".uploading", ".pre-restore-backups", ".upgrade-backups":
 		if !l.Custom {
 			return path
 		}

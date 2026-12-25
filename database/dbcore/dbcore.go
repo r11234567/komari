@@ -119,7 +119,7 @@ func backupOnVersionUpgrade() {
 
 	backupDir := "./backup"
 	if datadir.IsCustomPinned() {
-		backupDir = filepath.Join(datadir.ActiveRoot(), ".upgrade-backups")
+		backupDir = filepath.Join(datadir.ActiveRoot(), upgradeBackupsDirName)
 	}
 	bakPath, zipErr := rotateUpgradeBackup(datadir.Resolve(datadir.Root), backupDir, time.Now())
 	if zipErr != nil {

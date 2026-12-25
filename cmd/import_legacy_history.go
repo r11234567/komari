@@ -57,11 +57,7 @@ var ImportLegacyHistoryCmd = &cobra.Command{
 		if pending {
 			return fmt.Errorf("complete the queued restore before importing legacy history")
 		}
-		layout, err := datadir.Open(dataRoot)
-		if err != nil {
-			return err
-		}
-		targetPath, err := filepath.Abs(layout.Resolve(flagsDatabaseFile()))
+		targetPath, err := resolveLegacyImportTargetPath(dataRoot, flagsDatabaseFile())
 		if err != nil {
 			return fmt.Errorf("resolve target database: %w", err)
 		}
@@ -133,6 +129,15 @@ func init() {
 	ImportLegacyHistoryCmd.Flags().BoolVar(&legacyImportConfirmOffline, "confirm-offline", false, "confirm that the Komari service is stopped")
 	_ = ImportLegacyHistoryCmd.MarkFlagRequired("source")
 	RootCmd.AddCommand(ImportLegacyHistoryCmd)
+}
+
+func resolveLegacyImportTargetPath(dataRoot, dbFile string) (string, error) {
+	layout, err := datadir.Open(dataRoot)
+	if err != nil {
+		return "", err
+	}
+	layout.Custom = filepath.Clean(dataRoot) != filepath.Clean(datadir.Root)
+	return filepath.Abs(layout.Resolve(dbFile))
 }
 
 func flagsDatabaseFile() string {

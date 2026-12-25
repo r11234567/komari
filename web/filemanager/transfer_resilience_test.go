@@ -2,15 +2,19 @@ package filemanager
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/internal/datadir"
 	"github.com/komari-monitor/komari/web/workspace"
 	filev1 "github.com/r11234567/komari-proto/gen/go/komari/file/v1"
 )
@@ -165,5 +169,102 @@ func TestUploadRemoteChunkStreamConcurrentChunksAndMergeConflict(t *testing.T) {
 	session.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("activeChunks leaked: got %d, want 0", remaining)
+	}
+}
+
+func TestUploadSessionDirectoryFollowsCustomDataRootAndReadOnlyCWD(t *testing.T) {
+	origDBType, origDBFile, origDataDir := flags.DatabaseType, flags.DatabaseFile, flags.DataDir
+	origPinned := datadir.SwapPinned(nil)
+	t.Cleanup(func() {
+		flags.DatabaseType, flags.DatabaseFile, flags.DataDir = origDBType, origDBFile, origDataDir
+		datadir.SwapPinned(origPinned)
+	})
+
+	customDir := filepath.Join(t.TempDir(), "custom-data")
+	flags.DatabaseType = flags.DatabaseTypeSQLite
+	flags.DataDir = ""
+	flags.DatabaseFile = filepath.Join(customDir, "komari.db")
+
+	readonlyCwd := t.TempDir()
+	if err := os.Chmod(readonlyCwd, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(readonlyCwd, 0o755) })
+	t.Chdir(readonlyCwd)
+
+	layout, err := datadir.Open(flags.EffectiveDataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout.Custom = true
+	datadir.Pin(layout)
+
+	wantDir := filepath.Join(customDir, ".uploading")
+	gotDir, err := uploadSessionDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(gotDir) != filepath.Clean(wantDir) {
+		t.Fatalf("uploadSessionDirectory() = %q, want %q", gotDir, wantDir)
+	}
+	if err := os.MkdirAll(gotDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	id := "dm01-followup-session"
+	expired := &uploadSession{
+		ID:          id,
+		WorkspaceID: "ws-owner",
+		UUID:        "client-x",
+		Path:        "/tmp/x.bin",
+		Size:        1024,
+		ChunkSize:   MinTransferChunkSize,
+		ExpiresAt:   time.Now().Add(-time.Minute),
+	}
+	t.Cleanup(func() {
+		uploadMu.Lock()
+		if s := uploadSessions[id]; s != nil {
+			delete(uploadSessions, id)
+			releaseUploadSlotLocked(s)
+		}
+		uploadMu.Unlock()
+		removeUploadSessionState(id)
+	})
+	if err := saveUploadSession(expired); err != nil {
+		t.Fatalf("saveUploadSession under read-only CWD failed: %v", err)
+	}
+	loaded, err := loadUploadSession(id)
+	if err != nil || loaded.ID != id {
+		t.Fatalf("loadUploadSession failed: loaded=%+v err=%v", loaded, err)
+	}
+	if _, err := os.Stat(filepath.Join(readonlyCwd, "data")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected data dir leaked into readonlyCwd: err=%v", err)
+	}
+	uploadMu.Lock()
+	uploadSessions[id] = expired
+	uploadMu.Unlock()
+	SweepExpiredUploads(context.Background(), time.Now(), "")
+	uploadMu.Lock()
+	_, stillInMem := uploadSessions[id]
+	uploadMu.Unlock()
+	if stillInMem {
+		t.Fatal("SweepExpiredUploads did not detach expired in-memory session")
+	}
+	if _, err := os.Stat(filepath.Join(readonlyCwd, "data")); !os.IsNotExist(err) {
+		t.Fatalf("SweepExpiredUploads leaked data dir into readonlyCwd: err=%v", err)
+	}
+	removeUploadSessionState(id)
+	if _, err := os.Stat(filepath.Join(wantDir, ".komari-upload-"+id+".json")); !os.IsNotExist(err) {
+		t.Fatalf("removeUploadSessionState did not remove session in custom dir: err=%v", err)
+	}
+
+	// Unpinned fallback when only flags.DatabaseFile is configured.
+	datadir.SwapPinned(nil)
+	gotUnpinned, err := uploadSessionDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(gotUnpinned) != filepath.Clean(wantDir) {
+		t.Fatalf("unpinned uploadSessionDirectory() = %q, want %q", gotUnpinned, wantDir)
 	}
 }

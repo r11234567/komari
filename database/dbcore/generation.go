@@ -19,6 +19,7 @@ const (
 	currentManifestFileName = "current.json"
 	backupArchiveFileName   = "backup.zip"
 	fallbackPreRestoreDir   = ".pre-restore-backups"
+	upgradeBackupsDirName   = ".upgrade-backups"
 
 	generationStatePendingPark    = "pending_park"
 	generationStatePendingPublish = "pending_publish"
@@ -49,7 +50,8 @@ func isReservedDataControlEntry(name string) bool {
 		securityEpochFileName,
 		backupArchiveFileName,
 		".uploading",
-		fallbackPreRestoreDir:
+		fallbackPreRestoreDir,
+		upgradeBackupsDirName:
 		return true
 	}
 	return strings.HasPrefix(name, ".backup-upload-") ||
@@ -69,7 +71,7 @@ func mergeReservedDataExcludes(dataDir string, exclude map[string]struct{}) map[
 		securityEpochFileName,
 		backupArchiveFileName,
 		".uploading",
-		fallbackPreRestoreDir, ".restore-inbox", ".restore-rejected", ".restore-lock",
+		fallbackPreRestoreDir, upgradeBackupsDirName, ".restore-inbox", ".restore-rejected", ".restore-lock",
 	} {
 		merged[filepath.Join(dataDir, fixed)] = struct{}{}
 	}

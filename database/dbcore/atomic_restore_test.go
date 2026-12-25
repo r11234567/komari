@@ -1,6 +1,7 @@
 package dbcore
 
 import (
+	"archive/zip"
 	"context"
 	"database/sql"
 	"errors"
@@ -401,4 +402,32 @@ func TestInitializeDataLayoutCustomDatabaseInReadOnlyCWD(t *testing.T) {
 	require.Equal(t, filepath.Join(customDir, ".uploading"), datadir.Resolve("./data/.uploading"))
 	require.Equal(t, filepath.Join(customDir, "theme"), datadir.Resolve("./data/theme"))
 	require.Equal(t, filepath.Join(customDir, "traffic-evidence", "store.db"), datadir.Resolve("./data/traffic-evidence/store.db"))
+}
+
+func TestUpgradeBackupsExcludedFromReservedControlEntriesAndBackups(t *testing.T) {
+	require.True(t, isReservedDataControlEntry(upgradeBackupsDirName))
+
+	dataDir := t.TempDir()
+	upgradeDir := filepath.Join(dataDir, upgradeBackupsDirName)
+	require.NoError(t, os.MkdirAll(upgradeDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(upgradeDir, "old-upgrade.zip"), []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "komari.db"), []byte("db"), 0o600))
+
+	excludes := mergeReservedDataExcludes(dataDir, nil)
+	_, ok := excludes[upgradeDir]
+	require.True(t, ok, "mergeReservedDataExcludes must exclude %s", upgradeBackupsDirName)
+
+	dstZip := filepath.Join(t.TempDir(), "full.zip")
+	require.NoError(t, backupDataDirectory(dataDir, dstZip, nil, false))
+
+	zr, err := zip.OpenReader(dstZip)
+	require.NoError(t, err)
+	defer zr.Close()
+
+	var names []string
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+		require.False(t, strings.HasPrefix(f.Name, upgradeBackupsDirName), "backup unexpectedly included %q", f.Name)
+	}
+	require.Contains(t, names, "komari.db")
 }
