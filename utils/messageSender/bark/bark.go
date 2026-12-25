@@ -2,6 +2,7 @@ package bark
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -40,6 +41,16 @@ func (b *BarkSender) Destroy() error {
 }
 
 func (b *BarkSender) SendTextMessage(message, title string) error {
+	return b.SendTextMessageContext(context.Background(), message, title)
+}
+
+func (b *BarkSender) SendTextMessageContext(ctx context.Context, message, title string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.Addition.DeviceKey == "" {
 		return fmt.Errorf("device key is required")
 	}
@@ -89,8 +100,16 @@ func (b *BarkSender) SendTextMessage(message, title string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := client.Post(requestURL, "application/json", bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewBuffer(jsonData))
 	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("failed to send request: %v", err)
 	}
 	defer resp.Body.Close()
@@ -124,5 +143,6 @@ func (b *BarkSender) SendTextMessage(message, title string) error {
 	return nil
 }
 
-// 确保实现了 IMessageSender 接口
+// 确保实现了 IMessageSender 和 IContextMessageSender 接口
 var _ factory.IMessageSender = (*BarkSender)(nil)
+var _ factory.IContextMessageSender = (*BarkSender)(nil)
