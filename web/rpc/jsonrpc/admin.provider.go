@@ -15,6 +15,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	msfactory "github.com/komari-monitor/komari/utils/messageSender/factory"
 	"github.com/komari-monitor/komari/web/oauth"
@@ -251,8 +252,13 @@ func adminSetOidc(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 		return nil, rpc.MakeError(rpc.NotFound, "Provider not found: "+oidcConfig.Name, nil)
 	}
 	secretFields := getOidcSecretFields(oidcConfig.Name)
-	if existing, err := database.GetOidcConfigByName(oidcConfig.Name); err == nil && existing != nil {
+	var existing *models.OidcProvider
+	if prev, err := database.GetOidcConfigByName(oidcConfig.Name); err == nil && prev != nil {
+		existing = prev
 		oidcConfig.Addition = restoreAdditionSecrets(oidcConfig.Addition, existing.Addition, secretFields)
+	}
+	if err := oauth.ValidateProviderConfig(oidcConfig.Name, oidcConfig.Addition); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid OIDC provider configuration: "+err.Error(), nil)
 	}
 	if err := database.SaveOidcConfig(&oidcConfig); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to save OIDC provider configuration: "+err.Error(), nil)
@@ -260,6 +266,11 @@ func adminSetOidc(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 	provider, _ := config.GetAs[string](config.OAuthProviderKey, "github")
 	if provider == oidcConfig.Name { // 正在使用，重载
 		if err := oauth.LoadProvider(oidcConfig.Name, oidcConfig.Addition); err != nil {
+			if existing != nil {
+				if rollbackErr := database.SaveOidcConfig(existing); rollbackErr != nil {
+					logger.Errorf("oauth", "Failed to roll back OIDC provider %s config after load failure: %v", oidcConfig.Name, rollbackErr)
+				}
+			}
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to load OIDC provider: "+err.Error(), nil)
 		}
 	}

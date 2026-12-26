@@ -102,8 +102,8 @@ func (s *fileStore) takeAssignment(agentID, assignmentID string) *filev1.FileAss
 	if !ok || pending.agentID != agentID {
 		return nil
 	}
+	delete(s.assignments, assignmentID)
 	if time.Now().After(pending.expiresAt) {
-		delete(s.assignments, assignmentID)
 		return nil
 	}
 	return pending.assignment
@@ -368,6 +368,8 @@ func (s *fileService) LeaseFileOperations(ctx context.Context, req *connect.Requ
 		case assignment := <-channel:
 			if !filemanager.IsUploadCleanup(agentID, assignment) {
 				if _, err := workspace.Default.ByID(assignment.WorkspaceId, agentID, assignment.SystemUser); err != nil {
+					s.store.finishAssignment(assignment.GetAssignmentId())
+					filemanager.Resolve(agentID, &filev1.AgentFileEvent{RequestId: assignment.GetRequestId(), Error: workspace.ErrLocked.Error()})
 					continue
 				}
 			}
@@ -380,11 +382,14 @@ func (s *fileService) LeaseFileOperations(ctx context.Context, req *connect.Requ
 				}
 				assignment = legacy
 			}
+			assignmentID := assignment.GetAssignmentId()
 			assignment, err := signedFileAssignment(agentID, "lease", assignment)
 			if err != nil {
+				s.store.finishAssignment(assignmentID)
 				return connectError(connect.CodeInternal, err)
 			}
 			if err := stream.Send(&filev1.LeaseFileOperationsResponse{Assignment: assignment}); err != nil {
+				s.store.finishAssignment(assignmentID)
 				return err
 			}
 		}

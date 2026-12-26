@@ -336,6 +336,9 @@ func TestCancelUploadReleasesSlot(t *testing.T) {
 
 	c.Request = c.Request.WithContext(testWorkspaceContext(t, "client-cancel"))
 	session.WorkspaceID = workspace.FromContext(c.Request.Context()).ID
+	withDispatcher(t, func(agent string, assignment *filev1.FileAssignment) bool {
+		return Resolve(agent, &filev1.AgentFileEvent{RequestId: assignment.GetRequestId(), Success: true})
+	})
 	cancelUpload(c, "client-cancel")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("cancelUpload status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
@@ -433,5 +436,58 @@ func TestExpiredUploadWithoutOriginalSystemUserIsPreserved(t *testing.T) {
 	SweepExpiredUploads(context.Background(), time.Now(), "")
 	if _, err := loadUploadSession(record.ID); err != nil {
 		t.Fatalf("uncleaned legacy record was lost: %v", err)
+	}
+}
+
+func TestUploadInitMinChunkSizeContentLengthOrderAndCancelError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	resetUploadSessionsForTest()
+	t.Cleanup(resetUploadSessionsForTest)
+	gin.SetMode(gin.TestMode)
+
+	// M-116: chunk_size < MinTransferChunkSize (e.g. 1) must be rejected with 400.
+	ctx := testWorkspaceContext(t, "agent-1")
+	initRec := httptest.NewRecorder()
+	initCtx, _ := gin.CreateTestContext(initRec)
+	initCtx.Request = httptest.NewRequest(http.MethodPost, "/api/admin/client/agent-1/file/upload?operation=init", strings.NewReader(`{"path":"/tmp/big","size":1024,"chunk_size":1}`)).WithContext(ctx)
+	initCtx.Request.Header.Set("Content-Type", "application/json")
+	initRemoteUpload(initCtx, "agent-1")
+	if initRec.Code != http.StatusBadRequest {
+		t.Fatalf("init chunk_size=1 status = %d, want 400 (%s)", initRec.Code, initRec.Body.String())
+	}
+
+	// M-117a: mismatched Content-Length must reject before extending ExpiresAt.
+	session, _, err := acquireUploadSession("", "agent-1", "/tmp/big", MinTransferChunkSize*2, 0, workspace.FromContext(ctx).ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { finishUploadSession(session) })
+	origExpiry := time.Now().Add(time.Minute)
+	session.ChunkSize = MinTransferChunkSize
+	session.ExpiresAt = origExpiry
+	if err := saveUploadSession(session); err != nil {
+		t.Fatal(err)
+	}
+	badRec := httptest.NewRecorder()
+	badCtx, _ := gin.CreateTestContext(badRec)
+	badCtx.Request = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/upload?operation=chunk&upload_id=%s&chunk_index=0", session.ID), strings.NewReader("short")).WithContext(ctx)
+	uploadRemoteChunkStream(badCtx, "agent-1")
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("bad Content-Length status = %d, want 400 (%s)", badRec.Code, badRec.Body.String())
+	}
+	if !session.ExpiresAt.Equal(origExpiry) {
+		t.Fatalf("ExpiresAt changed on rejected chunk: got %v, want %v", session.ExpiresAt, origExpiry)
+	}
+
+	// M-117b: failed remote upload_cancel must return error status (not 200 cancelled:true).
+	withDispatcher(t, func(agent string, assignment *filev1.FileAssignment) bool {
+		return Resolve(agent, &filev1.AgentFileEvent{RequestId: assignment.GetRequestId(), Error: "agent offline"})
+	})
+	cancelRec := httptest.NewRecorder()
+	cancelCtx, _ := gin.CreateTestContext(cancelRec)
+	cancelCtx.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/upload?operation=cancel&upload_id=%s", session.ID), nil).WithContext(ctx)
+	cancelUpload(cancelCtx, "agent-1")
+	if cancelRec.Code == http.StatusOK {
+		t.Fatalf("failed upload_cancel returned 200 OK: %s", cancelRec.Body.String())
 	}
 }

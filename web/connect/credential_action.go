@@ -17,8 +17,12 @@ import (
 // Consumers choose the action and authoritative target from their parsed RPC,
 // never from a caller-supplied resource string. Retain direct TOTP compatibility.
 func verifyConnectCredential(ctx context.Context, proof *commonv1.TwoFactorProof, action string, targets ...string) error {
+	return verifyConnectCredentialForPurpose(ctx, proof, credential.SensitiveOperation, credentialaction.ScopedResource(action, targets...), credentialaction.IsStrictFreshAction(action))
+}
+
+func verifyConnectCredentialForPurpose(ctx context.Context, proof *commonv1.TwoFactorProof, purpose credential.Purpose, resource string, strictFresh bool) error {
 	if token := proof.GetAuthorizationToken(); token != "" {
-		_, err := credentialgateway.Default.Consume(ctx, token, credential.SensitiveOperation, credentialaction.ScopedResource(action, targets...))
+		_, err := credentialgateway.Default.Consume(ctx, token, purpose, resource)
 		if err != nil {
 			return credentialConnectError(err)
 		}
@@ -26,7 +30,7 @@ func verifyConnectCredential(ctx context.Context, proof *commonv1.TwoFactorProof
 	}
 	if strings.TrimSpace(proof.GetCode()) == "" {
 		if _, ok := credentialaction.SudoActive(ctx); ok {
-			if !credentialaction.IsStrictFreshAction(action) {
+			if !strictFresh {
 				return nil
 			}
 			return connect.NewError(connect.CodeUnauthenticated, errors.New("fresh step-up verification is required for this action"))

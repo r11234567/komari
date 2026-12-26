@@ -150,7 +150,11 @@ func TestPluginJobsRequireSelectionLocalGrantAndActiveRuntime(t *testing.T) {
 	require.Same(t, queuedJob, dispatched)
 	require.Equal(t, job.Lease.StreamChallenge, dispatched.Lease.StreamChallenge)
 	require.True(t, PluginJobs.ConfirmDispatch(allowed, dispatched))
-	require.Error(t, PluginJobs.Report(report))
+	// M-35: identical retry of the just-advanced job remains idempotent; tampered replay is rejected.
+	require.NoError(t, PluginJobs.Report(report))
+	tampered := proto.CloneOf(report)
+	tampered.GetCpuStealSample().TotalTicks = 99
+	require.Error(t, PluginJobs.Report(tampered))
 
 	PluginJobs.Detach(allowed)
 	reconnecting, err := PluginJobs.submit(inst.ctx, staged.Short, staged.Digest, inst.generation, task, []byte("{}"), []string{"selected"}, nil)
@@ -621,4 +625,69 @@ func TestPluginJobDiagnosticsValidationAndProjection(t *testing.T) {
 		},
 	})
 	require.Error(t, err)
+}
+
+func TestPluginJobReportIdempotentAfterAdvanceAndAcceptsCancelledOutcome(t *testing.T) {
+	queue := newPluginJobQueue()
+	challenge := append(make([]byte, 31), 0x42)
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	agent, err := queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-idem",
+		StreamChallenge: challenge,
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Grants: []*pluginjobv1.PluginGrant{{
+			PluginId: "demo", PackageSha256: strings.Repeat("c", 64), Task: task.ID, GrantId: strings.Repeat("d", 32),
+		}},
+	})
+	require.NoError(t, err)
+
+	// M-35: identical report retried after Advance clears agent.active must succeed idempotently.
+	job := &PluginJob{
+		Done: make(chan struct{}),
+		Lease: &pluginjobv1.PluginLease{
+			AgentId: "node-idem", JobId: "job-1", LeaseId: "lease-1", StreamChallenge: challenge,
+			Grant: &pluginjobv1.PluginGrant{PluginId: "demo", PackageSha256: strings.Repeat("c", 64), Task: task.ID},
+		},
+		task: task,
+	}
+	job.Ctx, job.cancel = context.WithCancel(context.Background())
+	report := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: "node-idem", StreamChallenge: challenge, JobId: "job-1", LeaseId: "lease-1",
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED,
+	}
+	queue.mu.Lock()
+	agent.active = job
+	queue.finishLocked(job, proto.CloneOf(report))
+	queue.mu.Unlock()
+	require.True(t, queue.Advance(agent, job))
+	require.NoError(t, queue.Report(report))
+
+	tampered := proto.CloneOf(report)
+	tampered.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED
+	require.ErrorContains(t, queue.Report(tampered), "already final")
+
+	// M-36: cancelled job accepts JOB_OUTCOME_CANCELLED even after job.Ctx is canceled.
+	job2 := &PluginJob{
+		Done: make(chan struct{}),
+		Lease: &pluginjobv1.PluginLease{
+			AgentId: "node-idem", JobId: "job-2", LeaseId: "lease-2", StreamChallenge: challenge,
+			Grant: &pluginjobv1.PluginGrant{PluginId: "demo", PackageSha256: strings.Repeat("c", 64), Task: task.ID},
+		},
+		task: task,
+	}
+	job2.Ctx, job2.cancel = context.WithCancel(context.Background())
+	job2.cancel()
+	queue.mu.Lock()
+	agent.active = job2
+	queue.mu.Unlock()
+	cancelReport := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: "node-idem", StreamChallenge: challenge, JobId: "job-2", LeaseId: "lease-2",
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED,
+	}
+	require.NoError(t, queue.Report(cancelReport))
+	select {
+	case <-job2.Done:
+	default:
+		t.Fatal("expected job2.Done to be closed after cancelled report")
+	}
 }

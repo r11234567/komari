@@ -1,6 +1,7 @@
 package rescueapp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -347,6 +348,14 @@ func Create(agentID string, action rescuev1.RescueAction, arguments []string, ti
 	if row.ID == "" {
 		return nil, errors.New("failed to create rescue session ID")
 	}
+	if action == rescuev1.RescueAction_RESCUE_ACTION_ROLLBACK_ONLINE_CONFIG {
+		if _, err := requireReadyHelper(dbcore.GetDBInstance(), agentID); err != nil {
+			return nil, err
+		}
+		if _, err := deploymentapp.RollbackOnlineConfig(agentID); err != nil {
+			return nil, fmt.Errorf("rollback online configuration: %w", err)
+		}
+	}
 	if err := dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
 		if window == nil {
 			if _, err := requireReadyHelper(tx, agentID); err != nil {
@@ -363,12 +372,6 @@ func Create(agentID string, action rescuev1.RescueAction, arguments []string, ti
 		return tx.Create(&row).Error
 	}); err != nil {
 		return nil, err
-	}
-	if action == rescuev1.RescueAction_RESCUE_ACTION_ROLLBACK_ONLINE_CONFIG {
-		if _, err := deploymentapp.RollbackOnlineConfig(agentID); err != nil {
-			_ = dbcore.GetDBInstance().Delete(&row).Error
-			return nil, fmt.Errorf("rollback online configuration: %w", err)
-		}
 	}
 	signalKey("lease:" + agentID)
 	return sessionToProto(row), nil
@@ -517,6 +520,9 @@ func Cancel(sessionID, reason string) (*rescuev1.RescueSession, error) {
 }
 
 func NextAssignment(agentID, helperInstanceID, afterAssignmentID string) (*rescuev1.RescueAssignment, error) {
+	if _, err := ReapOverdueSessionsForAgent(agentID); err != nil {
+		return nil, err
+	}
 	if afterAssignmentID != "" {
 		var previous models.RescueSession
 		err := dbcore.GetDBInstance().Select("id", "state", "started_at", "timeout_seconds").
@@ -641,6 +647,92 @@ func EventsAfter(sessionID string, sequence uint64) ([]*rescuev1.RescueEvent, er
 	return result, nil
 }
 
+func overdueDeadline(session models.RescueSession) time.Time {
+	if session.StartedAt != nil {
+		timeout := time.Duration(session.TimeoutSeconds) * time.Second
+		if timeout < defaultTimeout {
+			timeout = defaultTimeout
+		}
+		return session.StartedAt.Add(timeout)
+	}
+	switch rescuev1.RescueAction(session.Action) {
+	case grantSSHAction:
+		return session.CreatedAt.Add(defaultTimeout)
+	case revokeSSHAction:
+		return session.CreatedAt.Add(sshWindowLifetime)
+	default:
+		return session.CreatedAt.Add(helperStatusLifetime)
+	}
+}
+
+func reapOverdueQuery(query *gorm.DB) (int, error) {
+	var sessions []models.RescueSession
+	terminalStates := []int32{
+		int32(commonv1.OperationState_OPERATION_STATE_SUCCEEDED),
+		int32(commonv1.OperationState_OPERATION_STATE_FAILED),
+		int32(commonv1.OperationState_OPERATION_STATE_CANCELLED),
+		int32(commonv1.OperationState_OPERATION_STATE_DEADLINE_EXCEEDED),
+	}
+	if err := query.Select("id", "state", "action", "created_at", "started_at", "timeout_seconds").
+		Where("state NOT IN ?", terminalStates).
+		Find(&sessions).Error; err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	reaped := 0
+	for _, session := range sessions {
+		deadline := overdueDeadline(session)
+		if deadline.IsZero() || now.Before(deadline) {
+			continue
+		}
+		if _, expired, err := ExpireIfOverdue(session.ID); err == nil && expired {
+			reaped++
+		}
+	}
+	return reaped, nil
+}
+
+func ReapOverdueSessions() (int, error) {
+	return reapOverdueQuery(dbcore.GetDBInstance())
+}
+
+func ReapOverdueSessionsForAgent(agentID string) (int, error) {
+	return reapOverdueQuery(dbcore.GetDBInstance().Where("client = ?", agentID))
+}
+
+var rescueReapInterval = 30 * time.Second
+
+// StartReaper reconciles overdue rescue sessions immediately (covering crashes
+// and restarts) and periodically thereafter until ctx is cancelled or stop runs.
+func StartReaper(ctx context.Context) func() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	_, _ = ReapOverdueSessions()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(rescueReapInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = ReapOverdueSessions()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
 func ExpireIfOverdue(sessionID string) (*rescuev1.RescueSession, bool, error) {
 	var expired bool
 	err := dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
@@ -653,14 +745,7 @@ func ExpireIfOverdue(sessionID string) (*rescuev1.RescueSession, bool, error) {
 			return nil
 		}
 		now := time.Now().UTC()
-		var deadline time.Time
-		if session.StartedAt != nil {
-			deadline = session.StartedAt.Add(time.Duration(session.TimeoutSeconds) * time.Second)
-		} else if rescuev1.RescueAction(session.Action) == grantSSHAction {
-			deadline = session.CreatedAt.Add(defaultTimeout)
-		} else if rescuev1.RescueAction(session.Action) == revokeSSHAction {
-			deadline = session.CreatedAt.Add(sshWindowLifetime)
-		}
+		deadline := overdueDeadline(session)
 		if deadline.IsZero() || now.Before(deadline) {
 			return nil
 		}
@@ -751,7 +836,33 @@ func ReportEvent(agentID, helperInstanceID string, event *rescuev1.RescueEvent) 
 			return errors.New("rescue event sequence has a gap")
 		}
 		if uint64(len(event.Output))+session.OutputBytes > session.MaxOutputBytes {
-			return errors.New("rescue output limit exceeded")
+			if !terminal(event.State) {
+				return errors.New("rescue output limit exceeded")
+			}
+			var remaining uint64
+			if session.OutputBytes < session.MaxOutputBytes {
+				remaining = session.MaxOutputBytes - session.OutputBytes
+			}
+			if remaining == 0 {
+				row.Output = nil
+			} else if uint64(len(row.Output)) > remaining {
+				row.Output = row.Output[:remaining]
+			}
+			if event.State == commonv1.OperationState_OPERATION_STATE_SUCCEEDED {
+				event.State = commonv1.OperationState_OPERATION_STATE_FAILED
+				row.State = int32(event.State)
+				if errorCode == "" {
+					errorCode = "OUTPUT_LIMIT_EXCEEDED"
+					errorMessage = "rescue output limit exceeded"
+					row.ErrorCode = errorCode
+					row.ErrorMessage = errorMessage
+				}
+			} else if errorCode == "" {
+				errorCode = "OUTPUT_LIMIT_EXCEEDED"
+				errorMessage = "rescue output limit exceeded"
+				row.ErrorCode = errorCode
+				row.ErrorMessage = errorMessage
+			}
 		}
 		if terminal(commonv1.OperationState(session.State)) {
 			return errors.New("rescue session is already terminal")
@@ -766,7 +877,7 @@ func ReportEvent(agentID, helperInstanceID string, event *rescuev1.RescueEvent) 
 		if err := tx.Create(&row).Error; err != nil {
 			return err
 		}
-		updates := map[string]any{"state": int32(event.State), "output_bytes": session.OutputBytes + uint64(len(event.Output)), "updated_at": when}
+		updates := map[string]any{"state": int32(event.State), "output_bytes": session.OutputBytes + uint64(len(row.Output)), "updated_at": when}
 		if session.StartedAt == nil && event.State == commonv1.OperationState_OPERATION_STATE_RUNNING {
 			updates["started_at"] = when
 		}

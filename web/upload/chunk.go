@@ -51,11 +51,15 @@ const Lifetime = 30 * time.Minute
 const MaxStagedBytes int64 = 512 << 20
 
 type ownedSession struct {
-	directory string
-	owner     [32]byte
-	size      int64
-	expires   time.Time
+	directory       string
+	owner           [32]byte
+	size            int64
+	expires         time.Time
+	finalizing      bool
+	cancelRequested bool
 }
+
+var ErrUploadFinalizing = errors.New("upload is currently being finalized")
 
 // Operations serialize disk writes, retry replacement, merge/finalize and cancel.
 // Multipart bodies are bounded and parsed before acquiring this lock.
@@ -97,6 +101,9 @@ func (s *Store) Sweep() {
 }
 func (s *Store) sweepLocked() {
 	for id, session := range s.sessions {
+		if session.finalizing {
+			continue
+		}
 		if !s.now().Before(session.expires) {
 			s.removeLocked(id)
 		}
@@ -206,6 +213,9 @@ func (s *Store) SaveChunk(owner, uploadID string, index int64, source io.Reader)
 	if err := s.ownLocked(owner, uploadID); err != nil {
 		return err
 	}
+	if s.sessions[uploadID].finalizing {
+		return ErrUploadFinalizing
+	}
 	session, err := s.load(uploadID)
 	if err != nil {
 		return err
@@ -244,11 +254,16 @@ func (s *Store) SaveChunk(owner, uploadID string, index int64, source io.Reader)
 	return nil
 }
 
-func (s *Store) mergeLocked(uploadID string) (Session, error) {
-	session, err := s.load(uploadID)
+func mergeSessionDir(uploadID, directory string) (Session, error) {
+	data, err := os.ReadFile(filepath.Join(directory, "upload.json"))
 	if err != nil {
 		return Session{}, err
 	}
+	var metadata Metadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return Session{}, fmt.Errorf("read upload metadata: %w", err)
+	}
+	session := Session{ID: uploadID, Metadata: metadata, Directory: directory}
 
 	temporary, err := os.CreateTemp(session.Directory, ".merged-*.zip")
 	if err != nil {
@@ -298,26 +313,68 @@ func (s *Store) mergeLocked(uploadID string) (Session, error) {
 	return session, nil
 }
 
-// Finalize holds the lock until installation consumes the merged archive.
-// Cancellation or duplicate merge cannot remove/replace an in-use archive.
+// Finalize marks the session in-use under s.mu, releases s.mu during chunk
+// merging and finish(), and preserves uploaded chunks on transient failures
+// unless Cancel was explicitly requested while finalizing.
 func (s *Store) Finalize(owner, id string, finish func(Session) (Result, error)) (Result, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ownLocked(owner, id); err != nil {
+		s.mu.Unlock()
 		return Result{}, err
 	}
-	session, err := s.mergeLocked(id)
+	state := s.sessions[id]
+	if state.finalizing {
+		s.mu.Unlock()
+		return Result{}, ErrUploadFinalizing
+	}
+	state.finalizing = true
+	s.sessions[id] = state
+	dir := state.directory
+	s.mu.Unlock()
+
+	session, err := mergeSessionDir(id, dir)
 	if err != nil {
+		s.mu.Lock()
+		if cur, ok := s.sessions[id]; ok {
+			if cur.cancelRequested {
+				s.removeLocked(id)
+			} else {
+				cur.finalizing = false
+				s.sessions[id] = cur
+			}
+		}
+		s.mu.Unlock()
 		return Result{}, err
-	} // allow missing chunks to be retried
-	defer s.removeLocked(id)
-	return finish(session)
+	}
+
+	result, finishErr := finish(session)
+	s.mu.Lock()
+	if cur, ok := s.sessions[id]; ok {
+		if finishErr == nil || cur.cancelRequested {
+			s.removeLocked(id)
+		} else {
+			_ = os.Remove(session.ArchivePath)
+			cur.finalizing = false
+			s.sessions[id] = cur
+		}
+	}
+	s.mu.Unlock()
+	if finishErr != nil {
+		return Result{}, finishErr
+	}
+	return result, nil
 }
 func (s *Store) Cancel(owner, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ownLocked(owner, id); err != nil {
 		return err
+	}
+	state := s.sessions[id]
+	if state.finalizing {
+		state.cancelRequested = true
+		s.sessions[id] = state
+		return ErrUploadFinalizing
 	}
 	s.removeLocked(id)
 	return nil

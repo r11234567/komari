@@ -238,3 +238,14 @@ func TestCredentialRefreshV2FutureSkewNonceRetentionCoversFullWindow(t *testing.
 	require.True(t, entry.expires.After(futureAt.Add(2*time.Minute)),
 		"v2 replay expiry %s must cover full valid proof window beyond %s", entry.expires, futureAt.Add(2*time.Minute))
 }
+
+func TestCredentialRefreshV2ReplayCapacityReturnsResourceExhausted(t *testing.T) {
+	record, token, key, client := refreshFixture(t)
+	origCache := refreshReplayCache
+	refreshReplayCache = newReplayCache(10, 1)
+	t.Cleanup(func() { refreshReplayCache = origCache })
+
+	require.True(t, refreshReplayCache.CheckAndRecord(record.Client, "occupied-slot", time.Minute))
+	_, err := client.RefreshCredentials(context.Background(), refreshRequest(t, record, token, uuid.NewString(), nil, key))
+	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+}

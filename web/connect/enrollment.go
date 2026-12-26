@@ -274,6 +274,9 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 		err = verifyRefreshProof(req.Msg.GetProof(), record.AgentPublicKey, record.Client, refreshToken)
 	}
 	if err != nil {
+		if errors.Is(err, errReplayCacheCapacityExceeded) {
+			return nil, connectError(connect.CodeResourceExhausted, errors.New("refresh replay protection capacity temporarily exceeded"))
+		}
 		return nil, connectError(connect.CodeUnauthenticated, errors.New("invalid refresh proof"))
 	}
 	buildSignedResponse := func(issued enrollment.Issued) (*enrollmentv1.RefreshCredentialsResponse, error) {
@@ -537,11 +540,14 @@ func verifyRefreshProof(envelope *securityv1.SignedEnvelope, storedKey, clientUU
 	sigDigest := sha256.Sum256(matchedSig)
 	sigHash := hex.EncodeToString(sigDigest[:])
 	replayTTL := time.Until(t.Add(125 * time.Second))
-	if replayTTL < 120*time.Second {
-		replayTTL = 120 * time.Second
+	if replayTTL < 5*time.Second {
+		replayTTL = 5 * time.Second
 	}
-	if !refreshReplayCache.CheckAndRecord(clientUUID, "refresh-sig:"+sigHash, replayTTL) {
+	switch refreshReplayCache.checkAndRecord(clientUUID, "refresh-sig:"+sigHash, replayTTL) {
+	case replayDuplicate:
 		return errors.New("the refresh proof signature was already used (replay rejected)")
+	case replayCapacityExceeded:
+		return errReplayCacheCapacityExceeded
 	}
 	return nil
 }

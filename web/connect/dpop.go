@@ -26,6 +26,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/security"
 	"github.com/r11234567/komari-proto/agenttransport"
 	"github.com/r11234567/komari-proto/signatures"
 	"gorm.io/gorm"
@@ -35,14 +36,32 @@ const (
 	maxDPoPNonceEntries    = 262144
 	maxDPoPPerSubject      = 8192
 	maxRefreshNonceEntries = 65536
-	maxRefreshPerSubject   = 64
+	maxRefreshPerSubject   = 128
 	maxNonceLength         = 128
 	maxDPoPBodyBytes       = 10 << 20
 	maxDPoPJWTBytes        = 16 << 10
 	dpopNonceBucketSeconds = 60
 )
 
-var errAuthStorageUnavailable = errors.New("authentication storage temporarily unavailable")
+var (
+	errAuthStorageUnavailable      = errors.New("authentication storage temporarily unavailable")
+	errReplayCacheCapacityExceeded = errors.New("dpop: replay cache capacity exceeded")
+)
+
+func abortDPoPError(c *gin.Context, err error) {
+	if errors.Is(err, errAuthStorageUnavailable) {
+		c.Header("Retry-After", "2")
+		security.AbortRequest(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
+		return
+	}
+	if errors.Is(err, errReplayCacheCapacityExceeded) {
+		c.Header("Retry-After", "5")
+		security.AbortRequest(c, http.StatusTooManyRequests, "replay protection capacity temporarily exceeded")
+		return
+	}
+	security.SetPrincipalHeader(c, rpc.NewAnonymousPrincipal())
+	security.AbortRequest(c, http.StatusUnauthorized, err.Error())
+}
 
 // replayEntry tracks an active replay-prevention key and its owner bucket.
 type replayEntry struct {
@@ -504,7 +523,7 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey []byte, rawJWT str
 	case replayDuplicate:
 		return errors.New("dpop: jti replay detected")
 	case replayCapacityExceeded:
-		return errors.New("dpop: replay cache capacity exceeded")
+		return errReplayCacheCapacityExceeded
 	}
 	if !agenttransport.AuthenticateSession(c.Request.Context(), agentID) {
 		return errors.New("dpop: Agent session is unavailable")
@@ -591,7 +610,7 @@ func verifyLegacyDPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey, 
 	case replayDuplicate:
 		return errors.New("dpop: nonce replay detected")
 	case replayCapacityExceeded:
-		return errors.New("dpop: replay cache capacity exceeded")
+		return errReplayCacheCapacityExceeded
 	}
 
 	return nil

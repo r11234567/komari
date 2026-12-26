@@ -382,9 +382,29 @@ func Report(agentID string, event *execv1.ExecutionEvent) (uint64, error) {
 		return seq, ErrInvalid
 	}
 	if uint64(len(event.Output))+task.Execution.OutputBytes > task.Spec.MaxOutputBytes {
-		seq := task.Sequence
-		task.mu.Unlock()
-		return seq, ErrOutput
+		if !terminal(event.State) {
+			seq := task.Sequence
+			task.mu.Unlock()
+			return seq, ErrOutput
+		}
+		var remaining uint64
+		if task.Execution.OutputBytes < task.Spec.MaxOutputBytes {
+			remaining = task.Spec.MaxOutputBytes - task.Execution.OutputBytes
+		}
+		event = cloneEvent(event)
+		if remaining == 0 {
+			event.Output = nil
+		} else if uint64(len(event.Output)) > remaining {
+			event.Output = event.Output[:remaining]
+		}
+		if event.State == commonv1.OperationState_OPERATION_STATE_SUCCEEDED {
+			event.State = commonv1.OperationState_OPERATION_STATE_FAILED
+			if event.Error == nil {
+				event.Error = &commonv1.ErrorDetail{Code: "OUTPUT_LIMIT_EXCEEDED", Message: ErrOutput.Error()}
+			}
+		} else if event.Error == nil {
+			event.Error = &commonv1.ErrorDetail{Code: "OUTPUT_LIMIT_EXCEEDED", Message: ErrOutput.Error()}
+		}
 	}
 	currentState := task.Execution.State
 	if !validTransition(currentState, event.State) {

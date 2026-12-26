@@ -1,7 +1,6 @@
 package connectapi
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 
@@ -224,13 +223,7 @@ func bridge(handler http.Handler, streams map[string]bool) gin.HandlerFunc {
 			return
 		}
 		if err := verifyDPoP(c, principal); err != nil {
-			if errors.Is(err, errAuthStorageUnavailable) {
-				c.Header("Retry-After", "2")
-				security.AbortRequest(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
-				return
-			}
-			security.SetPrincipalHeader(c, rpc.NewAnonymousPrincipal())
-			security.AbortRequest(c, http.StatusUnauthorized, err.Error())
+			abortDPoPError(c, err)
 			return
 		}
 		meta := &rpc.ContextMeta{

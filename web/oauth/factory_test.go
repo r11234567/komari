@@ -75,4 +75,15 @@ func TestLoadProviderPreservesCurrentProviderOnFailure(t *testing.T) {
 	if _, nextState := original.GetAuthorizationURL("https://panel.example/api/oauth_callback"); nextState == "" {
 		t.Fatal("original provider appears destroyed after failed reloads")
 	}
+
+	// ValidateProviderConfig must validate without mutating CurrentProvider().
+	if err := ValidateProviderConfig("qq", `{"aggregation_url":"http://insecure.example.com"}`); err == nil {
+		t.Fatal("expected ValidateProviderConfig to reject http:// QQ aggregation_url")
+	}
+	if err := ValidateProviderConfig("qq", `{"aggregation_url":"https://valid.example.com","login_type":"qq"}`); err != nil {
+		t.Fatalf("expected ValidateProviderConfig to accept valid HTTPS QQ config, got %v", err)
+	}
+	if CurrentProvider() != original {
+		t.Fatal("ValidateProviderConfig mutated CurrentProvider()")
+	}
 }
