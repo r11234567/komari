@@ -40,10 +40,14 @@ type postPresenceEntry struct {
 
 type observedIntervalState struct {
 	lastReportAt time.Time
+	gaps         [3]time.Duration
+	gapCount     int
+	gapIndex     int
 	interval     time.Duration
 }
 
 const (
+	minMeaningfulReportGap    = 1 * time.Second
 	minObservedReportInterval = 10 * time.Second
 	maxObservedReportInterval = 10 * time.Minute
 )
@@ -63,6 +67,9 @@ func SetAgentReportInterval(uuid string, interval time.Duration) {
 		return
 	}
 	agentReportIntervals.Store(uuid, interval)
+	postPresenceMu.Lock()
+	delete(agentObservedIntervals, uuid)
+	postPresenceMu.Unlock()
 }
 
 // ForgetAgentPresence clears cached timers, configured intervals, and observed
@@ -82,15 +89,49 @@ func ForgetAgentPresence(uuid string) {
 	agentReportIntervals.Delete(uuid)
 }
 
+func medianObservedGap(gaps []time.Duration) time.Duration {
+	switch len(gaps) {
+	case 0:
+		return 0
+	case 1:
+		return gaps[0]
+	case 2:
+		return (gaps[0] + gaps[1]) / 2
+	default:
+		a, b, c := gaps[0], gaps[1], gaps[2]
+		if a > b {
+			a, b = b, a
+		}
+		if b > c {
+			b, c = c, b
+		}
+		if a > b {
+			a, b = b, a
+		}
+		return b
+	}
+}
+
 func recordObservedReportGapLocked(uuid string, now time.Time) {
 	obs := agentObservedIntervals[uuid]
 	if !obs.lastReportAt.IsZero() {
 		gap := now.Sub(obs.lastReportAt)
-		if gap > minObservedReportInterval && gap <= maxObservedReportInterval {
-			obs.interval = gap
+		if gap >= minMeaningfulReportGap && gap <= maxObservedReportInterval {
+			obs.gaps[obs.gapIndex] = gap
+			obs.gapIndex = (obs.gapIndex + 1) % len(obs.gaps)
+			if obs.gapCount < len(obs.gaps) {
+				obs.gapCount++
+			}
+			if med := medianObservedGap(obs.gaps[:obs.gapCount]); med > minObservedReportInterval {
+				obs.interval = med
+			} else {
+				obs.interval = 0
+			}
 		}
 	}
-	obs.lastReportAt = now
+	if obs.lastReportAt.IsZero() || !now.Before(obs.lastReportAt) {
+		obs.lastReportAt = now
+	}
 	agentObservedIntervals[uuid] = obs
 }
 
