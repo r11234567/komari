@@ -84,6 +84,38 @@ func TestCronScheduleSkipsDSTFallBackDuplicate(t *testing.T) {
 	}
 }
 
+func TestCronScheduleHandlesDSTFallBackHighFrequency(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+	every5m, err := ParseInLocation("0 */5 * * * *", ny)
+	if err != nil {
+		t.Fatalf("parse 5m schedule: %v", err)
+	}
+	// 2026-11-01 05:50 UTC is 01:50 EDT; 06:00 UTC is 01:00 EST; 07:00 UTC is 02:00 EST.
+	cur := time.Date(2026, 11, 1, 5, 50, 0, 0, time.UTC)
+	for i := 1; i <= 14; i++ {
+		next := every5m.Next(cur)
+		want := cur.Add(5 * time.Minute)
+		if !next.Equal(want) {
+			t.Fatalf("step %d: next(%s) = %s, want %s", i, cur.Format(time.RFC3339), next.Format(time.RFC3339), want.Format(time.RFC3339))
+		}
+		cur = next
+	}
+
+	hourly, err := ParseInLocation("0 0 * * * *", ny)
+	if err != nil {
+		t.Fatalf("parse hourly schedule: %v", err)
+	}
+	h0 := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC) // 01:00 EDT
+	h1 := hourly.Next(h0)
+	h2 := hourly.Next(h1)
+	if !h1.Equal(h0.Add(time.Hour)) || !h2.Equal(h0.Add(2*time.Hour)) {
+		t.Fatalf("hourly across fall-back: h0=%s h1=%s h2=%s", h0, h1, h2)
+	}
+}
+
 func TestCronScheduleFindsLeapDayBeyond366Days(t *testing.T) {
 	schedule, err := ParseInLocation("0 0 0 29 2 *", time.UTC)
 	if err != nil {

@@ -132,12 +132,32 @@ func activeShutdownContext() context.Context {
 	return shutdownCtx
 }
 
+func withShutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	sCtx := activeShutdownContext()
+	if ctx == nil || ctx == sCtx {
+		return sCtx, func() {}
+	}
+	if ctx.Err() != nil {
+		return ctx, func() {}
+	}
+	if sCtx.Err() != nil {
+		return sCtx, func() {}
+	}
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(sCtx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
 func resetShutdownContext() {
 	shutdownMu.Lock()
-	defer shutdownMu.Unlock()
 	if shutdownCtx == nil || shutdownCtx.Err() != nil {
 		shutdownCtx, shutdownCancel = context.WithCancel(context.Background())
 	}
+	shutdownMu.Unlock()
+	reopenDigestQueue()
 }
 
 // Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
@@ -147,19 +167,21 @@ func Shutdown() error {
 	return ShutdownContext(ctx)
 }
 
-// ShutdownContext flushes pending digest batches within ctx, cancels in-flight
-// deliveries, and retires loaded message sender providers.
+// ShutdownContext closes digest intake, stops pending timers, cancels in-flight
+// non-flush deliveries, flushes the snapshotted digest batches within ctx, and
+// retires loaded message sender providers.
 func ShutdownContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	flushErr := flushDigestBatchesContext(ctx)
+	pending := drainDigestBatches(true)
 	shutdownMu.Lock()
 	cancel := shutdownCancel
 	shutdownMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	flushErr := deliverDigestEventsContext(ctx, pending)
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 	mu.Lock()
@@ -275,6 +297,17 @@ func SendTextMessage(message, title string) error {
 }
 
 func SendEvent(event models.EventMessage) error {
+	return SendEventContext(activeShutdownContext(), event)
+}
+
+// SendEventContext delivers event while honoring both caller cancellation and
+// messageSender shutdown cancellation.
+func SendEventContext(ctx context.Context, event models.EventMessage) error {
+	deliveryCtx, cancel := withShutdownContext(ctx)
+	defer cancel()
+	if err := deliveryCtx.Err(); err != nil {
+		return err
+	}
 	if event.Time.IsZero() {
 		event.Time = time.Now().UTC()
 	} else {
@@ -298,13 +331,15 @@ func SendEvent(event models.EventMessage) error {
 	if len(channels) == 0 {
 		return nil
 	}
+	if err := deliveryCtx.Err(); err != nil {
+		return err
+	}
 	if digestOn, window := digestFrom(cfg); digestOn && digestibleKind(event.Kind) {
 		// Return before the window closes. A caller that sends servers one
 		// after another, such as the load alert loop, must join the same batch.
-		enqueueDigest(event, window)
-		return nil
+		return enqueueDigest(event, window)
 	}
-	return deliverPrepared(event, channels, template)
+	return deliverPreparedContext(deliveryCtx, event, channels, template)
 }
 
 func deliverEvent(event models.EventMessage) error {

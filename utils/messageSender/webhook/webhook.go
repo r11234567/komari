@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -37,6 +38,19 @@ func (w *WebhookSender) Send(ctx context.Context, notification messageSender.Not
 		method = "GET" // 默认使用 GET
 	}
 
+	// 解析自定义头部（提前解析以便 Content-Type 参与模板转义判定）
+	var customHeaders map[string]string
+	if strings.TrimSpace(addition.Headers) != "" {
+		if err := json.Unmarshal([]byte(addition.Headers), &customHeaders); err != nil {
+			return fmt.Errorf("invalid webhook headers JSON: %w", err)
+		}
+		for key, value := range customHeaders {
+			if strings.EqualFold(key, "Content-Type") && strings.TrimSpace(value) != "" {
+				addition.ContentType = value
+			}
+		}
+	}
+
 	var req *http.Request
 	var err error
 
@@ -60,15 +74,9 @@ func (w *WebhookSender) Send(ctx context.Context, notification messageSender.Not
 		return fmt.Errorf("load webhook destination policy: %w", err)
 	}
 
-	// 解析并设置自定义头部
-	if strings.TrimSpace(addition.Headers) != "" {
-		var headers map[string]string
-		if err := json.Unmarshal([]byte(addition.Headers), &headers); err != nil {
-			return fmt.Errorf("invalid webhook headers JSON: %w", err)
-		}
-		for key, value := range headers {
-			req.Header.Set(key, value)
-		}
+	// 设置自定义头部
+	for key, value := range customHeaders {
+		req.Header.Set(key, value)
 	}
 
 	// 设置基本认证
@@ -99,9 +107,12 @@ func (w *WebhookSender) createPOSTRequest(addition Addition, message, title stri
 
 	// 用户自定义模板，按 Content-Type 决定如何替换占位符
 	var body string
-	if isJSONContentType(contentType) {
+	switch {
+	case isJSONContentType(contentType):
 		body = w.replaceTemplateJSON(addition.Body, message, title)
-	} else {
+	case isFormURLEncodedContentType(contentType):
+		body = w.replaceTemplate(addition.Body, url.QueryEscape(message), url.QueryEscape(title))
+	default:
 		body = w.replaceTemplate(addition.Body, message, title)
 	}
 
@@ -153,7 +164,20 @@ func (w *WebhookSender) replaceTemplateJSON(template, message, title string) str
 
 // isJSONContentType 判断是否为 JSON 内容类型
 func isJSONContentType(ct string) bool {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err == nil {
+		return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+	}
 	return strings.Contains(strings.ToLower(ct), "application/json")
+}
+
+// isFormURLEncodedContentType 判断是否为表单 URL 编码内容类型
+func isFormURLEncodedContentType(ct string) bool {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err == nil {
+		return strings.EqualFold(mediaType, "application/x-www-form-urlencoded")
+	}
+	return strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded")
 }
 
 // jsonUnicodeEscapeString 将字符串按 JSON 规则进行转义，并尽量使用 \uXXXX 形式（尤其控制字符、引号和反斜杠）

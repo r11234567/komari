@@ -63,8 +63,28 @@ func (s cronSchedule) Next(t time.Time) time.Time {
 		loc = time.Local
 	}
 	cur := t.In(loc).Truncate(time.Second).Add(time.Second)
-	year, month, day := cur.Date()
-	hour, minute, second := cur.Clock()
+	allowSecondFold := len(s.hours) == 24
+	cand := s.nextWallClock(t, cur, loc, allowSecondFold)
+	if allowSecondFold {
+		// When cur is still in the first occurrence of a DST fall-back overlap
+		// hour, stepping wall-clock forward misses the repeated hour after end.
+		// Probe starting at end (first instant of the post-transition offset).
+		if _, end := cur.ZoneBounds(); !end.IsZero() && (cand.IsZero() || cand.After(end)) {
+			_, offCur := cur.Zone()
+			_, offAfter := end.In(loc).Zone()
+			if offAfter < offCur {
+				if overlapCand := s.nextWallClock(t, end.In(loc), loc, true); !overlapCand.IsZero() && (cand.IsZero() || overlapCand.Before(cand)) {
+					return overlapCand
+				}
+			}
+		}
+	}
+	return cand
+}
+
+func (s cronSchedule) nextWallClock(after, start time.Time, loc *time.Location, allowSecondFold bool) time.Time {
+	year, month, day := start.Date()
+	hour, minute, second := start.Clock()
 	maxYear := year + 8
 
 	// Advance calendar fields using UTC arithmetic so DST gaps/overlaps do not
@@ -136,12 +156,18 @@ func (s cronSchedule) Next(t time.Time) time.Time {
 		}
 
 		cand := time.Date(year, month, day, hour, minute, second, 0, loc)
-		// Verify both strictly-after and exact wall-clock roundtrip so DST
-		// fall-back duplicates and spring-forward nonexistent times are skipped.
-		cy, cmon, cd := cand.Date()
-		ch, cmin, csec := cand.Clock()
-		if cand.After(t) && cy == year && cmon == month && cd == day && ch == hour && cmin == minute && csec == second {
-			return cand.UTC()
+		// Verify exact wall-clock roundtrip so spring-forward nonexistent times
+		// are skipped. Fixed-hour schedules also skip the second occurrence of
+		// a DST fall-back overlap hour; every-hour schedules continue through it.
+		if matchesWallClock(cand, year, month, day, hour, minute, second) {
+			if cand.After(after) {
+				return cand.UTC()
+			}
+			if allowSecondFold {
+				if cand2, ok := resolveFallBackSecondOccurrence(cand, year, month, day, hour, minute, second, loc); ok && cand2.After(after) {
+					return cand2.UTC()
+				}
+			}
 		}
 		second++
 		if second >= 60 {
@@ -158,6 +184,29 @@ func (s cronSchedule) Next(t time.Time) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func matchesWallClock(ts time.Time, year int, month time.Month, day, hour, minute, second int) bool {
+	cy, cmon, cd := ts.Date()
+	ch, cmin, csec := ts.Clock()
+	return cy == year && cmon == month && cd == day && ch == hour && cmin == minute && csec == second
+}
+
+func resolveFallBackSecondOccurrence(cand1 time.Time, year int, month time.Month, day, hour, minute, second int, loc *time.Location) (time.Time, bool) {
+	_, end := cand1.ZoneBounds()
+	if end.IsZero() {
+		return time.Time{}, false
+	}
+	_, off1 := cand1.Zone()
+	_, off2 := end.In(loc).Zone()
+	if off2 >= off1 {
+		return time.Time{}, false
+	}
+	cand2 := cand1.Add(time.Duration(off1-off2) * time.Second).In(loc)
+	if !cand2.After(cand1) || !matchesWallClock(cand2, year, month, day, hour, minute, second) {
+		return time.Time{}, false
+	}
+	return cand2, true
 }
 
 type Manager struct {

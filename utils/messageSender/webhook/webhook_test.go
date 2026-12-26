@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -110,5 +111,93 @@ func TestSendRejectsMalformedHeadersJSON(t *testing.T) {
 	}
 	if called {
 		t.Fatal("webhook request must not be sent when headers JSON is invalid")
+	}
+}
+
+func TestCreatePOSTRequestFormURLEncodesTemplateValues(t *testing.T) {
+	sender := &WebhookSender{}
+	msg := "node=a&role=admin%20+1#frag line1\nline2"
+	title := "alert&title=1%20test"
+
+	for _, ct := range []string{
+		"application/x-www-form-urlencoded",
+		"Application/X-WWW-Form-Urlencoded; charset=utf-8",
+	} {
+		req, err := sender.createPOSTRequest(Addition{
+			URL:         "https://example.com/hook",
+			ContentType: ct,
+			Body:        "title={{title}}&message={{message}}",
+		}, msg, title)
+		if err != nil {
+			t.Fatalf("createPOSTRequest(%q): %v", ct, err)
+		}
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		values, err := url.ParseQuery(string(raw))
+		if err != nil {
+			t.Fatalf("ParseQuery(%q): %v", string(raw), err)
+		}
+		if len(values) != 2 {
+			t.Fatalf("form field injection for %q: got keys %v", ct, values)
+		}
+		if got := values.Get("title"); got != title {
+			t.Fatalf("title = %q, want %q", got, title)
+		}
+		if got := values.Get("message"); got != msg {
+			t.Fatalf("message = %q, want %q", got, msg)
+		}
+	}
+}
+
+func TestSendPOSTFormURLEncodingViaCustomHeader(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "settings.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	config.SetDb(db)
+	if err := config.Set(config.SSRFProtectionEnabledKey, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotBody string
+	var gotCT string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	sender := &WebhookSender{}
+	err = sender.Send(context.Background(), messageSender.Notification{
+		Title:   "t&extra=1",
+		Message: "m&injected=true%2F",
+	}, map[string]any{
+		"url":          server.URL,
+		"method":       "POST",
+		"content_type": "text/plain",
+		"headers":      `{"content-type":"application/x-www-form-urlencoded; charset=utf-8"}`,
+		"body":         "title={{title}}&message={{message}}",
+	})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(gotCT), "application/x-www-form-urlencoded") {
+		t.Fatalf("Content-Type = %q", gotCT)
+	}
+	values, err := url.ParseQuery(gotBody)
+	if err != nil {
+		t.Fatalf("ParseQuery(%q): %v", gotBody, err)
+	}
+	if len(values) != 2 || values.Get("title") != "t&extra=1" || values.Get("message") != "m&injected=true%2F" {
+		t.Fatalf("unexpected form body %q -> %v", gotBody, values)
 	}
 }

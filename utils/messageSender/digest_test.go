@@ -229,8 +229,11 @@ func installDigestTest(t *testing.T, sender *recordingSender, digest bool, queue
 	mu.Unlock()
 	digestMu.Lock()
 	prevBatches := digestBatches
+	prevClosed := digestClosed
 	digestBatches = map[string]*digestBatch{}
+	digestClosed = false
 	digestMu.Unlock()
+	resetShutdownContext()
 
 	writeSendAudit = func(string, string, string, string, map[string]string) {}
 	loadNotificationSettings = func(map[string]any) (map[string]any, error) {
@@ -256,7 +259,9 @@ func installDigestTest(t *testing.T, sender *recordingSender, digest bool, queue
 		mu.Unlock()
 		digestMu.Lock()
 		digestBatches = prevBatches
+		digestClosed = prevClosed
 		digestMu.Unlock()
+		resetShutdownContext()
 	}
 }
 
