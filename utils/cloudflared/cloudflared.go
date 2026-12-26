@@ -2,6 +2,8 @@ package cloudflared
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -306,7 +308,12 @@ func (m *manager) status() RuntimeStatus {
 	}
 
 	token, err := loadStoredToken()
-	if err == nil && strings.TrimSpace(token) != "" {
+	if err != nil {
+		status.TokenStored = false
+		if status.ErrorMessage == "" {
+			status.ErrorMessage = "stored Cloudflare Tunnel token could not be decrypted; please re-enter the token"
+		}
+	} else if strings.TrimSpace(token) != "" {
 		status.TokenStored = true
 	}
 
@@ -326,6 +333,31 @@ func (m *manager) appendLogLocked(line string) {
 	if len(m.logs) > m.maxLogLines {
 		m.logs = m.logs[len(m.logs)-m.maxLogLines:]
 	}
+}
+
+func looksLikeLegacyPlaintextToken(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(trimmed)
+		if err != nil {
+			return false
+		}
+	}
+	var payload struct {
+		A string `json:"a"`
+		T string `json:"t"`
+		S string `json:"s"`
+	}
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return false
+	}
+	return strings.TrimSpace(payload.A) != "" &&
+		strings.TrimSpace(payload.T) != "" &&
+		strings.TrimSpace(payload.S) != ""
 }
 
 func loadStoredToken() (token string, err error) {
@@ -349,7 +381,11 @@ func loadStoredToken() (token string, err error) {
 		return token, nil
 	}
 
-	return raw, nil
+	if looksLikeLegacyPlaintextToken(raw) {
+		return raw, nil
+	}
+
+	return "", fmt.Errorf("failed to decrypt stored Cloudflare Tunnel token: %w", err)
 }
 
 func resolveBinaryPath() (string, bool) {

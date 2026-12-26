@@ -47,13 +47,28 @@
       return part.startsWith(":") ? Boolean(value) : part === value;
     }) && (pattern.at(-1)?.startsWith("*") || pattern.length === segments.length));
   }
-  async function encodeBody(request, limit) {
+  function abortError() {
+    if (typeof DOMException === "function") return new DOMException("The operation was aborted.", "AbortError");
+    const err = new Error("The operation was aborted.");
+    err.name = "AbortError";
+    return err;
+  }
+  async function encodeBody(request, limit, signal) {
+    if (signal?.aborted) throw abortError();
     if (!request.body) return "";
     const reader = request.body.getReader();
     let binary = "";
     try {
       for (;;) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw abortError();
+        }
         const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw abortError();
+        }
         if (done) return btoa(binary);
         if (binary.length + value.byteLength > limit) {
           await reader.cancel();
@@ -101,14 +116,23 @@
   }
 
   window.fetch = async (url, init) => {
-    const method = String(init?.method ?? (url instanceof Request ? url.method : "GET")).toUpperCase();
-    const parsed = new URL(url instanceof Request ? url.url : url, location.href);
+    const rawMethod = init?.method ?? (url instanceof Request ? url.method : "GET");
+    const method = String(rawMethod || "GET").toUpperCase();
+    let parsed;
+    try {
+      parsed = new URL(url instanceof Request ? url.url : url, location.href);
+    } catch {
+      return originalFetch(url, init);
+    }
     const local = parsed.origin === parentOrigin && !parsed.username && !parsed.password;
     const rpc = local && parsed.pathname === "/api/rpc2" && !parsed.search && method === "POST";
     const http = local && matchesRoute(method, parsed.pathname);
     if (!rpc && !http) return originalFetch(url, init);
+    const signal = init?.signal ?? (url instanceof Request ? url.signal : undefined);
+    if (signal?.aborted) throw abortError();
     const request = new Request(url instanceof Request ? url : parsed, init);
-    const encoded = await encodeBody(request, rpc ? 120_000 : 80 * 1024);
+    const encoded = await encodeBody(request, rpc ? 120_000 : 80 * 1024, signal);
+    if (signal?.aborted) throw abortError();
     const safeHeaders = !rpc ? collectSafeHeaders(request.headers) : undefined;
     const operation = !rpc ? { http: {
       method,
@@ -118,14 +142,37 @@
       ...(safeHeaders ? { headers: safeHeaders } : {}),
     } } : { body: new TextDecoder().decode(Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0))) };
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
       const id = ++nextId;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error("Plugin page request timed out"));
-      }, 30000);
-      pending.set(id, (response) => {
+      let settled = false;
+      let onAbort = null;
+      const cleanup = () => {
         clearTimeout(timer);
         pending.delete(id);
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Plugin page request timed out"));
+      }, 30000);
+      if (signal) {
+        onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortError());
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      pending.set(id, (response) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         try {
           if (!rpc) {
             const { status, bodyBase64, contentType, headers: bridgedHeaders } = response;
@@ -152,7 +199,7 @@
         }
       });
       connected.then((port) => {
-        if (!pending.has(id)) return;
+        if (settled || !pending.has(id) || signal?.aborted) return;
         port.postMessage({ id, ...operation });
       });
     });
@@ -168,6 +215,7 @@
       let method = "GET";
       let targetUrl = "";
       let abortController = null;
+      let sendSeq = 0;
       let responseHeaders = new Headers();
 
       this.UNSENT = 0;
@@ -220,9 +268,11 @@
       };
 
       this.open = (m, url, asyncFlag = true, user, password) => {
+        sendSeq += 1;
         if (abortController) {
-          abortController.abort();
+          const prev = abortController;
           abortController = null;
+          prev.abort();
         }
         requestHeaders = new Headers();
         responseHeaders = new Headers();
@@ -300,23 +350,40 @@
       this.send = (body) => {
         if (native) return native.send(body);
         if (!bridged) throw new DOMException("XMLHttpRequest is not opened", "InvalidStateError");
+        const mySeq = ++sendSeq;
         const controller = new AbortController();
         abortController = controller;
         let aborted = false;
-        controller.signal.addEventListener("abort", () => { aborted = true; });
+        let finalized = false;
+        const finalizeAbort = () => {
+          if (finalized || mySeq !== sendSeq) return;
+          finalized = true;
+          if (abortController === controller) abortController = null;
+          this.readyState = 4;
+          this.status = 0;
+          emit("readystatechange");
+          emit("abort");
+          emit("loadend");
+        };
+        controller.signal.addEventListener("abort", () => {
+          aborted = true;
+          finalizeAbort();
+        }, { once: true });
         void (async () => {
           try {
             const payload = body instanceof Blob ? await body.arrayBuffer() : body;
+            if (aborted || finalized || mySeq !== sendSeq) {
+              finalizeAbort();
+              return;
+            }
             const res = await window.fetch(targetUrl, {
               method,
               headers: requestHeaders,
+              signal: controller.signal,
               body: method === "GET" || method === "HEAD" ? undefined : payload ?? undefined,
             });
-            if (aborted) {
-              this.readyState = 4;
-              emit("readystatechange");
-              emit("abort");
-              emit("loadend");
+            if (aborted || finalized || mySeq !== sendSeq) {
+              finalizeAbort();
               return;
             }
             responseHeaders = res.headers;
@@ -325,6 +392,10 @@
             this.readyState = 2;
             emit("readystatechange");
             const buf = await res.arrayBuffer();
+            if (aborted || finalized || mySeq !== sendSeq) {
+              finalizeAbort();
+              return;
+            }
             const text = new TextDecoder().decode(buf);
             this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
             switch (this.responseType) {
@@ -340,15 +411,25 @@
               default:
                 this.response = text;
             }
+            if (finalized || mySeq !== sendSeq) return;
+            finalized = true;
+            if (abortController === controller) abortController = null;
             this.readyState = 4;
             emit("readystatechange");
             emit("load");
             emit("loadend");
           } catch {
+            if (finalized || mySeq !== sendSeq) return;
+            if (aborted) {
+              finalizeAbort();
+              return;
+            }
+            finalized = true;
+            if (abortController === controller) abortController = null;
             this.readyState = 4;
             this.status = 0;
             emit("readystatechange");
-            emit(aborted ? "abort" : "error");
+            emit("error");
             emit("loadend");
           }
         })();

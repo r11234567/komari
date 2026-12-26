@@ -426,3 +426,28 @@ func TestDPoPMiddlewareAndBridgeAuthSchemes(t *testing.T) {
 	router.ServeHTTP(reportResponse, report)
 	require.Equal(t, http.StatusUnauthorized, reportResponse.Code)
 }
+
+func TestReplayCacheDistinguishesDuplicateAndCapacityAndRecoversAfterExpiry(t *testing.T) {
+	rc := newReplayCache(4, 2)
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-a", "n1", 30*time.Millisecond))
+	require.Equal(t, replayDuplicate, rc.checkAndRecord("agent-a", "n1", 30*time.Millisecond))
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-a", "n2", 30*time.Millisecond))
+	// Per-subject cap hit (2/2).
+	require.Equal(t, replayCapacityExceeded, rc.checkAndRecord("agent-a", "n3", 30*time.Millisecond))
+	// Other subject still has global room (2/4).
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-b", "b1", 30*time.Millisecond))
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-b", "b2", 30*time.Millisecond))
+	// Global cap hit (4/4).
+	require.Equal(t, replayCapacityExceeded, rc.checkAndRecord("agent-c", "c1", 30*time.Millisecond))
+
+	// After entries expire, cache prunes and accepts again.
+	time.Sleep(45 * time.Millisecond)
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-a", "n3", time.Second))
+	require.Equal(t, replayAccepted, rc.checkAndRecord("agent-c", "c1", time.Second))
+
+	// Verify production cache budgets exceed old 1024 DPoP ceiling.
+	require.GreaterOrEqual(t, maxDPoPPerSubject, 8192)
+	require.GreaterOrEqual(t, maxDPoPNonceEntries, 262144)
+	require.LessOrEqual(t, maxRefreshPerSubject, 64)
+	require.GreaterOrEqual(t, maxRefreshNonceEntries, 65536)
+}

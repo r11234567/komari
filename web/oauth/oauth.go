@@ -41,22 +41,24 @@ func Shutdown() error {
 func LoadProvider(name string, configJson string) error {
 	mu.Lock()
 	defer mu.Unlock()
-	if currentProvider != nil {
-		if err := currentProvider.Destroy(); err != nil {
-			logger.Errorf("oauth", "Failed to destroy provider %s: %v", currentProvider.GetName(), err)
-		}
-	}
 	constructor, exists := factory.GetConstructor(name)
 	if !exists {
 		return fmt.Errorf("provider %s not found", name)
 	}
-	currentProvider = constructor()
-	if err := json.Unmarshal([]byte(configJson), currentProvider.GetConfiguration()); err != nil {
+	next := constructor()
+	if err := json.Unmarshal([]byte(configJson), next.GetConfiguration()); err != nil {
 		return fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
 	}
-	err := currentProvider.Init()
-	if err != nil {
+	if err := next.Init(); err != nil {
+		_ = next.Destroy()
 		return fmt.Errorf("failed to initialize provider %s: %w", name, err)
+	}
+	prev := currentProvider
+	currentProvider = next
+	if prev != nil {
+		if err := prev.Destroy(); err != nil {
+			logger.Errorf("oauth", "Failed to destroy provider %s: %v", prev.GetName(), err)
+		}
 	}
 	return nil
 }

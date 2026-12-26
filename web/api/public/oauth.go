@@ -46,7 +46,12 @@ func OAuth(c *gin.Context) {
 		c.JSON(400, gin.H{"status": "error", "error": "Failed to resolve OAuth callback URL: " + err.Error()})
 		return
 	}
-	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(callbackURL)
+	provider := oauth.CurrentProvider()
+	if provider == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "error": "OAuth provider is not initialized"})
+		return
+	}
+	authURL, state := provider.GetAuthorizationURL(callbackURL)
 	if strings.TrimSpace(authURL) == "" {
 		c.JSON(500, gin.H{"status": "error", "error": "OAuth provider returned empty authorization URL"})
 		return
@@ -100,14 +105,19 @@ func OAuthCallback(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to resolve OAuth callback URL: " + err.Error()})
 		return
 	}
-	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, callbackURL)
+	provider := oauth.CurrentProvider()
+	if provider == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "error": "OAuth provider is not initialized"})
+		return
+	}
+	oidcUser, err := provider.OnCallback(c, state, queries, callbackURL)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to get user info: " + err.Error()})
 		return
 	}
 
 	// ID作为SSO ID
-	sso_id := fmt.Sprintf("%s_%s", oauth.CurrentProvider().GetName(), oidcUser.UserId)
+	sso_id := fmt.Sprintf("%s_%s", provider.GetName(), oidcUser.UserId)
 
 	// 若持有服务端登记且绑定当前会话的 bindNonce，则执行外部账号绑定；否则执行登录
 	if bindNonce != "" {

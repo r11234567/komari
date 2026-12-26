@@ -451,3 +451,123 @@ func TestServePluginPageInlinesSiblingAssetsSafely(t *testing.T) {
 	require.Greater(t, deferIdx, fakeBodyIdx)
 	require.Less(t, deferIdx, realBodyCloseIdx)
 }
+
+func TestPluginPageBridgeAbortAndInvalidURLHandling(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	bridgePath, err := filepath.Abs("plugin_page_bridge.js")
+	require.NoError(t, err)
+	scriptPath := filepath.Join(t.TempDir(), "test_plugin_page_bridge.mjs")
+	harness := `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const bridgeSource = fs.readFileSync(process.argv[2], "utf8");
+
+const posted = [];
+const originalFetchCalls = [];
+let messageListener = null;
+const port = {
+  onmessage: null,
+  postMessage: (msg) => posted.push(msg),
+};
+const win = {
+  parent: {},
+  fetch: async (url, init) => {
+    originalFetchCalls.push({ url, init });
+    return new Response("fallback", { status: 200 });
+  },
+  addEventListener: (type, fn) => { if (type === "message") messageListener = fn; },
+  removeEventListener: () => {},
+  XMLHttpRequest: function NativeXHR() {},
+};
+win.parent.postMessage = () => {};
+const ctx = vm.createContext({
+  window: win,
+  location: { href: "https://panel.example/api/admin/plugin/demo/admin.html#komariBridge=n1", hash: "#komariBridge=n1" },
+  document: { currentScript: { dataset: { short: "demo", generation: "1", session: "s1", routes: "GET /demo-item" } } },
+  URL,
+  URLSearchParams,
+  Request,
+  Response,
+  Headers,
+  Blob,
+  AbortController,
+  DOMException,
+  TextDecoder,
+  Event: class { constructor(type) { this.type = type; } },
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  setTimeout,
+  clearTimeout,
+  console,
+});
+vm.runInContext(bridgeSource, ctx);
+
+// 1. Invalid URL falls back to originalFetch without throwing synchronously.
+await win.fetch("http://[invalid-url");
+assert.equal(originalFetchCalls.length, 1);
+
+// 2. Request aborted BEFORE port connects must never postMessage once connected.
+const acPre = new AbortController();
+const prePromise = win.fetch("/demo-item", { signal: acPre.signal });
+acPre.abort();
+await assert.rejects(prePromise, (err) => err?.name === "AbortError");
+// Now connect port and flush microtasks.
+assert.ok(messageListener);
+messageListener({ source: win.parent, origin: "https://panel.example", data: { type: "komari:v1-page-port", nonce: "n1" }, ports: [port] });
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(posted.length, 0, "aborted pre-connect request must never postMessage");
+
+// 3. In-flight XHR abort() fires abort + loadend immediately.
+{
+  const xhr = new win.XMLHttpRequest();
+  const events = [];
+  xhr.addEventListener("abort", () => events.push("abort"));
+  xhr.addEventListener("loadend", () => events.push("loadend"));
+  xhr.open("GET", "/demo-item");
+  xhr.send();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.length, 1);
+  xhr.abort();
+  assert.deepEqual(events, ["abort", "loadend"]);
+  assert.equal(xhr.readyState, 4);
+  assert.equal(xhr.status, 0);
+}
+
+// 4. Re-opening an XHR cancels previous request without polluting the new open().
+{
+  const xhr = new win.XMLHttpRequest();
+  const events = [];
+  xhr.addEventListener("abort", () => events.push("abort"));
+  xhr.addEventListener("load", () => events.push("load"));
+  xhr.open("GET", "/demo-item");
+  xhr.send();
+  await new Promise((r) => setTimeout(r, 10));
+  const firstId = posted[posted.length - 1].id;
+  xhr.open("GET", "/demo-item");
+  assert.equal(xhr.readyState, 1);
+  xhr.send();
+  await new Promise((r) => setTimeout(r, 10));
+  const secondId = posted[posted.length - 1].id;
+  assert.notEqual(firstId, secondId);
+  // Stale response for firstId must be ignored; secondId resolves normally.
+  port.onmessage({ data: { id: firstId, response: { status: 500, bodyBase64: "", contentType: "text/plain" } } });
+  port.onmessage({ data: { id: secondId, response: { status: 200, bodyBase64: Buffer.from("ok").toString("base64"), contentType: "text/plain" } } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events, ["load"]);
+  assert.equal(xhr.status, 200);
+  assert.equal(xhr.responseText, "ok");
+}
+
+console.log("PLUGIN_PAGE_BRIDGE_TESTS_OK");
+`
+	require.NoError(t, os.WriteFile(scriptPath, []byte(harness), 0o600))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "node", scriptPath, bridgePath).CombinedOutput()
+	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "PLUGIN_PAGE_BRIDGE_TESTS_OK")
+}

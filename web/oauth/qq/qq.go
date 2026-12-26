@@ -5,11 +5,32 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/web/oauth/factory"
 )
+
+func validateAggregationURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("aggregation URL is not configured")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", fmt.Errorf("aggregation URL must be a valid HTTPS URL without credentials, query, or fragment")
+	}
+	return trimmed, nil
+}
+
+func (q *QQ) configuredLoginType() string {
+	if loginType := strings.TrimSpace(q.Addition.LoginType); loginType != "" {
+		return loginType
+	}
+	return "qq"
+}
 
 func (q *QQ) GetName() string {
 	return "qq"
@@ -21,6 +42,10 @@ func (q *QQ) GetConfiguration() factory.Configuration {
 
 func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 	if q.stateStore == nil {
+		return "", ""
+	}
+	baseURL, err := validateAggregationURL(q.Addition.AggregationURL)
+	if err != nil {
 		return "", ""
 	}
 	state := utils.GenerateRandomString(16)
@@ -36,10 +61,10 @@ func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 	// 构建请求QQ聚合登录平台的URL
 	requestURL := fmt.Sprintf(
 		"%s/connect.php?act=login&appid=%s&appkey=%s&type=%s&redirect_uri=%s",
-		q.Addition.AggregationURL,
+		baseURL,
 		url.QueryEscape(q.Addition.AppId),
 		url.QueryEscape(q.Addition.AppKey),
-		url.QueryEscape(q.Addition.LoginType),
+		url.QueryEscape(q.configuredLoginType()),
 		url.QueryEscape(callbackTarget),
 	)
 
@@ -84,21 +109,24 @@ func (q *QQ) consumeState(state string) bool {
 // 例如：http://localhost:25774/api/oauth_callback?type=qq&code=XXXXXXXXXXXXXXXX
 // 然后我们使用code参数向聚合登录平台请求用户信息
 func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string, callbackURI string) (factory.OidcCallback, error) {
-	// 根据文档，回调地址会附带type和code参数
-	code := query["code"]
-	loginType := query["type"]
-
-	// 如果回调中没有type参数，则使用配置中的LoginType
-	if loginType == "" {
-		loginType = q.Addition.LoginType
-	}
-
 	// 验证state防止CSRF攻击，并原子消费防并发重放
 	if q.stateStore == nil {
 		return factory.OidcCallback{}, fmt.Errorf("state cache not initialized")
 	}
 	if !q.consumeState(state) {
 		return factory.OidcCallback{}, fmt.Errorf("invalid state")
+	}
+
+	// 根据文档，回调地址会附带type和code参数；仅允许与配置一致的登录类型
+	code := query["code"]
+	loginType := q.configuredLoginType()
+	if queryType := strings.TrimSpace(query["type"]); queryType != "" && queryType != loginType {
+		return factory.OidcCallback{}, fmt.Errorf("login type mismatch")
+	}
+
+	baseURL, err := validateAggregationURL(q.Addition.AggregationURL)
+	if err != nil {
+		return factory.OidcCallback{}, err
 	}
 
 	// 检查是否提供了Authorization Code
@@ -110,7 +138,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 	// 根据文档，请求URL应为: {AggregationURL}/connect.php?act=callback&appid={appid}&appkey={appkey}&type={登录方式}&code={code}
 	callbackURL := fmt.Sprintf(
 		"%s/connect.php?act=callback&appid=%s&appkey=%s&type=%s&code=%s",
-		q.Addition.AggregationURL,
+		baseURL,
 		url.QueryEscape(q.Addition.AppId),
 		url.QueryEscape(q.Addition.AppKey),
 		url.QueryEscape(loginType),
@@ -164,6 +192,11 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 }
 
 func (q *QQ) Init() error {
+	if strings.TrimSpace(q.Addition.AggregationURL) != "" {
+		if _, err := validateAggregationURL(q.Addition.AggregationURL); err != nil {
+			return err
+		}
+	}
 	q.stateStore = factory.NewStateStore(0, 0)
 	q.httpClient = factory.NewHTTPClient()
 	return nil

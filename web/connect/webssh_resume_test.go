@@ -176,3 +176,53 @@ func testWebSSHTransportResume(t *testing.T, postQuantum bool) {
 	}
 	require.NoError(t, ctx.Err(), "revocation waited for the outer request timeout")
 }
+
+func TestWebSSHNonResumableAttachStopsWhenWorkspaceLocked(t *testing.T) {
+	prevInterval := terminalHeartbeatInterval
+	terminalHeartbeatInterval = 25 * time.Millisecond
+	t.Cleanup(func() { terminalHeartbeatInterval = prevInterval })
+
+	_, user, login := actionFixture(t)
+	agent, _, err := clients.CreateClient()
+	require.NoError(t, err)
+	db := dbcore.GetDBInstance()
+	require.NoError(t, db.Create(&models.ClientPrivilegedRevision{Client: agent, Revision: 1, Config: `{"remote_control_enabled":true,"webssh_enabled":true}`}).Error)
+	require.NoError(t, db.Create(&models.ClientPrivilegedState{Client: agent, ProtocolVersion: 2, AppliedRevision: 1, DesiredRevision: 1}).Error)
+	token, grant, err := workspace.Default.Create(workspace.Binding{UserID: user, Session: login, AgentID: agent, SystemUser: "alice"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = workspace.Default.Lock(token, user, login) })
+	session, err := remotemanagement.Create(agent, user, "", "", nil, grant.Grant)
+	require.NoError(t, err)
+	t.Cleanup(func() { session.Close(websshv1.CloseReason_CLOSE_REASON_CANCELLED) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	assignment, err := remotemanagement.Lease(ctx, agent)
+	require.NoError(t, err)
+	_, handler := websshv1connect.NewWebSSHServiceHandler(&webSSHService{}, connect.WithInterceptors(newPolicyInterceptor()))
+	agentHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		meta := &rpc.ContextMeta{Principal: rpc.NewAgentPrincipal(agent), ClientUUID: agent}
+		handler.ServeHTTP(w, r.WithContext(rpc.NewContextWithMeta(r.Context(), meta)))
+	})
+	server := httptest.NewUnstartedServer(agentHandler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := websshv1connect.NewWebSSHServiceClient(server.Client(), server.URL)
+	stream := client.AttachSession(ctx)
+	stream.RequestHeader().Set(workspace.IdentityHeader, "v1")
+	require.NoError(t, stream.Send(&websshv1.AttachSessionRequest{Message: &websshv1.AttachSessionRequest_Attach{Attach: &websshv1.AgentSessionAttach{
+		AgentId: agent, AssignmentId: assignment.AssignmentId, SessionId: session.ID, AfterCommandSequence: 0, Resumable: false,
+	}}}))
+	require.Eventually(t, func() bool { return session.AgentAttached() }, time.Second, 5*time.Millisecond)
+
+	require.NoError(t, workspace.Default.Lock(token, user, login))
+	frame, err := stream.Receive()
+	if err != nil {
+		require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
+	} else {
+		require.Equal(t, websshv1.CloseReason_CLOSE_REASON_DEADLINE_EXCEEDED.String(), frame.GetCloseReason())
+	}
+	require.Eventually(t, func() bool { return !session.AgentAttached() }, time.Second, 5*time.Millisecond)
+}

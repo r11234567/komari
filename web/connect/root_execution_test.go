@@ -15,6 +15,7 @@ import (
 	agentRuntime "github.com/komari-monitor/komari/web/agent"
 	"github.com/komari-monitor/komari/web/executionapp"
 	"github.com/komari-monitor/komari/web/workspace"
+	"github.com/pquerna/otp/totp"
 	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
 	execv1 "github.com/r11234567/komari-proto/gen/go/komari/exec/v1"
 	workspacev1 "github.com/r11234567/komari-proto/gen/go/komari/workspace/v1"
@@ -191,4 +192,33 @@ func TestRootWorkspaceRejectsDefaultAndRevokesOnWithdrawal(t *testing.T) {
 	require.NoError(t, db.Model(&models.ClientPrivilegedState{}).Where("client = ?", id).Update("desired_revision", 2).Error)
 	_, err = workspace.Default.Check(grant.GrantToken, owner, login, id, false)
 	require.Error(t, err)
+}
+
+func TestExecutionInlineTOTPGrantsSudoAndRejectsBlankCodeEvenWithActiveSudo(t *testing.T) {
+	ctx, _, _ := actionFixture(t)
+	id := rootPolicyNode(t, false)
+	_, ok := credentialaction.SudoActive(ctx)
+	require.False(t, ok, "sudo should start inactive")
+
+	code, err := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Now())
+	require.NoError(t, err)
+	resp, err := (&executionService{}).CreateExecution(ctx, connect.NewRequest(&execv1.CreateExecutionRequest{
+		AgentIds:  []string{id},
+		Command:   "echo inline-totp",
+		TwoFactor: &commonv1.TwoFactorProof{Code: code},
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = executionapp.Cancel(resp.Msg.Execution.ExecutionId, "test cleanup") })
+
+	_, active := credentialaction.SudoActive(ctx)
+	require.True(t, active, "inline TOTP CreateExecution must grant sudo symmetrically with authorization_token")
+
+	// Even with active sudo, execution:create is strict-fresh and must reject empty code/token.
+	_, err = (&executionService{}).CreateExecution(ctx, connect.NewRequest(&execv1.CreateExecutionRequest{
+		AgentIds:  []string{id},
+		Command:   "echo bypass-attempt",
+		TwoFactor: &commonv1.TwoFactorProof{},
+	}))
+	require.Error(t, err)
+	require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
 }

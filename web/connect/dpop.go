@@ -32,10 +32,10 @@ import (
 )
 
 const (
-	maxDPoPNonceEntries    = 65536
-	maxDPoPPerSubject      = 1024
-	maxRefreshNonceEntries = 16384
-	maxRefreshPerSubject   = 256
+	maxDPoPNonceEntries    = 262144
+	maxDPoPPerSubject      = 8192
+	maxRefreshNonceEntries = 65536
+	maxRefreshPerSubject   = 64
 	maxNonceLength         = 128
 	maxDPoPBodyBytes       = 10 << 20
 	maxDPoPJWTBytes        = 16 << 10
@@ -82,11 +82,19 @@ func (r *replayCache) pruneLocked(now time.Time) {
 	}
 }
 
-func (r *replayCache) CheckAndRecord(subject, nonce string, ttl time.Duration) bool {
+type replayCheckResult uint8
+
+const (
+	replayAccepted replayCheckResult = iota
+	replayDuplicate
+	replayCapacityExceeded
+)
+
+func (r *replayCache) checkAndRecord(subject, nonce string, ttl time.Duration) replayCheckResult {
 	subject = strings.TrimSpace(subject)
 	nonce = strings.TrimSpace(nonce)
 	if subject == "" || nonce == "" || len(nonce) > maxNonceLength {
-		return false
+		return replayDuplicate
 	}
 	key := subject + "\x00" + nonce
 
@@ -96,7 +104,7 @@ func (r *replayCache) CheckAndRecord(subject, nonce string, ttl time.Duration) b
 	now := time.Now()
 	if existing, exists := r.entries[key]; exists {
 		if now.Before(existing.expires) {
-			return false
+			return replayDuplicate
 		}
 		delete(r.entries, key)
 		if r.perSubject[existing.subject] <= 1 {
@@ -109,13 +117,17 @@ func (r *replayCache) CheckAndRecord(subject, nonce string, ttl time.Duration) b
 	if r.perSubject[subject] >= r.maxPerSubject || len(r.entries) >= r.maxTotal {
 		r.pruneLocked(now)
 		if r.perSubject[subject] >= r.maxPerSubject || len(r.entries) >= r.maxTotal {
-			return false
+			return replayCapacityExceeded
 		}
 	}
 
 	r.entries[key] = replayEntry{subject: subject, expires: now.Add(ttl)}
 	r.perSubject[subject]++
-	return true
+	return replayAccepted
+}
+
+func (r *replayCache) CheckAndRecord(subject, nonce string, ttl time.Duration) bool {
+	return r.checkAndRecord(subject, nonce, ttl) == replayAccepted
 }
 
 func (r *replayCache) Cleanup() {
@@ -485,11 +497,14 @@ func verifyRFC9449DPoP(c *gin.Context, agentID string, pubKey []byte, rawJWT str
 	}
 
 	jtiTTL := time.Until(time.Unix(claims.IAT, 0).Add(125 * time.Second))
-	if jtiTTL < 120*time.Second {
-		jtiTTL = 120 * time.Second
+	if jtiTTL < 5*time.Second {
+		jtiTTL = 5 * time.Second
 	}
-	if !dpopReplayCache.CheckAndRecord(agentID, claims.JTI, jtiTTL) {
+	switch dpopReplayCache.checkAndRecord(agentID, claims.JTI, jtiTTL) {
+	case replayDuplicate:
 		return errors.New("dpop: jti replay detected")
+	case replayCapacityExceeded:
+		return errors.New("dpop: replay cache capacity exceeded")
 	}
 	if !agenttransport.AuthenticateSession(c.Request.Context(), agentID) {
 		return errors.New("dpop: Agent session is unavailable")
@@ -569,11 +584,14 @@ func verifyLegacyDPoP(c *gin.Context, agentID string, pubKey ed25519.PublicKey, 
 	// Record nonce only after signature verification succeeds so an attacker
 	// without the enrolled private key cannot pollute or exhaust replay capacity.
 	nonceTTL := time.Until(time.Unix(ts, 0).Add(125 * time.Second))
-	if nonceTTL < 120*time.Second {
-		nonceTTL = 120 * time.Second
+	if nonceTTL < 5*time.Second {
+		nonceTTL = 5 * time.Second
 	}
-	if !dpopReplayCache.CheckAndRecord(agentID, nonce, nonceTTL) {
+	switch dpopReplayCache.checkAndRecord(agentID, nonce, nonceTTL) {
+	case replayDuplicate:
 		return errors.New("dpop: nonce replay detected")
+	case replayCapacityExceeded:
+		return errors.New("dpop: replay cache capacity exceeded")
 	}
 
 	return nil
