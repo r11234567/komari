@@ -347,3 +347,145 @@ func TestShutdownContextCancelsInFlightAndRejectsNewDigestDuringFlush(t *testing
 		t.Fatalf("expected pre-shutdown digest batch to flush once, got %d", flushDelivered.Load())
 	}
 }
+
+func TestSendTestEventToContextHonorsCallerCancellation(t *testing.T) {
+	ch := &lockFreeBlockingChannel{entered: make(chan struct{}), release: make(chan struct{})}
+	prevLoad := loadNotificationSettings
+	prevAudit := writeSendAudit
+	if err := RegisterNotificationChannel("test-sendtest-cancel", models.Configuration{}, ch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = UnregisterNotificationChannel("test-sendtest-cancel")
+		loadNotificationSettings = prevLoad
+		writeSendAudit = prevAudit
+		resetShutdownContext()
+	})
+	resetShutdownContext()
+	writeSendAudit = func(string, string, string, string, map[string]string) {}
+	loadNotificationSettings = func(map[string]any) (map[string]any, error) {
+		return map[string]any{
+			config.NotificationEnabledKey:       false,
+			config.NotificationTemplateKey:      "{{message}}",
+			config.NotificationDigestEnabledKey: false,
+			config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- SendTestEventToContext(ctx, "test-sendtest-cancel", models.EventMessage{Event: "Test", Message: "hi"})
+	}()
+	<-ch.entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendTestEventToContext err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SendTestEventToContext did not abort when caller ctx canceled")
+	}
+	if activeShutdownContext().Err() != nil {
+		t.Fatal("caller cancellation must not cancel global shutdown context")
+	}
+}
+
+func TestSendNotificationContextHonorsCallerCancellation(t *testing.T) {
+	t.Run("routed", func(t *testing.T) {
+		ch := &lockFreeBlockingChannel{entered: make(chan struct{}), release: make(chan struct{})}
+		prevLoad := loadNotificationSettings
+		prevAudit := writeSendAudit
+		prevRoutes := channelsForKind
+		if err := RegisterNotificationChannel("test-sendnote-routed", models.Configuration{}, ch); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = UnregisterNotificationChannel("test-sendnote-routed")
+			loadNotificationSettings = prevLoad
+			writeSendAudit = prevAudit
+			channelsForKind = prevRoutes
+			resetShutdownContext()
+		})
+		resetShutdownContext()
+		writeSendAudit = func(string, string, string, string, map[string]string) {}
+		loadNotificationSettings = func(map[string]any) (map[string]any, error) {
+			return map[string]any{
+				config.NotificationEnabledKey:       true,
+				config.NotificationTemplateKey:      "{{message}}",
+				config.NotificationDigestEnabledKey: false,
+				config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+			}, nil
+		}
+		channelsForKind = func(string) ([]string, error) { return []string{"test-sendnote-routed"}, nil }
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- SendNotificationContext(ctx, models.EventMessage{Kind: KindLogin, Event: "Login", Message: "hi"})
+		}()
+		<-ch.entered
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("SendNotificationContext err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("SendNotificationContext (routed) did not abort on caller cancel")
+		}
+	})
+
+	t.Run("legacy-empty-kind", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := SendNotificationContext(ctx, models.EventMessage{Event: "CustomLegacy", Message: "hi"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendNotificationContext with canceled ctx = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestSendRoutedChannelContextHonorsCallerCancellation(t *testing.T) {
+	ch := &lockFreeBlockingChannel{entered: make(chan struct{}), release: make(chan struct{})}
+	prevLoad := loadNotificationSettings
+	prevAudit := writeSendAudit
+	prevRoutes := channelsForKind
+	if err := RegisterNotificationChannel("test-routed-ch-cancel", models.Configuration{}, ch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = UnregisterNotificationChannel("test-routed-ch-cancel")
+		loadNotificationSettings = prevLoad
+		writeSendAudit = prevAudit
+		channelsForKind = prevRoutes
+		resetShutdownContext()
+	})
+	resetShutdownContext()
+	writeSendAudit = func(string, string, string, string, map[string]string) {}
+	loadNotificationSettings = func(map[string]any) (map[string]any, error) {
+		return map[string]any{
+			config.NotificationEnabledKey:       true,
+			config.NotificationTemplateKey:      "{{message}}",
+			config.NotificationDigestEnabledKey: false,
+			config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+		}, nil
+	}
+	channelsForKind = func(string) ([]string, error) { return []string{"test-routed-ch-cancel"}, nil }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- SendRoutedChannelContext(ctx, models.EventMessage{Kind: KindTraffic, Event: "Traffic", Message: "hi"}, "test-routed-ch-cancel")
+	}()
+	<-ch.entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendRoutedChannelContext err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SendRoutedChannelContext did not abort when caller ctx canceled")
+	}
+}

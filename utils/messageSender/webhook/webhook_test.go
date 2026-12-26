@@ -201,3 +201,90 @@ func TestSendPOSTFormURLEncodingViaCustomHeader(t *testing.T) {
 		t.Fatalf("unexpected form body %q -> %v", gotBody, values)
 	}
 }
+
+func TestSendPOSTConflictingCaseContentTypeHeadersDeterministic(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "settings.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	config.SetDb(db)
+	if err := config.Set(config.SSRFProtectionEnabledKey, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotBody string
+	var gotCT string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	sender := &WebhookSender{}
+	note := messageSender.Notification{
+		Title:   "t\n1",
+		Message: "a&b=1\nline2",
+	}
+
+	cases := []struct {
+		name     string
+		headers  string
+		wantCT   string
+		wantForm bool
+		wantBody string
+	}{
+		{
+			name:     "form-last-wins",
+			headers:  `{"content-type":"application/json","Content-Type":"application/x-www-form-urlencoded"}`,
+			wantCT:   "application/x-www-form-urlencoded",
+			wantForm: true,
+		},
+		{
+			name:     "json-last-wins",
+			headers:  `{"Content-Type":"application/x-www-form-urlencoded","content-type":"application/json"}`,
+			wantCT:   "application/json",
+			wantBody: `{"title":"t\u000A1","message":"a&b=1\u000Aline2"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 50 {
+				bodyTmpl := `{"title":"{{title}}","message":"{{message}}"}`
+				if tc.wantForm {
+					bodyTmpl = `title={{title}}&message={{message}}`
+				}
+				err := sender.Send(context.Background(), note, map[string]any{
+					"url":     server.URL,
+					"method":  "POST",
+					"headers": tc.headers,
+					"body":    bodyTmpl,
+				})
+				if err != nil {
+					t.Fatalf("iter %d Send: %v", i, err)
+				}
+				if gotCT != tc.wantCT {
+					t.Fatalf("iter %d Content-Type = %q, want %q", i, gotCT, tc.wantCT)
+				}
+				if tc.wantForm {
+					if !strings.Contains(gotBody, "%0A") || strings.Contains(gotBody, `\u000A`) {
+						t.Fatalf("iter %d form body not URL-escaped: %q", i, gotBody)
+					}
+					vals, err := url.ParseQuery(gotBody)
+					if err != nil || vals.Get("title") != note.Title || vals.Get("message") != note.Message {
+						t.Fatalf("iter %d parsed form mismatch: %q -> %v (%v)", i, gotBody, vals, err)
+					}
+				} else if gotBody != tc.wantBody {
+					t.Fatalf("iter %d json body = %q, want %q", i, gotBody, tc.wantBody)
+				}
+			}
+		})
+	}
+}

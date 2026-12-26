@@ -242,10 +242,24 @@ func Initialize() {
 }
 
 func SendNotification(event models.EventMessage) error {
+	return SendNotificationContext(activeShutdownContext(), event)
+}
+
+// SendNotificationContext delivers a legacy or routed notification while
+// honoring both caller cancellation and messageSender shutdown cancellation.
+func SendNotificationContext(ctx context.Context, event models.EventMessage) error {
+	deliveryCtx, cancel := withShutdownContext(ctx)
+	defer cancel()
+	if err := deliveryCtx.Err(); err != nil {
+		return err
+	}
 	if len(event.Clients) > 0 {
-		db := dbcore.GetDBInstance()
+		db := dbcore.GetDBInstance().WithContext(deliveryCtx)
 		eventClients := make([]models.Client, 0, len(event.Clients))
 		for _, c := range event.Clients {
+			if err := deliveryCtx.Err(); err != nil {
+				return err
+			}
 			if c.UUID == "" {
 				continue
 			}
@@ -278,9 +292,9 @@ func SendNotification(event models.EventMessage) error {
 		if event.Time.IsZero() {
 			event.Time = time.Now().UTC()
 		}
-		return deliverTo(name, event, template)
+		return deliverToContext(deliveryCtx, name, event, template)
 	}
-	return SendEvent(event)
+	return SendEventContext(deliveryCtx, event)
 }
 
 // SendTextMessage retains the legacy direct-send API used by integrations.
@@ -435,13 +449,24 @@ func TrafficDeliveryRoute(kind string) ([]string, time.Duration, error) {
 
 // SendRoutedChannel rechecks the current switches, so a pending retry cannot undo a mute.
 func SendRoutedChannel(event models.EventMessage, channel string) error {
+	return SendRoutedChannelContext(activeShutdownContext(), event, channel)
+}
+
+// SendRoutedChannelContext rechecks current switches and delivers to channel
+// while honoring both caller cancellation and messageSender shutdown cancellation.
+func SendRoutedChannelContext(ctx context.Context, event models.EventMessage, channel string) error {
+	deliveryCtx, cancel := withShutdownContext(ctx)
+	defer cancel()
+	if err := deliveryCtx.Err(); err != nil {
+		return err
+	}
 	channels, tmpl, _, err := eventRoute(event.Kind)
 	if err != nil {
 		return err
 	}
 	for _, name := range channels {
 		if name == channel {
-			return deliverPrepared(event, []string{name}, tmpl)
+			return deliverPreparedContext(deliveryCtx, event, []string{name}, tmpl)
 		}
 	}
 	return nil
@@ -450,6 +475,17 @@ func SendRoutedChannel(event models.EventMessage, channel string) error {
 // SendTestEventTo delivers a manual test to one channel.
 // The master notification switch and the route table do not apply.
 func SendTestEventTo(name string, event models.EventMessage) error {
+	return SendTestEventToContext(activeShutdownContext(), name, event)
+}
+
+// SendTestEventToContext delivers a manual test to one channel while honoring
+// both caller cancellation and messageSender shutdown cancellation.
+func SendTestEventToContext(ctx context.Context, name string, event models.EventMessage) error {
+	deliveryCtx, cancel := withShutdownContext(ctx)
+	defer cancel()
+	if err := deliveryCtx.Err(); err != nil {
+		return err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" || name == "none" || name == "empty" {
 		return fmt.Errorf("provider is required")
@@ -466,7 +502,7 @@ func SendTestEventTo(name string, event models.EventMessage) error {
 	if err != nil {
 		template = "{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}"
 	}
-	if err := deliverTo(name, event, template); err != nil {
+	if err := deliverToContext(deliveryCtx, name, event, template); err != nil {
 		writeSendAudit("", "", "error", "audit.event_fail", map[string]string{
 			"event": event.Event,
 			"error": name + ": " + err.Error(),
