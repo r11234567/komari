@@ -13,6 +13,7 @@ func TestStrictFreshHighRiskActions(t *testing.T) {
 		"rescue:create",
 		"enrollment:revoke",
 		"execution:create",
+		"plugin-package:activate",
 	} {
 		if !credentialaction.IsStrictFreshAction(action) {
 			t.Fatalf("high-risk action %q must require a fresh step-up proof", action)
@@ -20,5 +21,8 @@ func TestStrictFreshHighRiskActions(t *testing.T) {
 	}
 	if credentialaction.IsStrictFreshAction("settings:edit") {
 		t.Fatal("settings:edit should still allow 3-minute sudo window")
+	}
+	if credentialaction.IsStrictFreshAction("forensics:export") {
+		t.Fatal("forensics:export should allow 3-minute sudo window")
 	}
 }

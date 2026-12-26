@@ -21,13 +21,34 @@ func TestSudoGraceWindowAndStrictFreshPolicies(t *testing.T) {
 		"rest:POST:/api/admin/2fa/disable",
 		"rest:POST:/api/admin/upload/backup",
 		"rest:POST:/api/admin/upload/init",
+		"rest:POST:/api/admin/agent-credentials/policy",
+		"rest:POST:/api/admin/agent-credentials/node-1/reapprove",
 	} {
 		if !credentialaction.IsStrictFreshResource(res) {
 			t.Fatalf("resource %q must stay strict-fresh", res)
 		}
 	}
-	if credentialaction.IsStrictFreshResource("rest:GET:/api/admin/download/backup") {
-		t.Fatal("backup download should allow 3-min sudo window")
+	if credentialaction.IsStrictFreshResource("rest:POST:/api/admin/agent-credentials//reapprove") {
+		t.Fatal("empty agent segment should not match reapprove strict-fresh pattern")
+	}
+	for _, res := range []string{
+		"rest:GET:/api/admin/download/backup",
+		"rest:POST:/api/admin/settings/https/reload",
+		credentialaction.AccountEntry,
+	} {
+		if credentialaction.IsStrictFreshResource(res) {
+			t.Fatalf("resource %q should allow 3-min sudo window", res)
+		}
+	}
+	meta := credentialaction.StrictFreshPolicyMetadata()
+	for _, action := range meta.Actions {
+		if !credentialaction.IsStrictFreshAction(action) {
+			t.Fatalf("metadata action %q rejected by IsStrictFreshAction", action)
+		}
+	}
+	meta.Actions[0] = "mutated"
+	if credentialaction.StrictFreshPolicyMetadata().Actions[0] == "mutated" {
+		t.Fatal("StrictFreshPolicyMetadata must return a deep copy")
 	}
 
 	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)

@@ -2,9 +2,11 @@ package connectapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
+	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/credentialgateway"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
@@ -22,9 +24,12 @@ func verifyConnectCredential(ctx context.Context, proof *commonv1.TwoFactorProof
 		}
 		return nil
 	}
-	if strings.TrimSpace(proof.GetCode()) == "" && !credentialaction.IsStrictFreshAction(action) {
+	if strings.TrimSpace(proof.GetCode()) == "" {
 		if _, ok := credentialaction.SudoActive(ctx); ok {
-			return nil
+			if !credentialaction.IsStrictFreshAction(action) {
+				return nil
+			}
+			return connect.NewError(connect.CodeUnauthenticated, errors.New("fresh step-up verification is required for this action"))
 		}
 	}
 	if err := verifyConnectTwoFactor(rpc.MetaFromContext(ctx), proof); err != nil {

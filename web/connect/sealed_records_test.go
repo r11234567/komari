@@ -184,8 +184,8 @@ func TestSubmitSealedRecordsBindsRegisteredNode(t *testing.T) {
 		t.Fatalf("invalid archive index: %v", err)
 	}
 	download := connect.NewRequest(wrapperspb.Bytes([]byte(index[0].Name)))
-	if _, err := downloadSealedRecord(admin, download); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("download without fresh credential proof: %v", err)
+	if _, err := downloadSealedRecord(admin, download); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("download without credential proof or sudo: %v", err)
 	}
 	proof := actionAuthorization(t, admin, credential.SensitiveOperation, credentialaction.ScopedResource("forensics:export", index[0].Name))
 	download.Header().Set(credentialaction.Header, proof)
@@ -195,5 +195,11 @@ func TestSubmitSealedRecordsBindsRegisteredNode(t *testing.T) {
 	}
 	if _, err := downloadSealedRecord(admin, download); err == nil {
 		t.Fatal("replayed evidence export confirmation")
+	}
+	// Active sudo window allows headerless export without hitting a legacy empty-header guard.
+	sudoDownload := connect.NewRequest(wrapperspb.Bytes([]byte(index[0].Name)))
+	sudoDown, err := downloadSealedRecord(admin, sudoDownload)
+	if err != nil || !bytes.Equal(sudoDown.Msg.GetValue(), disk) {
+		t.Fatalf("active sudo download failed: %v", err)
 	}
 }

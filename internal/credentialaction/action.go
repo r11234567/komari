@@ -54,36 +54,89 @@ func WithToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, tokenContextKey{}, token)
 }
 
-// IsStrictFreshAction reports whether a Connect/scoped action must always
-// consume a fresh verification proof instead of reusing the 3-minute sudo window.
-func IsStrictFreshAction(action string) bool {
-	switch action {
-	case "privileged:confirm",
+type ResourcePattern struct {
+	Prefix string `json:"prefix"`
+	Suffix string `json:"suffix"`
+}
+
+type StrictFreshPolicy struct {
+	Actions          []string          `json:"actions"`
+	Resources        []string          `json:"resources"`
+	ResourcePrefixes []string          `json:"resource_prefixes"`
+	ResourcePatterns []ResourcePattern `json:"resource_patterns"`
+}
+
+var (
+	strictFreshActions = []string{
+		"privileged:confirm",
 		"api-token:create",
 		"rescue:create",
 		"enrollment:revoke",
-		"execution:create":
-		return true
-	default:
-		return false
+		"execution:create",
+		"plugin-package:activate",
 	}
+	strictFreshResources = []string{
+		LoginSettings,
+		"rest:POST:/api/admin/2fa/disable",
+		"rest:POST:/api/admin/upload/backup",
+		"rest:POST:/api/admin/upload/init",
+		"rest:POST:/api/admin/agent-credentials/policy",
+	}
+	strictFreshResourcePrefixes = []string{
+		"account:password:",
+	}
+	strictFreshResourcePatterns = []ResourcePattern{
+		{Prefix: "rest:POST:/api/admin/agent-credentials/", Suffix: "/reapprove"},
+	}
+)
+
+// StrictFreshPolicyMetadata returns a deep copy of the authoritative strict-fresh
+// policy for serialization to the browser UI (via /api/me).
+func StrictFreshPolicyMetadata() StrictFreshPolicy {
+	actions := append([]string(nil), strictFreshActions...)
+	resources := append([]string(nil), strictFreshResources...)
+	prefixes := append([]string(nil), strictFreshResourcePrefixes...)
+	patterns := append([]ResourcePattern(nil), strictFreshResourcePatterns...)
+	return StrictFreshPolicy{
+		Actions:          actions,
+		Resources:        resources,
+		ResourcePrefixes: prefixes,
+		ResourcePatterns: patterns,
+	}
+}
+
+// IsStrictFreshAction reports whether a Connect/scoped action must always
+// consume a fresh verification proof instead of reusing the 3-minute sudo window.
+func IsStrictFreshAction(action string) bool {
+	for _, item := range strictFreshActions {
+		if action == item {
+			return true
+		}
+	}
+	return false
 }
 
 // IsStrictFreshResource reports whether a REST/credential resource must always
 // consume a fresh verification proof instead of reusing the 3-minute sudo window.
 func IsStrictFreshResource(resource string) bool {
-	if strings.HasPrefix(resource, "account:password:") {
-		return true
+	for _, prefix := range strictFreshResourcePrefixes {
+		if strings.HasPrefix(resource, prefix) {
+			return true
+		}
 	}
-	switch resource {
-	case LoginSettings,
-		"rest:POST:/api/admin/2fa/disable",
-		"rest:POST:/api/admin/upload/backup",
-		"rest:POST:/api/admin/upload/init":
-		return true
-	default:
-		return false
+	for _, item := range strictFreshResources {
+		if resource == item {
+			return true
+		}
 	}
+	for _, pattern := range strictFreshResourcePatterns {
+		if len(resource) > len(pattern.Prefix)+len(pattern.Suffix) &&
+			strings.HasPrefix(resource, pattern.Prefix) &&
+			strings.HasSuffix(resource, pattern.Suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func SudoActive(ctx context.Context) (time.Time, bool) {
@@ -103,10 +156,11 @@ func GrantSudo(ctx context.Context) time.Time {
 func RequireAction(ctx context.Context, action string, targets ...string) error {
 	token, _ := ctx.Value(tokenContextKey{}).(string)
 	if token == "" {
-		if !IsStrictFreshAction(action) {
-			if _, ok := SudoActive(ctx); ok {
+		if _, ok := SudoActive(ctx); ok {
+			if !IsStrictFreshAction(action) {
 				return nil
 			}
+			return errors.New("fresh step-up verification is required for this action")
 		}
 		return errors.New("verify this administrative action before continuing")
 	}

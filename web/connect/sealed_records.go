@@ -18,7 +18,6 @@ import (
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/enrollment"
-	"github.com/komari-monitor/komari/internal/credentialaction"
 	"github.com/komari-monitor/komari/internal/diagnosticrecords"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/r11234567/komari-proto/diagnostics"
@@ -185,9 +184,6 @@ func downloadSealedRecord(ctx context.Context, request *connect.Request[wrappers
 	}
 	if !diagnosticrecords.ValidName(name) {
 		return nil, connectError(connect.CodeInvalidArgument, nil)
-	}
-	if request.Header().Get(credentialaction.Header) == "" {
-		return nil, connectError(connect.CodePermissionDenied, errors.New("fresh credential authorization is required"))
 	}
 	if err := verifyConnectHeaderCredential(ctx, request.Header(), "forensics:export", name); err != nil {
 		return nil, err
