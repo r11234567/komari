@@ -550,6 +550,15 @@ func vacuumSQLiteConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+func optimizeSQLite(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("metric: acquire sqlite connection for optimize: %w", err)
+	}
+	defer conn.Close()
+	return optimizeSQLiteConn(ctx, conn)
+}
+
 func optimizeSQLiteConn(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, sqliteOptimizeSQL); err != nil {
 		return fmt.Errorf("metric: optimize sqlite query planner: %w", err)
