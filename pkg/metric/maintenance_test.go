@@ -2,6 +2,7 @@ package metric
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -131,6 +132,70 @@ func TestSQLiteCheckpointWALTruncatesSidecarWithoutVacuum(t *testing.T) {
 	}
 	if payloadBytes != 4194304 {
 		t.Fatalf("checkpoint payload bytes = %d, want 4194304", payloadBytes)
+	}
+}
+
+func TestSQLiteReclaimSpaceDefersFastWithoutGrowingWALWhenReaderHoldsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := Open(ctx, SQLiteInDir(dir, WithSQLiteWALAutoCheckpoint(1_000_000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TABLE maint_fixture (id INTEGER PRIMARY KEY, payload BLOB NOT NULL); INSERT INTO maint_fixture (payload) VALUES (zeroblob(16384));`); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(filepath.Join(dir, "metrics.db"))+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM maint_fixture").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO maint_fixture (payload) VALUES (zeroblob(32768))`); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := store.SQLiteFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	reclaimErr := store.ReclaimSpace(ctx)
+	elapsed := time.Since(start)
+	after, err := store.SQLiteFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !errors.Is(reclaimErr, ErrSQLiteReclaimDeferred) {
+		t.Fatalf("ReclaimSpace err = %v, want ErrSQLiteReclaimDeferred", reclaimErr)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("ReclaimSpace blocked %v (>= 3s); short busy_timeout override did not apply", elapsed)
+	}
+	if after.WAL > before.WAL {
+		t.Fatalf("deferred reclaim appended WAL frames: before=%+v after=%+v", before, after)
+	}
+	var busyTimeout int
+	if err := store.db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout was not restored: got %d, want 5000", busyTimeout)
 	}
 }
 

@@ -92,6 +92,9 @@ func (s *privilegedDeliveryService) WatchPrivilegedDelivery(ctx context.Context,
 	if rescue && req.Header().Get("X-Komari-Rescue-SSH-Window") == "v1" {
 		windowEnrollmentKey, err = enrollment.RescueWatchEnrollmentKey(ctx, agentID, token)
 		if err != nil {
+			if enrollment.IsStorageError(err) {
+				return connectError(connect.CodeUnavailable, errors.New("authentication storage temporarily unavailable"))
+			}
 			return connectError(connect.CodeUnauthenticated, err)
 		}
 	}
@@ -103,11 +106,18 @@ func (s *privilegedDeliveryService) WatchPrivilegedDelivery(ctx context.Context,
 			// A live stream must not outlive revocation or replacement of the
 			// credential that opened it. Reauthentication uses current DB state.
 			id, e := enrollment.ResolveAccessToken(token)
+			if e != nil && enrollment.IsStorageError(e) {
+				unsubscribe()
+				return connectError(connect.CodeUnavailable, errors.New("authentication storage temporarily unavailable"))
+			}
 			if e != nil || id != agentID {
 				unsubscribe()
 				if windowEnrollmentKey != "" {
 					withdrawn, checkErr := enrollment.RescueWatchEnrollmentWithdrawn(ctx, agentID, windowEnrollmentKey)
 					if checkErr != nil {
+						if enrollment.IsStorageError(checkErr) {
+							return connectError(connect.CodeUnavailable, errors.New("authentication storage temporarily unavailable"))
+						}
 						return connectError(connect.CodeInternal, checkErr)
 					}
 					if withdrawn {

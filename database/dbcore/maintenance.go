@@ -77,15 +77,56 @@ func StorageFiles() (SQLiteFileSizes, error) {
 }
 
 const (
-	walCheckpointMaxAttempts = 5
-	walCheckpointRetryDelay  = 150 * time.Millisecond
+	walCheckpointMaxAttempts   = 3
+	walCheckpointBusyTimeoutMS = 250
+	walCheckpointRetryDelay    = 100 * time.Millisecond
+	sqliteVacuumBusyTimeoutMS  = 1000
 )
 
-var errSQLiteCheckpointBusy = errors.New("sqlite WAL checkpoint busy")
+// ErrSQLiteReclaimDeferred reports that TRUNCATE checkpoint or VACUUM could not
+// proceed because active readers held a WAL snapshot within the bounded busy
+// budget. A passive checkpoint and shrink_memory ran instead (without writing
+// incremental_vacuum frames into the pinned WAL), so the caller must NOT report
+// full reclamation success.
+var ErrSQLiteReclaimDeferred = errors.New("sqlite vacuum deferred: active readers hold WAL snapshot; passive checkpoint completed, retry when quieter")
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database is busy") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func setSQLiteBusyTimeout(ctx context.Context, conn *sql.Conn, timeoutMS int) func() {
+	original := 5000
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&original); err != nil {
+		original = 5000
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", timeoutMS)); err != nil {
+		return func() {}
+	}
+	return func() {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(restoreCtx, fmt.Sprintf("PRAGMA busy_timeout = %d", original))
+	}
+}
+
+func passiveCheckpointAndShrink(ctx context.Context, conn *sql.Conn) {
+	// Never run PRAGMA incremental_vacuum while a reader pins the WAL: it
+	// appends new frames into the WAL and makes disk usage grow instead.
+	_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
+}
 
 // ReclaimSpace checkpoints the main database WAL and rewrites the SQLite file.
-// If concurrent readers keep TRUNCATE busy after bounded retries, it falls
-// back to a non-blocking PASSIVE checkpoint + incremental vacuum + shrink_memory.
+// It uses short per-connection busy_timeout overrides so active readers fail
+// fast into a passive checkpoint + shrink_memory instead of blocking 25s+.
 func ReclaimSpace(ctx context.Context) error {
 	if !flags.IsSQLite() {
 		return errors.New("main database maintenance is only supported for SQLite")
@@ -98,38 +139,64 @@ func ReclaimSpace(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get main database connection: %w", err)
 	}
-	if err := checkpointSQLiteWAL(ctx, db); err != nil {
-		if errors.Is(err, errSQLiteCheckpointBusy) {
-			return fallbackSQLiteReclaim(ctx, db)
-		}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire main database connection: %w", err)
+	}
+	defer conn.Close()
+
+	if err := checkpointSQLiteWALConn(ctx, conn); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, "VACUUM"); err != nil {
-		return fmt.Errorf("vacuum main database: %w", err)
+	if err := vacuumSQLiteConn(ctx, conn); err != nil {
+		return err
 	}
-	if err := checkpointSQLiteWAL(ctx, db); err != nil {
-		if errors.Is(err, errSQLiteCheckpointBusy) {
-			return fallbackSQLiteReclaim(ctx, db)
+	if err := checkpointSQLiteWALConn(ctx, conn); err != nil {
+		// VACUUM already compacted the main DB file; if a new reader arrived
+		// during the post-VACUUM truncate checkpoint, passive checkpoint +
+		// shrink_memory already ran.
+		if errors.Is(err, ErrSQLiteReclaimDeferred) {
+			return nil
 		}
 		return err
 	}
 	return nil
 }
 
-func fallbackSQLiteReclaim(ctx context.Context, db *sql.DB) error {
-	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
-	_, _ = db.ExecContext(ctx, "PRAGMA incremental_vacuum(2048)")
-	_, _ = db.ExecContext(ctx, "PRAGMA shrink_memory")
+func vacuumSQLiteConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, sqliteVacuumBusyTimeoutMS)
+	defer restore()
+	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
+		if isSQLiteBusyError(err) {
+			passiveCheckpointAndShrink(ctx, conn)
+			return fmt.Errorf("%w: %v", ErrSQLiteReclaimDeferred, err)
+		}
+		return fmt.Errorf("vacuum main database: %w", err)
+	}
 	return nil
 }
 
 func checkpointSQLiteWAL(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire main database connection for checkpoint: %w", err)
+	}
+	defer conn.Close()
+	return checkpointSQLiteWALConn(ctx, conn)
+}
+
+func checkpointSQLiteWALConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, walCheckpointBusyTimeoutMS)
+	defer restore()
 	var busy, logFrames, checkpointedFrames int
 	for attempt := 1; attempt <= walCheckpointMaxAttempts; attempt++ {
-		if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
-			return fmt.Errorf("checkpoint main database WAL: %w", err)
-		}
-		if busy == 0 {
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+			if isSQLiteBusyError(err) {
+				busy = 1
+			} else {
+				return fmt.Errorf("checkpoint main database WAL: %w", err)
+			}
+		} else if busy == 0 {
 			return nil
 		}
 		if attempt < walCheckpointMaxAttempts {
@@ -142,7 +209,8 @@ func checkpointSQLiteWAL(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
-	return fmt.Errorf("%w (%d log frames, %d checkpointed)", errSQLiteCheckpointBusy, logFrames, checkpointedFrames)
+	passiveCheckpointAndShrink(ctx, conn)
+	return fmt.Errorf("%w (%d log frames, %d checkpointed)", ErrSQLiteReclaimDeferred, logFrames, checkpointedFrames)
 }
 
 func sqliteFileSetSize(dsn string) (int64, error) {
