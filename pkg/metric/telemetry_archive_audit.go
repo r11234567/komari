@@ -34,14 +34,14 @@ type ArchiveAuditStatus struct {
 
 type archiveAuditRun struct {
 	sync.Mutex
-	published atomic.Pointer[ArchiveAuditStatus]
-	running   bool
-	previous  ArchiveAuditStatus
-	current   ArchiveAuditStatus
-	after     string
-	segment   *telemetrySegment
-	index     *telemetryArchiveIndex
-	frame     int
+	published   atomic.Pointer[ArchiveAuditStatus]
+	running     bool
+	previous    ArchiveAuditStatus
+	current     ArchiveAuditStatus
+	after       string
+	segment     *telemetrySegment
+	index       *telemetryArchiveIndex
+	frame       int
 	disk        bool
 	pendingPath string
 	dirs        []archiveAuditDirectory
