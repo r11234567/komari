@@ -38,10 +38,21 @@ type postPresenceEntry struct {
 	generation uint64 // 每次 Reset 递增，用于回调中判断是否为过期的旧回调
 }
 
+type observedIntervalState struct {
+	lastReportAt time.Time
+	interval     time.Duration
+}
+
+const (
+	minObservedReportInterval = 10 * time.Second
+	maxObservedReportInterval = 10 * time.Minute
+)
+
 var (
-	postPresenceMu       sync.Mutex
-	postPresenceStates   = make(map[string]*postPresenceEntry)
-	agentReportIntervals sync.Map // map[string]time.Duration
+	postPresenceMu         sync.Mutex
+	postPresenceStates     = make(map[string]*postPresenceEntry)
+	agentObservedIntervals = make(map[string]observedIntervalState)
+	agentReportIntervals   sync.Map // map[string]time.Duration
 )
 
 // SetAgentReportInterval records an Agent's effective report interval so
@@ -54,28 +65,71 @@ func SetAgentReportInterval(uuid string, interval time.Duration) {
 	agentReportIntervals.Store(uuid, interval)
 }
 
-func presenceTTLFor(uuid string) time.Duration {
-	if v, ok := agentReportIntervals.Load(uuid); ok {
-		if interval, ok := v.(time.Duration); ok && interval > 0 {
-			ttl := interval*3 + 15*time.Second
-			if ttl < postPresenceTTL {
-				return postPresenceTTL
-			}
-			if ttl > maxPostPresenceTTL {
-				return maxPostPresenceTTL
-			}
-			return ttl
+// ForgetAgentPresence clears cached timers, configured intervals, and observed
+// report cadence for a deleted client so state never leaks across UUID lifetimes.
+func ForgetAgentPresence(uuid string) {
+	if uuid == "" {
+		return
+	}
+	postPresenceMu.Lock()
+	if entry, ok := postPresenceStates[uuid]; ok {
+		entry.generation++
+		entry.timer.Stop()
+		delete(postPresenceStates, uuid)
+	}
+	delete(agentObservedIntervals, uuid)
+	postPresenceMu.Unlock()
+	agentReportIntervals.Delete(uuid)
+}
+
+func recordObservedReportGapLocked(uuid string, now time.Time) {
+	obs := agentObservedIntervals[uuid]
+	if !obs.lastReportAt.IsZero() {
+		gap := now.Sub(obs.lastReportAt)
+		if gap > minObservedReportInterval && gap <= maxObservedReportInterval {
+			obs.interval = gap
 		}
 	}
-	return postPresenceTTL
+	obs.lastReportAt = now
+	agentObservedIntervals[uuid] = obs
+}
+
+func presenceTTLForLocked(uuid string) time.Duration {
+	var effective time.Duration
+	if v, ok := agentReportIntervals.Load(uuid); ok {
+		if interval, ok := v.(time.Duration); ok && interval > effective {
+			effective = interval
+		}
+	}
+	if obs, ok := agentObservedIntervals[uuid]; ok && obs.interval > effective {
+		effective = obs.interval
+	}
+	if effective <= 0 {
+		return postPresenceTTL
+	}
+	ttl := effective*3 + 15*time.Second
+	if ttl < postPresenceTTL {
+		return postPresenceTTL
+	}
+	if ttl > maxPostPresenceTTL {
+		return maxPostPresenceTTL
+	}
+	return ttl
+}
+
+func presenceTTLFor(uuid string) time.Duration {
+	postPresenceMu.Lock()
+	defer postPresenceMu.Unlock()
+	return presenceTTLForLocked(uuid)
 }
 
 // refreshPostPresence 管理 HTTP POST 上报者的在线/离线状态。
 // 每次 POST 刷新 TTL 定时器；定时器到期后触发离线通知。
 func refreshPostPresence(uuid string) {
-	ttl := presenceTTLFor(uuid)
 	postPresenceMu.Lock()
 	defer postPresenceMu.Unlock()
+	recordObservedReportGapLocked(uuid, time.Now())
+	ttl := presenceTTLForLocked(uuid)
 
 	if entry, exists := postPresenceStates[uuid]; exists {
 		// 已在线：递增 generation 使可能正在执行的旧回调失效

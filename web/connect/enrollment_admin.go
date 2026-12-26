@@ -28,6 +28,7 @@ import (
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/bindticket"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	clientapi "github.com/komari-monitor/komari/web/api/client"
 	deploymentapp "github.com/komari-monitor/komari/web/deployment"
 	"github.com/komari-monitor/komari/web/security"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
@@ -235,6 +236,7 @@ func (s *enrollmentAdminService) ApproveEnrollment(ctx context.Context, req *con
 		if created {
 			// A just-created machine that cannot be bound to the request is
 			// cleaned up rather than left as a ghost in the panel.
+			clientapi.ForgetAgentPresence(clientUUID)
 			_ = clients.DeleteClient(clientUUID)
 		}
 		return nil, connectError(connect.CodeFailedPrecondition, err)

@@ -35,6 +35,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils"
 	agentRuntime "github.com/komari-monitor/komari/web/agent"
+	clientapi "github.com/komari-monitor/komari/web/api/client"
 	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
@@ -155,6 +156,7 @@ func (s *enrollmentService) BeginEnrollment(ctx context.Context, req *connect.Re
 			return nil, connectError(connect.CodeInternal, createErr)
 		}
 		if _, approveErr := enrollment.Approve(attempt.UserCode, newUUID, preauthAdmin, true); approveErr != nil {
+			clientapi.ForgetAgentPresence(newUUID)
 			_ = clients.DeleteClient(newUUID)
 			enrollment.RefundPreauth(preauthToken)
 			return nil, connectError(connect.CodeFailedPrecondition, approveErr)

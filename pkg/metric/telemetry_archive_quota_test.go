@@ -146,3 +146,46 @@ func TestArchiveAuditPreservesPendingPathOnTransientError(t *testing.T) {
 		t.Fatalf("unexpected audit status after resume: %+v", status)
 	}
 }
+
+func TestReclaimSpaceSingleConnWithTelemetryDoesNotDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	dsn := filepath.Join(dir, "metrics-single-conn.db")
+	archiveDir := filepath.Join(dir, "archive")
+
+	store, err := Open(
+		context.Background(),
+		SQLite(dsn, WithRetiredLegacyStorage(), WithSQLiteProfile(SQLiteProfileDurable), WithMaxOpenConns(1)),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.EnableTelemetry(context.Background(), TelemetryConfig{
+		ArchiveDirectory: archiveDir,
+		RawWindow:        15 * time.Minute,
+		SegmentDuration:  time.Hour,
+		MaxHotBytes:      4 << 20,
+		MaxArchiveBytes:  64 << 20,
+	}); err != nil {
+		t.Fatalf("EnableTelemetry: %v", err)
+	}
+
+	staleOrphan := filepath.Join(archiveDir, "stale-orphan-reclaim.jsonl.zst")
+	if err := os.WriteFile(staleOrphan, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twoHoursAgo := time.Now().UTC().Add(-2 * time.Hour)
+	if err := os.Chtimes(staleOrphan, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := store.ReclaimSpace(ctx); err != nil {
+		t.Fatalf("ReclaimSpace deadlocked or failed on MaxOpenConns=1: %v", err)
+	}
+	if _, err := os.Stat(staleOrphan); !os.IsNotExist(err) {
+		t.Fatalf("expected ReclaimSpace to prune stale orphan archive after releasing sole conn, stat err=%v", err)
+	}
+}

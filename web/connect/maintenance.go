@@ -219,14 +219,23 @@ func (s *maintenanceService) VacuumDatabase(ctx context.Context, req *connect.Re
 		message, level = "database space reclaim completed with errors", "error"
 	}
 	auditMaintenance(ctx, message, level)
-	return connect.NewResponse(&adminv1.VacuumDatabaseResponse{Result: &adminv1.DatabaseMaintenance{
+	return connect.NewResponse(&adminv1.VacuumDatabaseResponse{Result: maintenanceReportToProto(report)}), nil
+}
+
+func maintenanceReportToProto(report jsonRpc.DatabaseMaintenanceReport) *adminv1.DatabaseMaintenance {
+	result := &adminv1.DatabaseMaintenance{
 		BeforeBytes:  report.Before,
 		AfterBytes:   report.After,
 		SizeBytes:    report.Size,
 		AllSucceeded: report.AllSucceeded,
+		Deferred:     report.AllFailuresDeferred(),
 		Main:         maintenanceResultToProto(report.Main),
 		Monitoring:   maintenanceResultToProto(report.Monitoring),
-	}}), nil
+	}
+	if report.TrafficEvidence != nil {
+		result.TrafficEvidence = maintenanceResultToProto(*report.TrafficEvidence)
+	}
+	return result
 }
 
 func maintenanceResultToProto(result jsonRpc.DatabaseMaintenanceOutcome) *adminv1.DatabaseMaintenanceResult {
@@ -236,6 +245,7 @@ func maintenanceResultToProto(result jsonRpc.DatabaseMaintenanceOutcome) *adminv
 		BeforeBytes: result.Before,
 		AfterBytes:  result.After,
 		Success:     result.Success,
+		Deferred:    result.Deferred,
 		Error:       result.Error,
 		SizeError:   result.SizeError,
 	}
