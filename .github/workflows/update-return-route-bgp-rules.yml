@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -32,6 +34,26 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add database/tasks/return_route_bgp_prefixes.json
-          git commit -m "chore: update return route BGP rules [skip ci]"
-          git push
+          tmp_file="$(mktemp)"
+          trap 'rm -f "$tmp_file"' EXIT
+          cp database/tasks/return_route_bgp_prefixes.json "$tmp_file"
+          for attempt in 1 2 3; do
+            if [ "$attempt" -gt 1 ]; then
+              git fetch --depth=1 origin main
+              git reset --hard FETCH_HEAD
+              cp "$tmp_file" database/tasks/return_route_bgp_prefixes.json
+              if git diff --quiet -- database/tasks/return_route_bgp_prefixes.json; then
+                exit 0
+              fi
+            fi
+            git add database/tasks/return_route_bgp_prefixes.json
+            git commit -m "chore: update return route BGP rules [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to push updated BGP rules after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
