@@ -153,6 +153,7 @@ func TestVerifyAndRecordStatusAndFallback(t *testing.T) {
 }
 
 func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
+	origStableURL := latestStableReleaseURL
 	origURL := latestReleaseURL
 	origClient := latestReleaseClient
 	resetCache := func() {
@@ -164,6 +165,7 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 		latestCache.mu.Unlock()
 	}
 	t.Cleanup(func() {
+		latestStableReleaseURL = origStableURL
 		latestReleaseURL = origURL
 		latestReleaseClient = origClient
 		resetCache()
@@ -174,6 +176,10 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 	failNext := false
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/latest") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		hits++
 		if failNext {
 			w.WriteHeader(http.StatusBadGateway)
@@ -184,7 +190,8 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	latestReleaseURL = srv.URL
+	latestStableReleaseURL = srv.URL + "/latest"
+	latestReleaseURL = srv.URL + "/list"
 	latestReleaseClient = srv.Client()
 
 	latest, source, _, _ := LatestReleaseInfo(t.Context(), nil)

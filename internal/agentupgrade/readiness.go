@@ -1,13 +1,27 @@
 package agentupgrade
 
 import (
+	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/komari-monitor/komari/pkg/config"
+	logger "github.com/komari-monitor/komari/utils/log"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
+	"gorm.io/gorm"
 )
 
-const PollStallThreshold = 5 * time.Minute
+const (
+	PollStallThreshold    = 5 * time.Minute
+	PollNoStatusThreshold = 2 * time.Minute
+	PollRestartGrace      = 2 * time.Minute
+	PollConfigKey         = "agent_upgrade_polls"
+	CorruptPollsBackupKey = "agent_upgrade_polls_corrupt_backup"
+)
+
+var processStartedAt = time.Now().UTC()
 
 // NodeReadiness summarizes whether a node can currently accept and execute a
 // panel-triggered upgrade without silently hanging.
@@ -27,8 +41,9 @@ type NodeReadiness struct {
 // IntentView extends SignedUpgradeIntent with live poll diagnostics for the admin UI.
 type IntentView struct {
 	SignedUpgradeIntent
-	LastPolledAt string `json:"last_polled_at,omitempty"`
-	PollStalled  bool   `json:"poll_stalled,omitempty"`
+	LastPolledAt    string `json:"last_polled_at,omitempty"`
+	PollStalled     bool   `json:"poll_stalled,omitempty"`
+	PollStallReason string `json:"poll_stall_reason,omitempty"`
 }
 
 // EvaluateNodeReadiness merges live online presence, the Agent's reported
@@ -94,12 +109,15 @@ func EvaluateNodeReadiness(node NodeInfo, online bool, obs *reportv1.Installatio
 }
 
 type pollRecord struct {
-	nonce    string
-	polledAt time.Time
+	Nonce         string    `json:"nonce"`
+	FirstPolledAt time.Time `json:"first_polled_at"`
+	LastPolledAt  time.Time `json:"last_polled_at"`
+	PollCount     int       `json:"poll_count"`
 }
 
 var pollStore = struct {
 	mu      sync.Mutex
+	loaded  bool
 	byAgent map[string]pollRecord
 }{
 	byAgent: make(map[string]pollRecord),
@@ -108,47 +126,132 @@ var pollStore = struct {
 func resetPollStoreForTest() {
 	pollStore.mu.Lock()
 	defer pollStore.mu.Unlock()
+	pollStore.loaded = false
 	pollStore.byAgent = make(map[string]pollRecord)
+}
+
+func ensurePollsLoadedLocked() {
+	if pollStore.loaded {
+		return
+	}
+	raw, err := config.GetAs[string](PollConfigKey, "")
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	if err != nil {
+		if isConfigJSONDecodeError(err) {
+			corruptRaw, _, _ := config.GetRaw(PollConfigKey)
+			logger.Warnf("agent-upgrade", "corrupt outer %s config (%d bytes); quarantining and resetting to empty map: %v", PollConfigKey, len(corruptRaw), err)
+			_ = config.Set(CorruptPollsBackupKey, truncateCorruptBackup(corruptRaw))
+			_ = config.Set(PollConfigKey, "{}")
+			pollStore.loaded = true
+			return
+		}
+		logger.Warnf("agent-upgrade", "failed to load %s config: %v", PollConfigKey, err)
+		return
+	}
+	pollStore.loaded = true
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var stored map[string]pollRecord
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		logger.Warnf("agent-upgrade", "corrupt %s config (%d bytes); quarantining and resetting to empty map: %v", PollConfigKey, len(raw), err)
+		_ = config.Set(CorruptPollsBackupKey, truncateCorruptBackup(raw))
+		_ = config.Set(PollConfigKey, "{}")
+		return
+	}
+	for id, rec := range stored {
+		if _, exists := pollStore.byAgent[id]; !exists {
+			pollStore.byAgent[id] = rec
+		}
+	}
+}
+
+func persistPollsLocked() {
+	encoded, err := json.Marshal(pollStore.byAgent)
+	if err != nil {
+		return
+	}
+	if err := config.Set(PollConfigKey, string(encoded)); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		logger.Warnf("agent-upgrade", "failed to persist %s config: %v", PollConfigKey, err)
+	}
 }
 
 func recordPoll(agentID, nonce string, at time.Time) {
 	if agentID == "" || nonce == "" {
 		return
 	}
+	ts := at.UTC()
 	pollStore.mu.Lock()
-	pollStore.byAgent[agentID] = pollRecord{nonce: nonce, polledAt: at.UTC()}
-	pollStore.mu.Unlock()
+	defer pollStore.mu.Unlock()
+	ensurePollsLoadedLocked()
+	if cur, ok := pollStore.byAgent[agentID]; ok && cur.Nonce == nonce {
+		cur.LastPolledAt = ts
+		cur.PollCount++
+		pollStore.byAgent[agentID] = cur
+		// Persist on PollCount == 2 so repeated polls survive restart without
+		// rewriting SQLite on every subsequent 2-minute tick.
+		if cur.PollCount == 2 {
+			persistPollsLocked()
+		}
+		return
+	}
+	pollStore.byAgent[agentID] = pollRecord{
+		Nonce:         nonce,
+		FirstPolledAt: ts,
+		LastPolledAt:  ts,
+		PollCount:     1,
+	}
+	persistPollsLocked()
 }
 
 func clearPoll(agentID string) {
 	pollStore.mu.Lock()
-	delete(pollStore.byAgent, agentID)
-	pollStore.mu.Unlock()
+	defer pollStore.mu.Unlock()
+	ensurePollsLoadedLocked()
+	if _, ok := pollStore.byAgent[agentID]; ok {
+		delete(pollStore.byAgent, agentID)
+		persistPollsLocked()
+	}
 }
 
-func lookupPoll(agentID, nonce string) time.Time {
+func lookupPollRecord(agentID, nonce string) (pollRecord, bool) {
 	pollStore.mu.Lock()
 	defer pollStore.mu.Unlock()
+	ensurePollsLoadedLocked()
 	rec, ok := pollStore.byAgent[agentID]
-	if !ok || rec.nonce != nonce {
-		return time.Time{}
+	if !ok || rec.Nonce != nonce {
+		return pollRecord{}, false
 	}
-	return rec.polledAt
+	return rec, true
 }
 
 // EnrichIntent attaches poll timestamp and stalled diagnosis to an active intent.
 func EnrichIntent(intent SignedUpgradeIntent, status *UpgradeStatus, now time.Time) IntentView {
 	view := IntentView{SignedUpgradeIntent: intent}
-	polledAt := lookupPoll(intent.AgentID, intent.Nonce)
-	if !polledAt.IsZero() {
-		view.LastPolledAt = polledAt.UTC().Format(time.RFC3339)
+	rec, found := lookupPollRecord(intent.AgentID, intent.Nonce)
+	if found && !rec.LastPolledAt.IsZero() {
+		view.LastPolledAt = rec.LastPolledAt.UTC().Format(time.RFC3339)
 	}
 	hasMatchingStatus := status != nil && (status.Nonce == "" || status.Nonce == intent.Nonce)
-	if !hasMatchingStatus && polledAt.IsZero() {
-		if issuedAt, err := time.Parse(time.RFC3339, intent.IssuedAt); err == nil {
-			if now.Sub(issuedAt) >= PollStallThreshold {
-				view.PollStalled = true
+	if hasMatchingStatus {
+		return view
+	}
+	if found && !rec.FirstPolledAt.IsZero() {
+		if rec.PollCount >= 2 || now.Sub(rec.FirstPolledAt) >= PollNoStatusThreshold {
+			view.PollStalled = true
+			view.PollStallReason = "polled_no_status"
+		}
+		return view
+	}
+	if issuedAt, err := time.Parse(time.RFC3339, intent.IssuedAt); err == nil {
+		if now.Sub(issuedAt) >= PollStallThreshold {
+			if now.After(processStartedAt) && now.Sub(processStartedAt) < PollRestartGrace {
+				return view
 			}
+			view.PollStalled = true
+			view.PollStallReason = "never_polled"
 		}
 	}
 	return view
