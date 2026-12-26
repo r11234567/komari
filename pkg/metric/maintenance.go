@@ -202,29 +202,37 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 
 	switch s.cfg.Driver {
 	case DriverSQLite:
-		busy, err := sqliteCheckpointWithFallback(ctx, s.db)
+		conn, err := s.db.Conn(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("metric: acquire sqlite connection: %w", err)
 		}
-		if busy {
-			if s.readDB != nil {
+		defer conn.Close()
+
+		if err := sqliteCheckpointConn(ctx, conn); err != nil {
+			if errors.Is(err, ErrSQLiteReclaimDeferred) && s.readDB != nil {
 				_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
 			}
-			return nil
+			return err
 		}
-		if _, err := s.db.ExecContext(ctx, sqliteVacuumSQL); err != nil {
-			return fmt.Errorf("metric: vacuum sqlite database: %w", err)
+		if err := vacuumSQLiteConn(ctx, conn); err != nil {
+			if errors.Is(err, ErrSQLiteReclaimDeferred) && s.readDB != nil {
+				_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+			}
+			return err
 		}
 		// VACUUM and optimize can populate the WAL. Checkpoint around optimize so
 		// the reported physical size reflects the completed reclamation.
-		if _, err := sqliteCheckpointWithFallback(ctx, s.db); err != nil {
+		if err := sqliteCheckpointConn(ctx, conn); err != nil && !errors.Is(err, ErrSQLiteReclaimDeferred) {
 			return err
 		}
-		if err := optimizeSQLite(ctx, s.db); err != nil {
+		if err := optimizeSQLiteConn(ctx, conn); err != nil {
 			return err
 		}
-		_, err = sqliteCheckpointWithFallback(ctx, s.db)
-		_, _ = s.db.ExecContext(ctx, "PRAGMA shrink_memory")
+		err = sqliteCheckpointConn(ctx, conn)
+		if errors.Is(err, ErrSQLiteReclaimDeferred) {
+			err = nil
+		}
+		_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
 		if s.readDB != nil {
 			_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
 		}
@@ -445,42 +453,105 @@ func (s *Store) sqliteFileSizes(ctx context.Context) (SQLiteFileSizes, error) {
 }
 
 const (
-	sqliteCheckpointMaxAttempts = 5
-	sqliteCheckpointRetryDelay  = 150 * time.Millisecond
+	sqliteCheckpointMaxAttempts   = 3
+	sqliteCheckpointBusyTimeoutMS = 250
+	sqliteCheckpointRetryDelay    = 100 * time.Millisecond
+	sqliteVacuumBusyTimeoutMS     = 1000
 )
 
-func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
-	_, err := sqliteCheckpointWithFallback(ctx, db)
-	return err
+// ErrSQLiteReclaimDeferred reports that TRUNCATE checkpoint or VACUUM could not
+// proceed because active readers held a WAL snapshot within the bounded busy
+// budget. A passive checkpoint and shrink_memory ran instead (without writing
+// incremental_vacuum frames into the pinned WAL), so the caller must NOT report
+// full reclamation success.
+var ErrSQLiteReclaimDeferred = errors.New("metric: sqlite vacuum deferred: active readers hold WAL snapshot; passive checkpoint completed, retry when quieter")
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database is busy") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
 }
 
-func sqliteCheckpointWithFallback(ctx context.Context, db *sql.DB) (fellBack bool, err error) {
+func setSQLiteBusyTimeout(ctx context.Context, conn *sql.Conn, timeoutMS int) func() {
+	original := 5000
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&original); err != nil {
+		original = 5000
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", timeoutMS)); err != nil {
+		return func() {}
+	}
+	return func() {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(restoreCtx, fmt.Sprintf("PRAGMA busy_timeout = %d", original))
+	}
+}
+
+func passiveCheckpointAndShrink(ctx context.Context, conn *sql.Conn) {
+	// Never run PRAGMA incremental_vacuum while a reader pins the WAL: it
+	// appends new frames into the WAL and makes disk usage grow instead.
+	_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
+}
+
+func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("metric: acquire sqlite connection for checkpoint: %w", err)
+	}
+	defer conn.Close()
+	return sqliteCheckpointConn(ctx, conn)
+}
+
+func sqliteCheckpointConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, sqliteCheckpointBusyTimeoutMS)
+	defer restore()
 	var busy, logFrames, checkpointedFrames int
 	for attempt := 1; attempt <= sqliteCheckpointMaxAttempts; attempt++ {
-		if err := db.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
-			return false, fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
-		}
-		if busy == 0 {
-			return false, nil
+		if err := conn.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+			if isSQLiteBusyError(err) {
+				busy = 1
+			} else {
+				return fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
+			}
+		} else if busy == 0 {
+			return nil
 		}
 		if attempt < sqliteCheckpointMaxAttempts {
 			timer := time.NewTimer(sqliteCheckpointRetryDelay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return false, ctx.Err()
+				return ctx.Err()
 			case <-timer.C:
 			}
 		}
 	}
-	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
-	_, _ = db.ExecContext(ctx, "PRAGMA incremental_vacuum(2048)")
-	_, _ = db.ExecContext(ctx, "PRAGMA shrink_memory")
-	return true, nil
+	passiveCheckpointAndShrink(ctx, conn)
+	return fmt.Errorf("%w (%d log frames, %d checkpointed)", ErrSQLiteReclaimDeferred, logFrames, checkpointedFrames)
 }
 
-func optimizeSQLite(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, sqliteOptimizeSQL); err != nil {
+func vacuumSQLiteConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, sqliteVacuumBusyTimeoutMS)
+	defer restore()
+	if _, err := conn.ExecContext(ctx, sqliteVacuumSQL); err != nil {
+		if isSQLiteBusyError(err) {
+			passiveCheckpointAndShrink(ctx, conn)
+			return fmt.Errorf("%w: %v", ErrSQLiteReclaimDeferred, err)
+		}
+		return fmt.Errorf("metric: vacuum sqlite database: %w", err)
+	}
+	return nil
+}
+
+func optimizeSQLiteConn(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, sqliteOptimizeSQL); err != nil {
 		return fmt.Errorf("metric: optimize sqlite query planner: %w", err)
 	}
 	return nil
