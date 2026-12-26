@@ -9,6 +9,7 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/metricstore"
+	"github.com/komari-monitor/komari/database/trafficevidence"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
@@ -70,11 +71,12 @@ type databaseRuntimeStatus struct {
 
 type databaseStatusResponse struct {
 	// Type and Size preserve the original main-database-only response contract.
-	Type       string                `json:"type"`
-	Size       int64                 `json:"size"`
-	Main       databaseStorageStatus `json:"main"`
-	Monitoring databaseStorageStatus `json:"monitoring"`
-	LocalTotal *int64                `json:"local_total"`
+	Type            string                 `json:"type"`
+	Size            int64                  `json:"size"`
+	Main            databaseStorageStatus  `json:"main"`
+	Monitoring      databaseStorageStatus  `json:"monitoring"`
+	TrafficEvidence *databaseStorageStatus `json:"traffic_evidence,omitempty"`
+	LocalTotal      *int64                 `json:"local_total"`
 }
 
 type databaseMaintenanceResult struct {
@@ -89,12 +91,13 @@ type databaseMaintenanceResult struct {
 
 type databaseMaintenanceResponse struct {
 	// Before, After and Size preserve the original main-database-only fields.
-	Before       int64                     `json:"before"`
-	After        int64                     `json:"after"`
-	Size         int64                     `json:"size"`
-	AllSucceeded bool                      `json:"all_succeeded"`
-	Main         databaseMaintenanceResult `json:"main"`
-	Monitoring   databaseMaintenanceResult `json:"monitoring"`
+	Before          int64                      `json:"before"`
+	After           int64                      `json:"after"`
+	Size            int64                      `json:"size"`
+	AllSucceeded    bool                       `json:"all_succeeded"`
+	Main            databaseMaintenanceResult  `json:"main"`
+	Monitoring      databaseMaintenanceResult  `json:"monitoring"`
+	TrafficEvidence *databaseMaintenanceResult `json:"traffic_evidence,omitempty"`
 }
 
 func init() {
@@ -107,17 +110,24 @@ func init() {
 func adminGetDatabaseSize(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	main := mainDatabaseStatus()
 	monitoring := monitoringDatabaseStatus(ctx)
+	var evidence *databaseStorageStatus
+	statuses := []databaseStorageStatus{main, monitoring}
+	if s := trafficEvidenceDatabaseStatus(); s != nil {
+		evidence = s
+		statuses = append(statuses, *s)
+	}
 	legacySize := int64(0)
 	if main.Size != nil {
 		legacySize = *main.Size
 	}
 
 	return databaseStatusResponse{
-		Type:       main.Driver,
-		Size:       legacySize,
-		Main:       main,
-		Monitoring: monitoring,
-		LocalTotal: localDatabaseTotal(main, monitoring),
+		Type:            main.Driver,
+		Size:            legacySize,
+		Main:            main,
+		Monitoring:      monitoring,
+		TrafficEvidence: evidence,
+		LocalTotal:      localDatabaseTotal(statuses...),
 	}, nil
 }
 
@@ -129,7 +139,8 @@ func adminVacuumDatabase(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.
 
 	main := maintainMainDatabase(ctx)
 	monitoring := maintainMonitoringDatabase(ctx)
-	response := newDatabaseMaintenanceResponse(main, monitoring)
+	evidence := maintainTrafficEvidenceDatabase(ctx)
+	response := newDatabaseMaintenanceResponseWithEvidence(main, monitoring, evidence)
 
 	actor, ip := auditActor(ctx)
 	level := "warn"
@@ -144,13 +155,22 @@ func adminVacuumDatabase(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.
 }
 
 func newDatabaseMaintenanceResponse(main, monitoring databaseMaintenanceResult) databaseMaintenanceResponse {
+	return newDatabaseMaintenanceResponseWithEvidence(main, monitoring, nil)
+}
+
+func newDatabaseMaintenanceResponseWithEvidence(main, monitoring databaseMaintenanceResult, evidence *databaseMaintenanceResult) databaseMaintenanceResponse {
+	allOK := main.Success && monitoring.Success
+	if evidence != nil {
+		allOK = allOK && evidence.Success
+	}
 	return databaseMaintenanceResponse{
-		Before:       valueOrZero(main.Before),
-		After:        valueOrZero(main.After),
-		Size:         valueOrZero(main.After),
-		AllSucceeded: main.Success && monitoring.Success,
-		Main:         main,
-		Monitoring:   monitoring,
+		Before:          valueOrZero(main.Before),
+		After:           valueOrZero(main.After),
+		Size:            valueOrZero(main.After),
+		AllSucceeded:    allOK,
+		Main:            main,
+		Monitoring:      monitoring,
+		TrafficEvidence: evidence,
 	}
 }
 
@@ -260,6 +280,58 @@ func maintainMainDatabase(ctx context.Context) databaseMaintenanceResult {
 		result.SizeError = appendMeasurementError(result.SizeError, "after", err)
 	} else {
 		result.After = int64Pointer(after)
+	}
+	return result
+}
+
+func trafficEvidenceDatabaseStatus() *databaseStorageStatus {
+	store := trafficevidence.Current()
+	if store == nil {
+		return nil
+	}
+	status := &databaseStorageStatus{
+		Driver:   string(metric.DriverSQLite),
+		Location: databaseLocationLocal,
+		Action:   string(metric.MaintenanceVacuum),
+	}
+	files, err := store.StorageFiles()
+	if err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	status.Files = &databaseFileSizes{
+		Database: files.Database,
+		WAL:      files.WAL,
+		SHM:      files.SHM,
+	}
+	status.Size = int64Pointer(status.Files.total())
+	return status
+}
+
+func maintainTrafficEvidenceDatabase(ctx context.Context) *databaseMaintenanceResult {
+	store := trafficevidence.Current()
+	if store == nil {
+		return nil
+	}
+	status := trafficEvidenceDatabaseStatus()
+	result := &databaseMaintenanceResult{
+		Driver: status.Driver,
+		Action: status.Action,
+		Before: status.Size,
+	}
+	if status.Error != "" {
+		result.SizeError = "before: " + status.Error
+	}
+	if err := store.ReclaimSpace(ctx); err != nil {
+		result.Error = err.Error()
+	} else {
+		result.Success = true
+	}
+	after, err := store.StorageFiles()
+	if err != nil {
+		result.SizeError = appendMeasurementError(result.SizeError, "after", err)
+	} else {
+		result.After = int64Pointer(after.Total())
 	}
 	return result
 }

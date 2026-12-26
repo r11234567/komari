@@ -84,7 +84,7 @@ func runSQLiteReclaimWorker(ctx context.Context, name string, reclaim func(conte
 			if ctx.Err() != nil {
 				return
 			}
-			if metricstore.OptionalMaintenanceBusy(now) {
+			if metricstore.OptionalHostMaintenanceBusy(now) {
 				timer.Reset(sqliteupkeep.RetryInterval)
 				continue
 			}

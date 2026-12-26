@@ -72,10 +72,17 @@ func telemetryConfig(cfg *MetricStoreConfig) (metric.TelemetryConfig, error) {
 	}
 	// HotRetentionMinutes is a retired setting. Raw SQL rows are only a durable
 	// handoff queue; a saved one-day setting must not keep duplicating archives.
-	if hot < 1 || hot > 120 || segment < 1 || segment > 1440 || budget < 4 || budget > 65536 || cfg.ArchiveRetentionDays < 0 || cfg.ArchiveRetentionDays > 3650 {
+	if hot < 1 || hot > 120 || segment < 1 || segment > 1440 || budget < 4 || budget > 65536 || cfg.ArchiveRetentionDays < 0 || cfg.ArchiveRetentionDays > 3650 ||
+		(cfg.ArchiveMaxMiB != 0 && (cfg.ArchiveMaxMiB < 64 || cfg.ArchiveMaxMiB > 1048576)) {
 		return metric.TelemetryConfig{}, fmt.Errorf("invalid telemetry retention/capacity settings")
 	}
-	return metric.TelemetryConfig{ArchiveDirectory: datadir.Resolve(dir), RawWindow: time.Duration(hot) * time.Minute, SegmentDuration: time.Duration(segment) * time.Minute, MaxHotBytes: int64(budget) << 20}, nil
+	return metric.TelemetryConfig{
+		ArchiveDirectory: datadir.Resolve(dir),
+		RawWindow:        time.Duration(hot) * time.Minute,
+		SegmentDuration:  time.Duration(segment) * time.Minute,
+		MaxHotBytes:      int64(budget) << 20,
+		MaxArchiveBytes:  int64(cfg.ArchiveMaxMiB) << 20,
+	}, nil
 }
 
 func enableTelemetryStore(ctx context.Context, s *metric.Store, cfg *MetricStoreConfig) error {

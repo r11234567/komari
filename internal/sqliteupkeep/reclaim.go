@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	MaxPages      = 256
+	MaxPages      = 512
 	IdleInterval  = 30 * time.Minute
 	RetryInterval = 5 * time.Minute
-	minFreeBytes  = 32 << 20
+	minFreeBytes  = 2 << 20
 )
 
 const statsQuery = `SELECT a.auto_vacuum,p.page_count,f.freelist_count,s.page_size
@@ -58,8 +58,8 @@ func (m *Maintenance) Reclaim(ctx context.Context, db *sql.DB) (int64, error) {
 	return bytes, err
 }
 
-// Reclaim runs one small batch when more than a quarter of the file and
-// more than 32 MiB are free. It never converts existing database formats.
+// Reclaim runs one small batch when at least 15% of the file and at least
+// 2 MiB are free. It never converts existing database formats.
 func Reclaim(ctx context.Context, db *sql.DB) (bytes int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
@@ -97,7 +97,7 @@ func Reclaim(ctx context.Context, db *sql.DB) (bytes int64, err error) {
 	}()
 	var mode, pages, free, size int64
 	err = conn.QueryRowContext(ctx, statsQuery).Scan(&mode, &pages, &free, &size)
-	if err != nil || mode != 2 || free <= pages/4 || free*size <= minFreeBytes {
+	if err != nil || mode != 2 || free*100 < pages*15 || free*size < minFreeBytes {
 		return 0, err
 	}
 	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", MaxPages))

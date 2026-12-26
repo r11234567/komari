@@ -36,9 +36,10 @@ type TelemetryConfig struct {
 	// Charts own their scalar rollups and CSV reads the immutable archive;
 	// archived raw SQL rows retire after summary/accounting handoff commits.
 	RawRetention time.Duration
-	MaxLateness  time.Duration
-	MaxHotBytes  int64
-	WorkLease    time.Duration
+	MaxLateness     time.Duration
+	MaxHotBytes     int64
+	MaxArchiveBytes int64
+	WorkLease       time.Duration
 	// Fault is used by integration tests at durable state transitions. It is
 	// never configured from HTTP or persisted settings.
 	Fault func(string) error `json:"-"`

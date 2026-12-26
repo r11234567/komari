@@ -17,12 +17,21 @@ var maintenancePressureState struct {
 	ratio     float64
 }
 
+const optionalMaintenancePingBacklogLimit = 64
+
+// OptionalHostMaintenanceBusy reports whether host-level pressure (CPU steal
+// or report queue saturation) should pause optional background SQLite reclaim
+// for stores other than the metrics writer itself.
+func OptionalHostMaintenanceBusy(now time.Time) bool {
+	return ReportQueueDiagnostics().Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15
+}
+
 // OptionalMaintenanceBusy reports whether background database I/O should yield.
 func OptionalMaintenanceBusy(now time.Time) bool {
 	pingWrites.Lock()
-	hasPendingPings := len(pingWrites.pending) != 0
+	hasHeavyPingBacklog := len(pingWrites.pending) >= optionalMaintenancePingBacklogLimit
 	pingWrites.Unlock()
-	if hasPendingPings || ReportQueueDiagnostics().Depth >= reportBatchMaxReports || maintenanceStealRatio(now) >= 0.15 {
+	if hasHeavyPingBacklog || OptionalHostMaintenanceBusy(now) {
 		return true
 	}
 	if s := GetStore(); s != nil && s.Telemetry() != nil {

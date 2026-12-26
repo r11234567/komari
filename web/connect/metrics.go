@@ -107,7 +107,7 @@ func ingestMetricBatch(ctx context.Context, meta *rpc.ContextMeta, batch *metric
 			return nil, ctx.Err()
 		}
 		if errors.Is(err, metric.ErrTelemetryBackpressure) || errors.Is(err, metricstore.ErrStoreBusy) {
-			return nil, metricReadBusy(2 * time.Second)
+			return nil, metricWriteBusy(2 * time.Second)
 		}
 		if errors.Is(err, metric.ErrTelemetryConflict) {
 			return nil, connectError(connect.CodeAlreadyExists, err)

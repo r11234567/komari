@@ -65,32 +65,44 @@ type (
 // ErrDatabaseMaintenanceBusy reports a reclaim that is already running.
 var ErrDatabaseMaintenanceBusy = errors.New("database maintenance is already in progress")
 
-// DatabaseStatus reports driver, location and size for both stores. Type and
-// Size stay populated from the main store to preserve the original contract.
+// DatabaseStatus reports driver, location and size for both stores (plus
+// traffic evidence when enabled). Type and Size stay populated from the main
+// store to preserve the original contract.
 func DatabaseStatus(ctx context.Context) DashboardDatabase {
 	main := mainDatabaseStatus()
 	monitoring := monitoringDatabaseStatus(ctx)
+	var evidence *databaseStorageStatus
+	statuses := []databaseStorageStatus{main, monitoring}
+	if s := trafficEvidenceDatabaseStatus(); s != nil {
+		evidence = s
+		statuses = append(statuses, *s)
+	}
 	legacySize := int64(0)
 	if main.Size != nil {
 		legacySize = *main.Size
 	}
 	return DashboardDatabase{
-		Type:       main.Driver,
-		Size:       legacySize,
-		Main:       main,
-		Monitoring: monitoring,
-		LocalTotal: localDatabaseTotal(main, monitoring),
+		Type:            main.Driver,
+		Size:            legacySize,
+		Main:            main,
+		Monitoring:      monitoring,
+		TrafficEvidence: evidence,
+		LocalTotal:      localDatabaseTotal(statuses...),
 	}
 }
 
-// VacuumDatabases reclaims storage in both stores. Auditing is left to the
-// caller so each transport records its own actor.
+// VacuumDatabases reclaims storage in both stores (and traffic evidence when
+// enabled). Auditing is left to the caller so each transport records its own actor.
 func VacuumDatabases(ctx context.Context) (DatabaseMaintenanceReport, error) {
 	if !databaseMaintenanceMu.TryLock() {
 		return DatabaseMaintenanceReport{}, ErrDatabaseMaintenanceBusy
 	}
 	defer databaseMaintenanceMu.Unlock()
-	return newDatabaseMaintenanceResponse(maintainMainDatabase(ctx), maintainMonitoringDatabase(ctx)), nil
+	return newDatabaseMaintenanceResponseWithEvidence(
+		maintainMainDatabase(ctx),
+		maintainMonitoringDatabase(ctx),
+		maintainTrafficEvidenceDatabase(ctx),
+	), nil
 }
 
 // AuditLogPage returns one page of audit entries together with the total count.

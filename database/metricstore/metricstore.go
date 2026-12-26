@@ -62,6 +62,7 @@ const (
 type MetricStoreConfig struct {
 	ArchiveDirectory                 string `json:"metric_archive_directory" default:"./data/telemetry"`
 	ArchiveRetentionDays             int    `json:"metric_archive_retention_days" default:"30"`
+	ArchiveMaxMiB                    int    `json:"metric_archive_max_mib" default:"512"`
 	HotWindowMinutes                 int    `json:"metric_hot_window_minutes" default:"15"`
 	HotRetentionMinutes              int    `json:"metric_hot_retention_minutes" default:"0"` // retired: raw is removed after durable handoff
 	ArchiveSegmentMinutes            int    `json:"metric_archive_segment_minutes" default:"1440"`

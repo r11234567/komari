@@ -355,7 +355,7 @@ func ceremonyBudget(path string) (string, [2]float64, bool) {
 	case "/api/agent-upgrade/status":
 		return "agent-upgrade-status", [2]float64{5, 20}, true
 	case "/komari.enrollment.v1.EnrollmentService/RefreshCredentials":
-		return "enrollment-refresh", [2]float64{20, 80}, true
+		return "enrollment-refresh", [2]float64{40, 200}, true
 	case "/api/bind/ticket", "/api/public/bind/ticket":
 		return "bind-ticket", [2]float64{0.5, 5}, true
 	case "/share":

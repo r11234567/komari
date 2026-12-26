@@ -12,6 +12,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/agentevents"
+	clientapi "github.com/komari-monitor/komari/web/api/client"
 	deploymentapp "github.com/komari-monitor/komari/web/deployment"
 	agentv1 "github.com/r11234567/komari-proto/gen/go/komari/agent/v1"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
@@ -45,8 +46,12 @@ func (s *configService) GetDesiredConfig(ctx context.Context, req *connect.Reque
 	}
 	response := &configv1.GetDesiredConfigResponse{DeliveryState: deliveryState(state.Status)}
 	if saved {
+		runtime := agentRuntimeToProto(profile, req.Header().Get(agentTrafficAccountingHeader))
+		if d := runtime.GetReportInterval().AsDuration(); d > 0 {
+			clientapi.SetAgentReportInterval(agentID, d)
+		}
 		response.Desired = &configv1.DesiredConfig{
-			AgentId: agentID, Revision: state.Revision, Runtime: agentRuntimeToProto(profile, req.Header().Get(agentTrafficAccountingHeader)),
+			AgentId: agentID, Revision: state.Revision, Runtime: runtime,
 			SavedAt: timestamppb.New(state.SavedAt),
 		}
 		_, _ = clients.MarkDeploymentConfigSent(agentID, state.Revision)
@@ -106,10 +111,14 @@ func (s *configService) UpdateDesiredConfig(ctx context.Context, req *connect.Re
 		return nil, connectError(connect.CodeInvalidArgument, err)
 	}
 	agentevents.Notify(req.Msg.AgentId, agentv1.ServerEventType_SERVER_EVENT_TYPE_CONFIG_AVAILABLE, map[string]string{"revision": fmt.Sprintf("%d", result.Delivery.Revision)})
+	runtime := runtimeToProto(result.Profile)
+	if d := runtime.GetReportInterval().AsDuration(); d > 0 {
+		clientapi.SetAgentReportInterval(req.Msg.AgentId, d)
+	}
 	return connect.NewResponse(&configv1.UpdateDesiredConfigResponse{
 		Desired: &configv1.DesiredConfig{
 			AgentId: req.Msg.AgentId, Revision: result.Delivery.Revision,
-			Runtime: runtimeToProto(result.Profile), SavedAt: timestamppb.New(result.Delivery.SavedAt),
+			Runtime: runtime, SavedAt: timestamppb.New(result.Delivery.SavedAt),
 		},
 		DeliveryState: deliveryState(result.Delivery.Status),
 	}), nil
@@ -136,8 +145,12 @@ func (s *configService) WatchDesiredConfig(ctx context.Context, req *connect.Req
 		if !found {
 			return nil
 		}
+		runtime := agentRuntimeToProto(profile, req.Header().Get(agentTrafficAccountingHeader))
+		if d := runtime.GetReportInterval().AsDuration(); d > 0 {
+			clientapi.SetAgentReportInterval(agentID, d)
+		}
 		if err := stream.Send(&configv1.WatchDesiredConfigResponse{Desired: &configv1.DesiredConfig{
-			AgentId: agentID, Revision: state.Revision, Runtime: agentRuntimeToProto(profile, req.Header().Get(agentTrafficAccountingHeader)), SavedAt: timestamppb.New(state.SavedAt),
+			AgentId: agentID, Revision: state.Revision, Runtime: runtime, SavedAt: timestamppb.New(state.SavedAt),
 		}}); err != nil {
 			return err
 		}
