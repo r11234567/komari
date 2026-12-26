@@ -206,6 +206,18 @@ func TestConnectPasskeyLoginAndManagementLifecycle(t *testing.T) {
 		t.Fatalf("CompletePasskeyRegistration failed: %v", err)
 	}
 
+	// Read-only ListPasskeys requires an interactive admin session but no 2FA proof;
+	// DeletePasskey still requires fresh 2FA verification.
+	listRes, err := svc.ListPasskeys(authedCtx, connect.NewRequest(&credentialv1.ListPasskeysRequest{}))
+	if err != nil || len(listRes.Msg.Passkeys) != 1 || listRes.Msg.Passkeys[0].DisplayName != "Laptop Key" {
+		t.Fatalf("ListPasskeys without 2FA token failed: res=%v err=%v", listRes, err)
+	}
+	if _, err := svc.DeletePasskey(authedCtx, connect.NewRequest(&credentialv1.DeletePasskeyRequest{
+		CredentialId: compRegRes.Msg.Passkey.CredentialId,
+	})); err == nil {
+		t.Fatal("DeletePasskey must still require a fresh 2FA proof")
+	}
+
 	// 3. Direct Passkey Login via Connect RPC (sets __Host-komari_passkey_preauth, retries replace prior cookie, Complete sets session + clears preauth).
 	anonCtx := passkeycredential.WithRequestOrigin(
 		rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{
@@ -216,6 +228,9 @@ func TestConnectPasskeyLoginAndManagementLifecycle(t *testing.T) {
 		"connect.example.test",
 		true,
 	)
+	if _, err := svc.ListPasskeys(anonCtx, connect.NewRequest(&credentialv1.ListPasskeysRequest{})); err == nil {
+		t.Fatal("anonymous ListPasskeys must be rejected")
+	}
 	firstBegin, err := svc.BeginPasskeyLogin(anonCtx, connect.NewRequest(&credentialv1.BeginPasskeyLoginRequest{}))
 	if err != nil {
 		t.Fatalf("first BeginPasskeyLogin failed: %v", err)

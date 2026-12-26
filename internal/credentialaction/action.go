@@ -76,7 +76,6 @@ var (
 		"plugin-package:activate",
 	}
 	strictFreshResources = []string{
-		LoginSettings,
 		"rest:POST:/api/admin/2fa/disable",
 		"rest:POST:/api/admin/upload/backup",
 		"rest:POST:/api/admin/upload/init",
