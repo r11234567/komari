@@ -13,27 +13,49 @@ import (
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/internal/agentupgrade"
+	"github.com/komari-monitor/komari/web/agent"
 	"github.com/komari-monitor/komari/web/api"
 )
 
 func ListAgentUpgrades(c *gin.Context) {
 	allClients, _ := clients.GetAllClientBasicInfo()
 	versions := make(map[string]string, len(allClients))
+	readiness := make(map[string]agentupgrade.NodeReadiness, len(allClients))
 	for _, client := range allClients {
 		versions[client.UUID] = client.Version
+		obs, _ := agent.GetConnectInstallation(client.UUID)
+		readiness[client.UUID] = agentupgrade.EvaluateNodeReadiness(agentupgrade.NodeInfo{
+			UUID:           client.UUID,
+			OS:             client.OS,
+			Virtualization: client.Virtualization,
+			Version:        client.Version,
+		}, agent.IsClientOnline(client.UUID), obs)
 	}
 	intents, err := agentupgrade.ListActive(versions)
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	latest, source, fallback, checkedAt := agentupgrade.LatestReleaseInfo(c.Request.Context(), versions)
+	statuses := agentupgrade.ListStatuses()
+	now := time.Now().UTC()
+	intentViews := make([]agentupgrade.IntentView, 0, len(intents))
+	for _, intent := range intents {
+		var statusPtr *agentupgrade.UpgradeStatus
+		if st, ok := statuses[intent.AgentID]; ok {
+			copySt := st
+			statusPtr = &copySt
+		}
+		intentViews = append(intentViews, agentupgrade.EnrichIntent(intent, statusPtr, now))
+	}
+	latest, latestSnapshot, source, fallback, checkedAt := agentupgrade.LatestReleaseCatalog(c.Request.Context(), versions)
 	resp := gin.H{
-		"intents":          intents,
-		"statuses":         agentupgrade.ListStatuses(),
-		"latest_version":   latest,
-		"latest_source":    source,
-		"fallback_version": fallback,
+		"intents":                 intentViews,
+		"statuses":                statuses,
+		"latest_version":          latest,
+		"latest_snapshot_version": latestSnapshot,
+		"latest_source":           source,
+		"fallback_version":        fallback,
+		"readiness":               readiness,
 	}
 	if !checkedAt.IsZero() {
 		resp["latest_checked_at"] = checkedAt.Format(time.RFC3339)
@@ -93,13 +115,20 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 			api.RespondError(c, http.StatusBadRequest, "agent "+id+" credentials are revoked")
 			return
 		}
-		if err := agentupgrade.ValidateTargetForNode(agentupgrade.NodeInfo{
+		nodeInfo := agentupgrade.NodeInfo{
 			UUID:           client.UUID,
 			OS:             client.OS,
 			Virtualization: client.Virtualization,
 			Version:        client.Version,
-		}, targetVersion); err != nil {
+		}
+		if err := agentupgrade.ValidateTargetForNode(nodeInfo, targetVersion); err != nil {
 			api.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		obs, _ := agent.GetConnectInstallation(id)
+		nodeReadiness := agentupgrade.EvaluateNodeReadiness(nodeInfo, agent.IsClientOnline(id), obs)
+		if !nodeReadiness.Ready {
+			api.RespondError(c, http.StatusBadRequest, "agent "+id+" is not ready for panel-managed upgrade: "+nodeReadiness.Reason)
 			return
 		}
 	}

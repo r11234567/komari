@@ -1,6 +1,7 @@
 package geoip
 
 import (
+	"context"
 	"net"
 	"strings"
 	"sync"
@@ -157,10 +158,23 @@ func GetRegionUnicodeEmoji(isoCode string) string {
 }
 
 func InitGeoIp() {
+	InitGeoIpContext(context.Background())
+}
+
+func InitGeoIpContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	conf, err := config.GetMany(map[string]any{
 		config.GeoIpEnabledKey:  true,
 		config.GeoIpProviderKey: "ipinfo",
 	})
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		logger.Error("geoip", "failed to load GeoIP configuration; using EmptyProvider", "error", err)
 		swapProvider(&EmptyProvider{})
@@ -174,7 +188,13 @@ func InitGeoIp() {
 	providerName, _ := conf[config.GeoIpProviderKey].(string)
 	switch providerName {
 	case "mmdb":
-		next, err := NewMaxMindGeoIPService()
+		next, err := NewMaxMindGeoIPServiceContext(ctx)
+		if ctx.Err() != nil {
+			if next != nil {
+				_ = next.Close()
+			}
+			return
+		}
 		if err != nil {
 			logger.Error("geoip", "failed to initialize MaxMind GeoIP service", "error", err)
 		}

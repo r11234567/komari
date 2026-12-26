@@ -1,12 +1,14 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	logger "github.com/komari-monitor/komari/utils/log"
 	"gorm.io/gorm"
@@ -61,6 +63,7 @@ var (
 	cacheLoaded bool
 
 	SetDb = func(gdb *gorm.DB) {
+		subStopped.Store(false)
 		cacheMu.Lock()
 		db = gdb
 		cachedDB = gdb
@@ -763,6 +766,8 @@ type ConfigSubscriber func(event ConfigEvent)
 var (
 	subscribersMu sync.RWMutex
 	subscribers   []ConfigSubscriber
+	subWg         sync.WaitGroup
+	subStopped    atomic.Bool
 )
 
 // Subscribe registers a subscriber for all config events.
@@ -772,12 +777,49 @@ func Subscribe(subscriber ConfigSubscriber) {
 	subscribers = append(subscribers, subscriber)
 }
 
+// ShutdownSubscribers stops spawning new config subscriber goroutines and waits
+// for in-flight subscriber callbacks to finish until ctx expires.
+func ShutdownSubscribers(ctx context.Context) error {
+	subscribersMu.Lock()
+	subStopped.Store(true)
+	subscribersMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		subWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ResetSubscribersForTest clears registered subscribers and re-enables event delivery.
+func ResetSubscribersForTest() {
+	subscribersMu.Lock()
+	subscribers = nil
+	subscribersMu.Unlock()
+	subStopped.Store(false)
+}
+
 // publishEvent notifies all subscribers of a config change.
 func publishEvent(oldVal, newVal map[string]any) {
+	if subStopped.Load() {
+		return
+	}
 	subscribersMu.RLock()
 	defer subscribersMu.RUnlock()
+	if subStopped.Load() {
+		return
+	}
 	for _, sub := range subscribers {
 		event := ConfigEvent{Old: oldVal, New: newVal}
-		go sub(event)
+		subWg.Add(1)
+		go func(fn ConfigSubscriber, ev ConfigEvent) {
+			defer subWg.Done()
+			fn(ev)
+		}(sub, event)
 	}
 }

@@ -177,7 +177,7 @@ func registerAdminRoutes(r *gin.Engine) func() error {
 	closeExports := admin.RegisterHistoryExportRoutes(g)
 	g.GET("/qga/operations", admin.ListQGAOperations)
 	g.GET("/agent-upgrades", admin.ListAgentUpgrades)
-	g.POST("/agent-upgrades", api.RequireSensitive2FA(), admin.ScheduleAgentUpgrades)
+	g.POST("/agent-upgrades", admin.ScheduleAgentUpgrades)
 	g.DELETE("/agent-upgrades/:agent_id", admin.CancelAgentUpgrade)
 	g.GET("/bind/preauth", admin.GetBindPreauthStatus)
 	g.POST("/bind/preauth", admin.CreateBindPreauth)

@@ -87,6 +87,14 @@ func IsConnectClient(uuid string) bool {
 	return connectedClientProtocol[uuid] >= 3
 }
 
+// IsClientOnline reports whether the node currently has a live WebSocket or
+// non-expired Connect presence lease.
+func IsClientOnline(uuid string) bool {
+	mu.RLock()
+	defer mu.RUnlock()
+	return livePresenceLocked(uuid)
+}
+
 // SetConnectCapabilities records typed capabilities from the latest report.
 func SetConnectCapabilities(uuid string, capabilities *reportv1.AgentCapabilities) {
 	if metricstore.EntityWritesBlocked(uuid) {

@@ -33,7 +33,7 @@ const (
 	latestCacheTTL          = 10 * time.Minute
 	latestErrorCacheTTL     = 1 * time.Minute
 	latestReleaseMaxBytes   = 2 << 20
-	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
+	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=20"
 )
 
 var (
@@ -276,6 +276,7 @@ func Get(agentID string) (*SignedUpgradeIntent, error) {
 		return nil, nil
 	}
 	copyItem := item
+	recordPoll(agentID, copyItem.Nonce, now)
 	return &copyItem, nil
 }
 
@@ -293,10 +294,12 @@ func Cancel(agentID string) error {
 	}
 	if _, ok := intents[agentID]; !ok {
 		clearAgentStatus(agentID)
+		clearPoll(agentID)
 		return nil
 	}
 	delete(intents, agentID)
 	clearAgentStatus(agentID)
+	clearPoll(agentID)
 	return saveIntentsLocked(intents)
 }
 
@@ -315,11 +318,13 @@ func ListActive(reportedVersions map[string]string) ([]SignedUpgradeIntent, erro
 	for id, item := range intents {
 		if isExpired(item, now) {
 			delete(intents, id)
+			clearPoll(id)
 			dirty = true
 			continue
 		}
 		if cur, ok := reportedVersions[id]; ok && cur != "" && NormalizeVersion(cur) == NormalizeVersion(item.TargetVersion) {
 			delete(intents, id)
+			clearPoll(id)
 			dirty = true
 			continue
 		}
@@ -334,6 +339,7 @@ func ListActive(reportedVersions map[string]string) ([]SignedUpgradeIntent, erro
 var latestCache struct {
 	mu          sync.Mutex
 	tag         string
+	snapshotTag string
 	checkedAt   time.Time
 	lastSuccess bool
 }
@@ -393,38 +399,76 @@ func selectFallbackAgentVersion(reportedVersions map[string]string) string {
 	return best
 }
 
-// LatestReleaseInfo returns the latest release tag alongside source metadata
-// and a local fallback version when GitHub Releases cannot be reached.
-func LatestReleaseInfo(ctx context.Context, reportedVersions map[string]string) (latest, source, fallback string, checkedAt time.Time) {
-	latest, checkedAt = LatestAgentRelease(ctx)
-	fallback = selectFallbackAgentVersion(reportedVersions)
-	latestCache.mu.Lock()
-	ok := latestCache.lastSuccess
-	latestCache.mu.Unlock()
-	switch {
-	case latest != "" && ok:
-		return latest, "github", fallback, checkedAt
-	case latest != "":
-		return latest, "cache", fallback, checkedAt
-	case fallback != "":
-		return "", "fallback", fallback, checkedAt
-	default:
-		return "", "unavailable", "", checkedAt
+func selectFallbackSnapshotVersion(reportedVersions map[string]string) string {
+	var best string
+	var bestTS uint64
+	for _, ver := range reportedVersions {
+		ver = strings.TrimSpace(ver)
+		if ver == "" || ValidateReleaseTag(ver) != nil {
+			continue
+		}
+		ts, ok := parseSnapshotTimestamp(ver)
+		if !ok {
+			continue
+		}
+		if best == "" || ts > bestTS {
+			best = ver
+			bestTS = ts
+		}
 	}
+	return best
 }
 
-// LatestAgentRelease returns the cached latest release tag from GitHub.
-// Failures are non-fatal and return the previous cached value (or empty string).
-func LatestAgentRelease(ctx context.Context) (string, time.Time) {
+type githubReleaseItem struct {
+	TagName    string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+}
+
+func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapshot string) {
+	var bestSnapTS uint64
+	for _, item := range items {
+		if item.Draft {
+			continue
+		}
+		tag := strings.TrimSpace(item.TagName)
+		if tag == "" || ValidateReleaseTag(tag) != nil {
+			continue
+		}
+		if ts, ok := parseSnapshotTimestamp(tag); ok {
+			if latestSnapshot == "" || ts > bestSnapTS {
+				latestSnapshot = tag
+				bestSnapTS = ts
+			}
+			continue
+		}
+		if item.Prerelease {
+			continue
+		}
+		if _, err := parseSemver(tag); err != nil {
+			continue
+		}
+		if latestStable == "" {
+			latestStable = tag
+			continue
+		}
+		if cmp, err := compareSemver(tag, latestStable); err == nil && cmp > 0 {
+			latestStable = tag
+		}
+	}
+	return latestStable, latestSnapshot
+}
+
+func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, checkedAt time.Time, ok bool) {
 	latestCache.mu.Lock()
 	ttl := latestCacheTTL
 	if !latestCache.lastSuccess {
 		ttl = latestErrorCacheTTL
 	}
 	if !latestCache.checkedAt.IsZero() && time.Since(latestCache.checkedAt) < ttl {
-		tag, at := latestCache.tag, latestCache.checkedAt
+		s, snap, at, lastOK := latestCache.tag, latestCache.snapshotTag, latestCache.checkedAt, latestCache.lastSuccess
 		latestCache.mu.Unlock()
-		return tag, at
+		return s, snap, at, lastOK
 	}
 	latestCache.mu.Unlock()
 
@@ -432,7 +476,7 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, latestReleaseURL, nil)
 	if err != nil {
-		return "", time.Time{}
+		return "", "", time.Time{}, false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
@@ -442,43 +486,77 @@ func LatestAgentRelease(ctx context.Context) (string, time.Time) {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
 		latestCache.lastSuccess = false
-		tag := latestCache.tag
+		s, snap := latestCache.tag, latestCache.snapshotTag
 		latestCache.mu.Unlock()
-		return tag, now
+		return s, snap, now, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
 		latestCache.lastSuccess = false
-		tag := latestCache.tag
+		s, snap := latestCache.tag, latestCache.snapshotTag
 		latestCache.mu.Unlock()
-		return tag, now
+		return s, snap, now, false
 	}
-	var payload struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&payload); err != nil {
+	var items []githubReleaseItem
+	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&items); err != nil {
 		latestCache.mu.Lock()
 		latestCache.checkedAt = now
 		latestCache.lastSuccess = false
-		tag := latestCache.tag
+		s, snap := latestCache.tag, latestCache.snapshotTag
 		latestCache.mu.Unlock()
-		return tag, now
+		return s, snap, now, false
 	}
-	tag := strings.TrimSpace(payload.TagName)
-	if ValidateReleaseTag(tag) != nil {
-		tag = ""
-	}
+	nextStable, nextSnap := selectLatestReleases(items)
 	latestCache.mu.Lock()
-	if tag != "" {
-		latestCache.tag = tag
+	if nextStable != "" || nextSnap != "" {
+		if nextStable != "" {
+			latestCache.tag = nextStable
+		}
+		if nextSnap != "" {
+			latestCache.snapshotTag = nextSnap
+		}
 		latestCache.lastSuccess = true
 	} else {
 		latestCache.lastSuccess = false
 	}
 	latestCache.checkedAt = now
-	cached := latestCache.tag
+	s, snap, lastOK := latestCache.tag, latestCache.snapshotTag, latestCache.lastSuccess
 	latestCache.mu.Unlock()
-	return cached, now
+	return s, snap, now, lastOK
+}
+
+// LatestReleaseCatalog returns both stable SemVer and Snapshot release tags
+// alongside source metadata and a local fallback version.
+func LatestReleaseCatalog(ctx context.Context, reportedVersions map[string]string) (latestStable, latestSnapshot, source, fallback string, checkedAt time.Time) {
+	latestStable, latestSnapshot, checkedAt, ok := fetchLatestReleaseCatalog(ctx)
+	fallback = selectFallbackAgentVersion(reportedVersions)
+	if latestSnapshot == "" {
+		latestSnapshot = selectFallbackSnapshotVersion(reportedVersions)
+	}
+	switch {
+	case (latestStable != "" || latestSnapshot != "") && ok:
+		return latestStable, latestSnapshot, "github", fallback, checkedAt
+	case latestStable != "" || latestSnapshot != "":
+		return latestStable, latestSnapshot, "cache", fallback, checkedAt
+	case fallback != "":
+		return "", "", "fallback", fallback, checkedAt
+	default:
+		return "", "", "unavailable", "", checkedAt
+	}
+}
+
+// LatestReleaseInfo returns the latest release tag alongside source metadata
+// and a local fallback version when GitHub Releases cannot be reached.
+func LatestReleaseInfo(ctx context.Context, reportedVersions map[string]string) (latest, source, fallback string, checkedAt time.Time) {
+	latest, _, source, fallback, checkedAt = LatestReleaseCatalog(ctx, reportedVersions)
+	return latest, source, fallback, checkedAt
+}
+
+// LatestAgentRelease returns the cached latest stable release tag from GitHub.
+// Failures are non-fatal and return the previous cached value (or empty string).
+func LatestAgentRelease(ctx context.Context) (string, time.Time) {
+	stable, _, checkedAt, _ := fetchLatestReleaseCatalog(ctx)
+	return stable, checkedAt
 }
