@@ -95,8 +95,5 @@ func ReloadHTTPSCertificate(c *gin.Context) {
 }
 
 func verifyHTTPSAction(c *gin.Context) error {
-	if c.GetHeader(credentialaction.Header) == "" {
-		return fmt.Errorf("verify this administrative action before continuing")
-	}
 	return api.VerifySensitive2FA(c)
 }

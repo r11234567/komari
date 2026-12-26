@@ -140,11 +140,12 @@ func VerifySensitive2FA(c *gin.Context) error {
 		if c.Request.URL.Path == "/api/admin/2fa/sign-on" {
 			resource = credentialaction.LoginSettings
 		}
-		if !credentialaction.IsStrictFreshResource(resource) {
-			if _, ok := credentialaction.SudoActive(sudoCtx); ok {
+		if _, ok := credentialaction.SudoActive(sudoCtx); ok {
+			if !credentialaction.IsStrictFreshResource(resource) {
 				c.Set("sensitive_sudo_verified", true)
 				return nil
 			}
+			return &sensitive2FAError{"fresh 2FA verification is required"}
 		}
 	}
 	if err := VerifySensitive2FACore(uuid, code, isAPIKey); err != nil {

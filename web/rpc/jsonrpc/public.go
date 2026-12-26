@@ -110,6 +110,7 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		"passkey_synced_password_confirmation": !hasFactor && factorErr == nil && passkeycredential.CanConfigureSyncedForFirstPasskey(ctx),
 		"language":                             u.Language,
 		"color":                                u.Color,
+		"sudo_strict_fresh":                    credentialaction.StrictFreshPolicyMetadata(),
 	}
 	if exp, ok := credentialaction.SudoActive(ctx); ok {
 		result["sudo_expires_at"] = exp.UTC().Format(time.RFC3339)
