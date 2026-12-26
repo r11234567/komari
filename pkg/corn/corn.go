@@ -86,6 +86,7 @@ func (s cronSchedule) match(t time.Time) bool {
 
 type Manager struct {
 	mu   sync.Mutex
+	wg   sync.WaitGroup
 	jobs map[string]job
 }
 
@@ -122,7 +123,7 @@ func AddPhasedFunc(name string, interval, phase time.Duration, fn Func) error {
 		return fmt.Errorf("invalid phased corn job %q", name)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defaultManager.replace(name, cancel)
+	defaultManager.replaceAndTrack(name, cancel)
 	go defaultManager.run(ctx, name, phasedSchedule{interval: interval, phase: phase}, false, fn)
 	return nil
 }
@@ -137,6 +138,10 @@ func RemovePrefix(prefix string) {
 
 func StopAll() {
 	defaultManager.StopAll()
+}
+
+func StopAllContext(ctx context.Context) error {
+	return defaultManager.StopAllContext(ctx)
 }
 
 func (m *Manager) AddFunc(name string, spec string, fn func()) error {
@@ -160,8 +165,7 @@ func (m *Manager) AddContextFuncInLocation(name string, spec string, location *t
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	m.replace(name, cancel)
-
+	m.replaceAndTrack(name, cancel)
 	go m.run(ctx, name, s, runImmediately, fn)
 	return nil
 }
@@ -189,16 +193,33 @@ func (m *Manager) RemovePrefix(prefix string) {
 }
 
 func (m *Manager) StopAll() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = m.StopAllContext(ctx)
+}
 
+func (m *Manager) StopAllContext(ctx context.Context) error {
+	m.mu.Lock()
 	for name, old := range m.jobs {
 		old.cancel()
 		delete(m.jobs, name)
 	}
+	m.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-func (m *Manager) replace(name string, cancel context.CancelFunc) {
+func (m *Manager) replaceAndTrack(name string, cancel context.CancelFunc) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -206,11 +227,17 @@ func (m *Manager) replace(name string, cancel context.CancelFunc) {
 		old.cancel()
 	}
 	m.jobs[name] = job{cancel: cancel}
+	m.wg.Add(1)
 }
 
 func (m *Manager) run(ctx context.Context, name string, s schedule, runImmediately bool, fn Func) {
+	defer m.wg.Done()
 	if runImmediately {
-		go safeRun(ctx, name, fn)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			safeRun(ctx, name, fn)
+		}()
 	}
 
 	nextTick := s.Next(time.Now())
@@ -231,7 +258,11 @@ func (m *Manager) run(ctx context.Context, name string, s schedule, runImmediate
 				safeRun(ctx, name, fn)
 				nextTick = s.Next(time.Now())
 			} else {
-				go safeRun(ctx, name, fn)
+				m.wg.Add(1)
+				go func() {
+					defer m.wg.Done()
+					safeRun(ctx, name, fn)
+				}()
 				nextTick = s.Next(nextTick)
 			}
 			if nextTick.IsZero() {

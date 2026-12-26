@@ -425,6 +425,7 @@ func CancelKeepStatusForNonce(agentID, nonce string) error {
 		return nil
 	}
 	delete(intents, agentID)
+	clearPoll(agentID)
 	return saveIntentsLocked(intents)
 }
 

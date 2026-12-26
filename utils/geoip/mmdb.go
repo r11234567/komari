@@ -1,6 +1,7 @@
 package geoip // 与 geoip.go 保持相同的包名，表示它们是同一个包的组成部分
 
 import (
+	"context"
 	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
@@ -74,6 +75,14 @@ func (s *MaxMindGeoIPService) Name() string {
 // NewMaxMindGeoIPService 创建并返回一个 MaxMindGeoIPService 实例。
 // 它负责初始化服务，包括尝试加载或下载数据库。
 func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
+	return NewMaxMindGeoIPServiceContext(context.Background())
+}
+
+// NewMaxMindGeoIPServiceContext 创建并返回一个 MaxMindGeoIPService 实例，下载过程响应 ctx 取消。
+func NewMaxMindGeoIPServiceContext(ctx context.Context) (*MaxMindGeoIPService, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dbFilePath := datadir.Resolve(GeoIpFilePath)
 	service := &MaxMindGeoIPService{
 		dbFilePath: dbFilePath,
@@ -87,7 +96,7 @@ func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
 
 	// 检查数据库文件是否存在，如果不存在则尝试下载
 	if _, err := os.Stat(dbFilePath); os.IsNotExist(err) {
-		if err := service.UpdateDatabase(); err != nil {
+		if err := service.UpdateDatabaseContext(ctx); err != nil {
 			auditlog.Log("", "", "Failed to download initial MaxMind database: "+err.Error(), "error")
 			return nil, fmt.Errorf("failed to download initial MaxMind database: %w", err)
 		}
@@ -158,7 +167,19 @@ func (s *MaxMindGeoIPService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 // UpdateDatabase 实现了 GeoIPService 接口的 UpdateDatabase 方法。
 // 它会下载最新的 GeoLite2-Country.mmdb 文件并重新加载数据库。
 func (s *MaxMindGeoIPService) UpdateDatabase() error {
-	resp, err := newGeoIPHTTPClient().Get(GeoIpUrl)
+	return s.UpdateDatabaseContext(context.Background())
+}
+
+// UpdateDatabaseContext 下载最新的 GeoLite2-Country.mmdb 文件并重新加载数据库，响应 ctx 取消。
+func (s *MaxMindGeoIPService) UpdateDatabaseContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, GeoIpUrl, nil)
+	if err != nil {
+		return fmt.Errorf("failed to build MaxMind database request: %w", err)
+	}
+	resp, err := newGeoIPHTTPClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to initiate MaxMind database download: %w", err)
 	}

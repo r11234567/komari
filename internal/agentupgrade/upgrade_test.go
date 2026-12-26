@@ -158,6 +158,7 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 	resetCache := func() {
 		latestCache.mu.Lock()
 		latestCache.tag = ""
+		latestCache.snapshotTag = ""
 		latestCache.checkedAt = time.Time{}
 		latestCache.lastSuccess = false
 		latestCache.mu.Unlock()
@@ -169,7 +170,7 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 	})
 	resetCache()
 
-	largeBody := fmt.Sprintf(`{"tag_name":"1.2.101","assets":[{"name":"%s"}]}`, strings.Repeat("a", 300*1024))
+	largeBody := fmt.Sprintf(`[{"tag_name":"1.2.101","draft":false,"prerelease":false,"assets":[{"name":"%s"}]}]`, strings.Repeat("a", 300*1024))
 	failNext := false
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

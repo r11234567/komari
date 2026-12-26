@@ -109,8 +109,31 @@ type App struct {
 	shutdownDone chan struct{}
 	shutdownErr  error
 	expiryOnce   sync.Once
+	bgMu         sync.Mutex
+	bgClosed     bool
+	bgWg         sync.WaitGroup
 
 	cleanups []cleanupFunc
+}
+
+var (
+	totalShutdownCleanupBudget = 25 * time.Second
+	reservedDatabaseBudget     = 5 * time.Second
+	perCleanupBudgetCap        = 10 * time.Second
+)
+
+func (a *App) startBackgroundGeoIP() {
+	a.bgMu.Lock()
+	if a.bgClosed || a.serverCtx.Err() != nil {
+		a.bgMu.Unlock()
+		return
+	}
+	a.bgWg.Add(1)
+	a.bgMu.Unlock()
+	go func() {
+		defer a.bgWg.Done()
+		runRecovered("geoip", func() { geoip.InitGeoIpContext(a.serverCtx) })
+	}()
 }
 
 // PublicAddr returns the bound public listener address once Run has bound its socket.
@@ -171,6 +194,7 @@ func (a *App) Bootstrap() error {
 	}
 	a.dbReady = true
 	a.addCleanup("database", dbcore.CloseContext)
+	a.addCleanup("config-subscribers", config.ShutdownSubscribers)
 	if flags.StartupDashboardIsolation().PanelListen == "" {
 		saved, err := config.GetAs[flags.DashboardIsolation](config.DashboardIsolationKey)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -339,8 +363,21 @@ func (a *App) InitProviders() error {
 	a.initOAuth()
 
 	// GeoIP：可能涉及下载/加载 mmdb，放后台执行避免拖慢启动。
-	go runRecovered("geoip", geoip.InitGeoIp)
-	a.addCleanup("geoip", func(context.Context) error {
+	a.startBackgroundGeoIP()
+	a.addCleanup("geoip", func(ctx context.Context) error {
+		a.bgMu.Lock()
+		a.bgClosed = true
+		a.bgMu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			a.bgWg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), geoip.Shutdown())
+		}
 		return geoip.Shutdown()
 	})
 
@@ -694,10 +731,7 @@ func (a *App) StartBackground() error {
 	})
 
 	registerScheduledWork()
-	a.addCleanup("scheduler", func(context.Context) error {
-		corn.StopAll()
-		return nil
-	})
+	a.addCleanup("scheduler", corn.StopAllContext)
 
 	if err := cloudflared.AutoStart(GetEnv("KOMARI_CLOUDFLARED_TOKEN", "")); err != nil {
 		logger.Errorf("cloudflared", "failed to auto start: %v", err)
@@ -732,7 +766,7 @@ func (a *App) registerReloadHandlers(corsControllers ...*security.CorsController
 	// GeoIP provider 切换。
 	a.reload.Register("geoip-provider", func(event config.ConfigEvent) {
 		if event.IsChanged(config.GeoIpProviderKey) {
-			go runRecovered("geoip", geoip.InitGeoIp)
+			a.startBackgroundGeoIP()
 		}
 	})
 
@@ -1122,10 +1156,31 @@ func (a *App) Shutdown() error {
 		// 再次排空可能正处于升级临界区的 WebSocket 连接。
 		connection.CloseAll()
 
-		// 反序释放资源（后进先出）。
+		// 反序释放资源（后进先出），共享总预算并为 database 预留最小 WAL checkpoint 时间。
+		deadline := time.Now().Add(totalShutdownCleanupBudget)
 		for i := len(a.cleanups) - 1; i >= 0; i-- {
 			c := a.cleanups[i]
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			budget := perCleanupBudgetCap
+			if c.name == "database" {
+				remaining := time.Until(deadline)
+				if remaining < reservedDatabaseBudget {
+					budget = reservedDatabaseBudget
+				} else if remaining < budget {
+					budget = remaining
+				}
+			} else {
+				remaining := time.Until(deadline) - reservedDatabaseBudget
+				if remaining <= 0 {
+					logger.Warnf("server", "cleanup %q skipped budget wait: reserved database shutdown window reached", c.name)
+					err := context.DeadlineExceeded
+					a.shutdownErr = errors.Join(a.shutdownErr, fmt.Errorf("cleanup %q: %w", c.name, err))
+					continue
+				}
+				if remaining < budget {
+					budget = remaining
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
 			err := c.fn(ctx)
 			cancel()
 			if err != nil {
