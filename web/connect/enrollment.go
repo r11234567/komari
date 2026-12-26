@@ -260,6 +260,13 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 		(onAgentPlane(ctx) && protocol != 2) {
 		return nil, refreshCredentialRejected(errors.New("refresh credential rejected by Agent transport policy"))
 	}
+	// Resolve the active signing key before verifying the proof or opening the
+	// rotation DB transaction so unavailable signing keys never consume replay
+	// cache slots or contend on SQLite's single-conn pool.
+	signingKey, signKeyErr := enrollment.ActiveSigningKeyFor(agentPlaneAlgorithm(ctx))
+	if signKeyErr != nil {
+		return nil, connectError(connect.CodeUnavailable, enrollment.ErrRefreshSigningUnavailable)
+	}
 	var err error
 	if protocol == 2 {
 		requestID, expected, err = verifyRefreshV2(req.Msg.Proof, record, refreshToken)
@@ -268,13 +275,6 @@ func (s *enrollmentService) RefreshCredentials(ctx context.Context, req *connect
 	}
 	if err != nil {
 		return nil, connectError(connect.CodeUnauthenticated, errors.New("invalid refresh proof"))
-	}
-	// Resolve the active signing key before opening the rotation DB transaction
-	// so signing inside the transaction never contends on SQLite's single-conn
-	// pool and unavailable signing keys fail before consuming the refresh token.
-	signingKey, signKeyErr := enrollment.ActiveSigningKeyFor(agentPlaneAlgorithm(ctx))
-	if signKeyErr != nil {
-		return nil, connectError(connect.CodeUnavailable, enrollment.ErrRefreshSigningUnavailable)
 	}
 	buildSignedResponse := func(issued enrollment.Issued) (*enrollmentv1.RefreshCredentialsResponse, error) {
 		creds := &enrollmentv1.AgentCredentials{

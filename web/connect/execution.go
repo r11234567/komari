@@ -86,24 +86,18 @@ func (s *executionService) CreateExecution(ctx context.Context, req *connect.Req
 	if req.Msg.Timeout != nil {
 		timeoutSeconds = int64(req.Msg.Timeout.AsDuration() / time.Second)
 	}
-	if req.Msg.TwoFactor.GetAuthorizationToken() != "" {
-		proofTargets := credentialaction.ExecutionTargets(
-			agentIDs,
-			req.Msg.Command,
-			req.Msg.Arguments,
-			req.Msg.Environment,
-			req.Msg.WorkingDirectory,
-			timeoutSeconds,
-			req.Msg.MaxOutputBytes,
-			req.Msg.RunAsRoot,
-		)
-		if err := verifyConnectCredential(ctx, req.Msg.TwoFactor, "execution:create", proofTargets...); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := verifyConnectTwoFactor(meta, req.Msg.TwoFactor); err != nil {
-			return nil, err
-		}
+	proofTargets := credentialaction.ExecutionTargets(
+		agentIDs,
+		req.Msg.Command,
+		req.Msg.Arguments,
+		req.Msg.Environment,
+		req.Msg.WorkingDirectory,
+		timeoutSeconds,
+		req.Msg.MaxOutputBytes,
+		req.Msg.RunAsRoot,
+	)
+	if err := verifyConnectCredential(ctx, req.Msg.TwoFactor, "execution:create", proofTargets...); err != nil {
+		return nil, err
 	}
 	executions, err := executionapp.CreateBatch(agentIDs, ownerID, req.Msg.IdempotencyKey, spec)
 	if err != nil {

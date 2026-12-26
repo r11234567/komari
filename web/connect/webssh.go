@@ -21,10 +21,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const (
-	maxTerminalInput          = 1 << 20
-	terminalHeartbeatInterval = 5 * time.Second
-)
+const maxTerminalInput = 1 << 20
+
+var terminalHeartbeatInterval = 5 * time.Second
 
 type webSSHService struct {
 	websshv1connect.UnimplementedWebSSHServiceHandler
@@ -328,7 +327,16 @@ func (s *webSSHService) AttachSession(ctx context.Context, stream *connect.BidiS
 				err = nil
 			}
 		} else {
-			command, err = session.NextCommand(receiveCtx, sequence)
+			if !session.Grant.Alive() {
+				session.Close(websshv1.CloseReason_CLOSE_REASON_DEADLINE_EXCEEDED)
+				return connectError(connect.CodeUnauthenticated, workspace.ErrLocked)
+			}
+			wait, cancelWait := context.WithTimeout(receiveCtx, terminalHeartbeatInterval)
+			command, err = session.NextCommand(wait, sequence)
+			cancelWait()
+			if errors.Is(err, context.DeadlineExceeded) && receiveCtx.Err() == nil {
+				continue
+			}
 		}
 		if err != nil {
 			select {

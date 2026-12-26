@@ -263,3 +263,103 @@ func TestPublicServePluginFileSetsSandboxCSPAndEnforcesManifest(t *testing.T) {
 		}
 	}
 }
+
+type switchingOIDCProvider struct {
+	stubOIDCProvider
+	onCallback func()
+}
+
+func (p *switchingOIDCProvider) GetName() string { return "switchold" }
+func (p *switchingOIDCProvider) OnCallback(c *gin.Context, state string, q map[string]string, cb string) (factory.OidcCallback, error) {
+	if p.onCallback != nil {
+		p.onCallback()
+	}
+	return p.stubOIDCProvider.OnCallback(c, state, q, cb)
+}
+
+func TestOAuthCallbackSnapshotsProviderAcrossSwitchAndHandlesNil(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	factory.RegisterOidcProvider(func() factory.IOidcProvider { return &switchingOIDCProvider{} })
+	prevDomain, _ := config.GetAs[string](config.ScriptDomainKey, "")
+	prevEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if err := config.Set(config.ScriptDomainKey, "https://panel.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set(config.OAuthEnabledKey, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = config.Set(config.ScriptDomainKey, prevDomain)
+		_ = config.Set(config.OAuthEnabledKey, prevEnabled)
+		_ = oauth.Shutdown()
+	})
+
+	r := gin.New()
+	r.GET("/api/oauth", OAuth)
+	r.GET("/api/oauth_callback", OAuthCallback)
+
+	// Nil provider must return 503 without panicking.
+	if err := oauth.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	nilAuthRec := httptest.NewRecorder()
+	r.ServeHTTP(nilAuthRec, httptest.NewRequest(http.MethodGet, "/api/oauth", nil))
+	if nilAuthRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/oauth with nil provider = %d, want 503", nilAuthRec.Code)
+	}
+	nilCBReq := httptest.NewRequest(http.MethodGet, "/api/oauth_callback?state=s1&code=c1", nil)
+	nilCBReq.AddCookie(&http.Cookie{Name: security.OAuthStateCookieName, Value: "s1"})
+	nilCBRec := httptest.NewRecorder()
+	r.ServeHTTP(nilCBRec, nilCBReq)
+	if nilCBRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/oauth_callback with nil provider = %d, want 503", nilCBRec.Code)
+	}
+
+	// Switching global provider mid-callback must still bind using the original provider name.
+	if err := oauth.LoadProvider("switchold", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	oldProv := oauth.CurrentProvider().(*switchingOIDCProvider)
+	oldProv.subject = "race-user-42"
+	oldProv.onCallback = func() {
+		if err := oauth.LoadProvider("stuboidc", "{}"); err != nil {
+			t.Errorf("mid-callback LoadProvider failed: %v", err)
+		}
+	}
+
+	userUUID := uuid.NewString()
+	sessionToken, err := accounts.CreateSession(userUUID, 3600, "test-agent", "127.0.0.1", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := dbcore.GetDBInstance()
+	if err := db.Create(&models.User{UUID: userUUID, Username: "oauth-race-" + userUUID[:8], Passwd: "unused"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.Where("uuid = ?", userUUID).Delete(&models.Session{})
+		db.Where("uuid = ?", userUUID).Delete(&models.User{})
+	})
+
+	_, state := oldProv.GetAuthorizationURL("https://panel.example/api/oauth_callback")
+	bindNonce, err := oauth.IssueBindingToken(userUUID, sessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/oauth_callback?state="+state+"&code=abc", nil)
+	cbReq.AddCookie(&http.Cookie{Name: security.OAuthStateCookieName, Value: state})
+	cbReq.AddCookie(&http.Cookie{Name: security.OAuthBindCookieName, Value: bindNonce})
+	cbReq.AddCookie(&http.Cookie{Name: security.SessionCookieName, Value: sessionToken})
+	cbRec := httptest.NewRecorder()
+	r.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("callback = %d, body=%s", cbRec.Code, cbRec.Body.String())
+	}
+	var updated models.User
+	if err := db.Where("uuid = ?", userUUID).First(&updated).Error; err != nil {
+		t.Fatal(err)
+	}
+	if updated.SSOID != "switchold_race-user-42" {
+		t.Fatalf("bound sso_id = %q, want switchold_race-user-42", updated.SSOID)
+	}
+}

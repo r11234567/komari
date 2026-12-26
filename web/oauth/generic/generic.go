@@ -1,6 +1,7 @@
 package generic
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -106,16 +107,30 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 	}
 
 	var user map[string]interface{}
-	if err := json.Unmarshal(userBody, &user); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(userBody))
+	decoder.UseNumber()
+	if err := decoder.Decode(&user); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse user info response: %v", err)
 	}
 
-	userId, ok := user[g.Addition.UserIDField]
-	if !ok || userId == nil || fmt.Sprintf("%v", userId) == "" {
+	rawUserId, ok := user[g.Addition.UserIDField]
+	if !ok || rawUserId == nil {
+		return factory.OidcCallback{}, fmt.Errorf("user id field '%s' not found in user info response", g.Addition.UserIDField)
+	}
+	var userId string
+	switch v := rawUserId.(type) {
+	case string:
+		userId = strings.TrimSpace(v)
+	case json.Number:
+		userId = v.String()
+	default:
+		userId = fmt.Sprintf("%v", v)
+	}
+	if userId == "" {
 		return factory.OidcCallback{}, fmt.Errorf("user id field '%s' not found in user info response", g.Addition.UserIDField)
 	}
 
-	return factory.OidcCallback{UserId: fmt.Sprintf("%v", userId)}, nil
+	return factory.OidcCallback{UserId: userId}, nil
 }
 func (g *Generic) Init() error {
 	g.stateStore = factory.NewStateStore(0, 0)

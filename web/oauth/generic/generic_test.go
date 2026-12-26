@@ -69,3 +69,45 @@ func TestGenericOnCallbackConsumesStateOnceAndRejectsOversizedResponse(t *testin
 		t.Fatalf("oversized response error = %v, want size cap error", err)
 	}
 }
+
+func TestGenericOnCallbackPreservesLargeIntegerUserID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			_, _ = w.Write([]byte(`{"access_token":"gen_big_id_token"}`))
+		case "/user":
+			_, _ = w.Write([]byte(`{"id":1234567890123456789}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	provider := &Generic{
+		Addition: Addition{
+			ClientId:     "cid",
+			ClientSecret: "csec",
+			AuthURL:      srv.URL + "/auth",
+			TokenURL:     srv.URL + "/token",
+			UserInfoURL:  srv.URL + "/user",
+			UserIDField:  "id",
+		},
+	}
+	if err := provider.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Destroy()
+
+	const state = "generic-snowflake-state"
+	if !provider.stateStore.Issue(state) {
+		t.Fatal("failed to issue state")
+	}
+	res, err := provider.OnCallback(nil, state, map[string]string{"code": "auth-code"}, "https://panel.example/api/oauth_callback")
+	if err != nil {
+		t.Fatalf("OnCallback failed: %v", err)
+	}
+	if res.UserId != "1234567890123456789" {
+		t.Fatalf("UserId = %q, want exact 1234567890123456789", res.UserId)
+	}
+}
