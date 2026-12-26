@@ -67,6 +67,12 @@ func RequireRole(allowedRoles ...string) gin.HandlerFunc {
 				return
 			}
 		}
+		if AuthStorageUnavailable(c) {
+			c.Header("Retry-After", "2")
+			RespondError(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
+			c.Abort()
+			return
+		}
 		RespondError(c, http.StatusUnauthorized, "Unauthorized.")
 		c.Abort()
 	}
@@ -300,8 +306,12 @@ func checkTokenAndGetUUID(token string) (string, error) {
 	// longer valid for agent RPC — agents must enroll via the device-code flow and
 	// present an AT. This closes the path where a leaked permanent token could
 	// authenticate an agent indefinitely without any rotation or expiry.
-	if uuid, err := enrollment.ResolveAccessToken(token); err == nil && uuid != "" {
+	uuid, err := enrollment.ResolveAccessToken(token)
+	if err == nil && uuid != "" {
 		return uuid, nil
+	}
+	if enrollment.IsStorageError(err) {
+		return "", err
 	}
 	return "", nil
 }

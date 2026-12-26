@@ -183,8 +183,8 @@ func TestFetchReleaseListHandlesMultiMegabytePayloadAndStreamingTruncation(t *te
 	if cat.LatestSnapshotVersion != "Snapshot-2612260428" {
 		t.Fatalf("expected LatestSnapshotVersion=Snapshot-2612260428, got %+v", cat)
 	}
-	if cat.LatestVersion != "" || cat.FallbackVersion != "" {
-		t.Fatalf("expected legacy 1.2.100 filtered from LatestVersion and FallbackVersion, got %+v", cat)
+	if cat.LatestVersion != "1.2.100" || cat.FallbackVersion != "" {
+		t.Fatalf("expected LatestVersion=1.2.100 visible for display and legacy filtered from FallbackVersion, got %+v", cat)
 	}
 
 	// Simulate hitting the byte cap mid-array after item #0: streaming decoder must preserve item #0.

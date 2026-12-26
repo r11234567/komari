@@ -318,6 +318,7 @@ func PollWithKeyProof(deviceCode string, proof []byte, algorithm securityv1.Sign
 		return Attempt{}, nil, err
 	}
 	if cache != nil {
+		InvalidateAgentAuthCache(attempt.Client)
 		pollGraceCache.Store(code, cache)
 		if attempt.Reenrolled {
 			agentcredentials.CancelStreams(attempt.Client)
@@ -400,6 +401,9 @@ func Approve(userCode, clientUUID, approvedBy string, createdClient bool) (Attem
 		attempt = toAttempt(row)
 		return nil
 	})
+	if err == nil {
+		InvalidateAgentAuthCache(clientUUID)
+	}
 	return attempt, err
 }
 
@@ -478,6 +482,7 @@ func Refresh(refreshToken string) (Issued, models.AgentCredential, error) {
 func Revoke(clientUUID, reason string) error {
 	err := agentcredentials.Revoke(dbcore.GetDBInstance(), clientUUID, reason)
 	if err == nil {
+		InvalidateAgentAuthCache(clientUUID)
 		agentcredentials.CancelStreams(clientUUID)
 		privilegeddelivery.Notify(clientUUID)
 	}
@@ -502,33 +507,57 @@ func LookupAccessTokenContext(ctx context.Context, accessToken string) (clientUU
 func lookupAccessTokenDB(db *gorm.DB, accessToken string, now time.Time) (string, bool, error) {
 	digest := hashToken(accessToken)
 	if digest == "" {
-		return "", false, errors.New("an access token is required")
+		return "", false, ErrTokenRequired
 	}
 	if db == nil {
 		return "", false, errors.New("database unavailable")
 	}
+	pool := dbConnPool(db)
+	if id, known, err, hit := authCache.getToken(pool, digest, now); hit {
+		return id, known, err
+	}
 	var row models.AgentCredential
 	if err := db.Where("access_token_hash = ? OR previous_access_hash = ?", digest, digest).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			authCache.deleteToken(digest)
+		}
 		return "", false, err
 	}
+	isPrevious := digest != row.AccessTokenHash
 	// SQLite stores datetime offsets in text. Comparing a legacy local-offset
 	// expiry to UTC text can accept an expired handoff. Compare actual instants
 	// after decoding, independently of the host timezone or persisted offset.
-	if digest != row.AccessTokenHash && (row.PreviousAccessExpires == nil || !now.Before(*row.PreviousAccessExpires)) {
-		return "", true, errors.New("the access token handoff has expired")
+	if isPrevious && (row.PreviousAccessExpires == nil || !now.Before(*row.PreviousAccessExpires)) {
+		authCache.deleteToken(digest)
+		return "", true, ErrTokenHandoffExpired
 	}
 	if row.RevokedAt != nil {
-		return "", true, errors.New("these credentials were revoked")
+		authCache.deleteToken(digest)
+		return "", true, ErrTokenRevoked
 	}
 	if (row.EnrollmentExpiresAt != nil && !now.Before(*row.EnrollmentExpiresAt)) || (row.LifecycleVersion > 0 && !now.Before(row.RefreshExpiresAt)) {
-		return "", true, errors.New("machine authorization expired; administrator reapproval required")
+		authCache.deleteToken(digest)
+		return "", true, ErrEnrollmentExpired
 	}
 	if !now.Before(row.AccessExpiresAt) {
-		return "", true, errors.New("the access token has expired")
+		authCache.deleteToken(digest)
+		return "", true, ErrTokenExpired
 	}
 	if curEpoch := dbcore.CurrentSecurityEpoch(); curEpoch > 1 && row.SecurityEpoch < curEpoch {
+		authCache.deleteToken(digest)
 		return "", true, ErrEpochMismatch
 	}
+	authCache.putToken(pool, digest, cachedTokenEntry{
+		clientUUID:            row.Client,
+		accessExpiresAt:       row.AccessExpiresAt,
+		previousAccessExpires: row.PreviousAccessExpires,
+		enrollmentExpiresAt:   row.EnrollmentExpiresAt,
+		refreshExpiresAt:      row.RefreshExpiresAt,
+		lifecycleVersion:      row.LifecycleVersion,
+		isPrevious:            isPrevious,
+		securityEpoch:         row.SecurityEpoch,
+		cachedAt:              now,
+	})
 	return row.Client, true, nil
 }
 
@@ -596,12 +625,24 @@ func ResolveAgentPublicKey(clientUUID string) ([]byte, error) {
 
 // ResolveAgentProofKey returns the pinned key and whether it has upgraded to JWT proofs.
 func ResolveAgentProofKey(clientUUID string) ([]byte, bool, error) {
+	db := dbcore.GetDBInstance()
+	pool := dbConnPool(db)
+	now := time.Now().UTC()
+	if pk, jwtRequired, hit := authCache.getProofKey(pool, clientUUID, now); hit {
+		return pk, jwtRequired, nil
+	}
 	cred, err := GetCredential(clientUUID)
 	if err != nil {
 		return nil, false, err
 	}
 	raw, err := CredentialPublicKey(cred)
-	return raw, cred.DPoPJWTRequired, err
+	if err != nil {
+		return nil, false, err
+	}
+	if cred.RevokedAt == nil {
+		authCache.putProofKey(pool, clientUUID, raw, cred.DPoPJWTRequired, cred.SecurityEpoch, now)
+	}
+	return raw, cred.DPoPJWTRequired, nil
 }
 
 func CredentialPublicKey(cred models.AgentCredential) ([]byte, error) {
@@ -611,16 +652,20 @@ func CredentialPublicKey(cred models.AgentCredential) ([]byte, error) {
 		algorithm = signatures.Ed25519
 	}
 	if err != nil || signatures.PublicAlgorithm(raw) != algorithm {
-		return nil, errors.New("invalid agent public key")
+		return nil, ErrInvalidPublicKey
 	}
 	return raw, nil
 }
 
 // RequireAgentDPoPJWT records the upgrade for the key that proved possession.
 func RequireAgentDPoPJWT(ctx context.Context, agentID string, key []byte) error {
-	return dbcore.GetDBInstance().WithContext(ctx).Model(&models.AgentCredential{}).
+	err := dbcore.GetDBInstance().WithContext(ctx).Model(&models.AgentCredential{}).
 		Where("client = ? AND agent_public_key = ? AND revoked_at IS NULL", agentID, base64.StdEncoding.EncodeToString(key)).
 		UpdateColumn("dpop_jwt_required", true).Error
+	if err == nil {
+		InvalidateAgentAuthCache(agentID)
+	}
+	return err
 }
 
 // issueLocked mints a pair inside an open transaction.

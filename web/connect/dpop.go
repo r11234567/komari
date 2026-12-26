@@ -42,6 +42,8 @@ const (
 	dpopNonceBucketSeconds = 60
 )
 
+var errAuthStorageUnavailable = errors.New("authentication storage temporarily unavailable")
+
 // replayEntry tracks an active replay-prevention key and its owner bucket.
 type replayEntry struct {
 	subject string
@@ -285,6 +287,9 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 		}
 		pk, pinned, err := enrollment.ResolveAgentProofKey(principal.ClientUUID)
 		if err != nil {
+			if enrollment.IsStorageError(err) {
+				return fmt.Errorf("%w: %w", errAuthStorageUnavailable, err)
+			}
 			// Legacy un-enrolled agents have no row in agent_credentials; only
 			// allow unsigned passthrough when no credential row exists AND no
 			// proof header was supplied. Any DB failure or corrupted key fails closed.
@@ -321,7 +326,12 @@ func verifyDPoP(c *gin.Context, principal *rpc.Principal) error {
 			return err
 		}
 		if !requireJWT {
-			return enrollment.RequireAgentDPoPJWT(c.Request.Context(), principal.ClientUUID, pubKey)
+			if err := enrollment.RequireAgentDPoPJWT(c.Request.Context(), principal.ClientUUID, pubKey); err != nil {
+				if enrollment.IsStorageError(err) {
+					return fmt.Errorf("%w: %w", errAuthStorageUnavailable, err)
+				}
+				return err
+			}
 		}
 		return nil
 	}
