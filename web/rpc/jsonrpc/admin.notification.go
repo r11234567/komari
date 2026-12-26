@@ -112,12 +112,12 @@ func adminSetNotificationChannelConfiguration(_ context.Context, req *rpc.JsonRp
 	return nil, nil
 }
 
-func adminSendNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminSendNotification(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	event, err := bindNotificationEvent(req)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
-	if err := messageSender.SendNotification(event); err != nil {
+	if err := messageSender.SendNotificationContext(ctx, event); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to send notification: "+err.Error(), nil)
 	}
 	return nil, nil

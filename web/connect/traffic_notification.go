@@ -86,7 +86,7 @@ func DispatchTrafficNotifications(ctx context.Context, now time.Time) {
 			err = dbcore.GetDBInstance().WithContext(ctx).Select("uuid", "name").Where("uuid = ?", d.Agent).Take(&node).Error
 		}
 		if err == nil {
-			err = messageSender.SendRoutedChannel(trafficIncidentNotification(node, &ev), d.Channel)
+			err = messageSender.SendRoutedChannelContext(ctx, trafficIncidentNotification(node, &ev), d.Channel)
 		}
 		retry := err != nil && !errors.Is(err, gorm.ErrRecordNotFound)
 		if retry {

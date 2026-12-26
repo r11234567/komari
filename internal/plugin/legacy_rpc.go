@@ -313,7 +313,7 @@ func (b *legacyNotificationBudget) send(ctx context.Context, req *rpc.JsonRpcReq
 	if ctx.Err() != nil || !b.allow(time.Now()) {
 		return rpc.MakeError(rpc.Unavailable, "plugin notification unavailable or rate limited", nil)
 	}
-	if err := messageSender.SendNotification(event); err != nil {
+	if err := messageSender.SendNotificationContext(ctx, event); err != nil {
 		return rpc.MakeError(rpc.InternalError, "plugin notification delivery failed", nil)
 	}
 	return nil

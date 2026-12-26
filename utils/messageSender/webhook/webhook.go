@@ -38,21 +38,16 @@ func (w *WebhookSender) Send(ctx context.Context, notification messageSender.Not
 		method = "GET" // 默认使用 GET
 	}
 
-	// 解析自定义头部（提前解析以便 Content-Type 参与模板转义判定）
-	var customHeaders map[string]string
-	if strings.TrimSpace(addition.Headers) != "" {
-		if err := json.Unmarshal([]byte(addition.Headers), &customHeaders); err != nil {
-			return fmt.Errorf("invalid webhook headers JSON: %w", err)
-		}
-		for key, value := range customHeaders {
-			if strings.EqualFold(key, "Content-Type") && strings.TrimSpace(value) != "" {
-				addition.ContentType = value
-			}
-		}
+	// 按 JSON 原始键顺序确定性解析自定义头部（大小写冲突键遵循 JSON last-key-wins）。
+	customHeaders, err := parseWebhookHeaders(addition.Headers)
+	if err != nil {
+		return err
+	}
+	if ct := strings.TrimSpace(customHeaders.Get("Content-Type")); ct != "" {
+		addition.ContentType = ct
 	}
 
 	var req *http.Request
-	var err error
 
 	switch method {
 	case "POST":
@@ -74,9 +69,15 @@ func (w *WebhookSender) Send(ctx context.Context, notification messageSender.Not
 		return fmt.Errorf("load webhook destination policy: %w", err)
 	}
 
-	// 设置自定义头部
-	for key, value := range customHeaders {
-		req.Header.Set(key, value)
+	// 设置自定义头部（跳过空白 Content-Type，确保请求头与 Body 转义判定严格一致）
+	for key, values := range customHeaders {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(key, "Content-Type") && strings.TrimSpace(values[0]) == "" {
+			continue
+		}
+		req.Header.Set(key, values[0])
 	}
 
 	// 设置基本认证
@@ -160,6 +161,56 @@ func (w *WebhookSender) replaceTemplateJSON(template, message, title string) str
 	result = strings.ReplaceAll(result, "{{message}}", jsonUnicodeEscapeString(message))
 	result = strings.ReplaceAll(result, "{{title}}", jsonUnicodeEscapeString(title))
 	return result
+}
+
+// parseWebhookHeaders parses a JSON header object in source key order so
+// case-insensitive duplicate keys deterministically resolve last-key-wins.
+func parseWebhookHeaders(raw string) (http.Header, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid webhook headers JSON: %w", err)
+	}
+	if tok == nil {
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("invalid webhook headers JSON: trailing data")
+		}
+		return nil, nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("invalid webhook headers JSON: expected object")
+	}
+	headers := make(http.Header)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("invalid webhook headers JSON: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid webhook headers JSON: header name must be string")
+		}
+		var value string
+		if err := dec.Decode(&value); err != nil {
+			return nil, fmt.Errorf("invalid webhook headers JSON: %w", err)
+		}
+		headers.Set(key, value)
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid webhook headers JSON: %w", err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, fmt.Errorf("invalid webhook headers JSON: expected closing brace")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid webhook headers JSON: trailing data")
+	}
+	return headers, nil
 }
 
 // isJSONContentType 判断是否为 JSON 内容类型

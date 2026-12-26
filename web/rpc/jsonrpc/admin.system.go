@@ -262,7 +262,7 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	}, nil
 }
 
-func adminTestSendMessage(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminTestSendMessage(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		Provider string `json:"provider"`
 	}
@@ -272,7 +272,7 @@ func adminTestSendMessage(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	if params.Provider == "" {
 		params.Provider, _ = config.GetAs[string](config.NotificationMethodKey, "none")
 	}
-	err := messageSender.SendTestEventTo(params.Provider, models.EventMessage{
+	err := messageSender.SendTestEventToContext(ctx, params.Provider, models.EventMessage{
 		Event:   "Test",
 		Time:    time.Now().UTC(),
 		Message: "This is a test message from Komari.",

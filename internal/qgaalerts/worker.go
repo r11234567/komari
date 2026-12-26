@@ -92,7 +92,9 @@ func Run(ctx context.Context, db *gorm.DB, warn func(error)) {
 			}
 			cleanup = now.Add(time.Hour)
 		}
-		if e := Dispatch(ctx, db, now, messageSender.SendEvent); e != nil && ctx.Err() == nil {
+		if e := Dispatch(ctx, db, now, func(event models.EventMessage) error {
+			return messageSender.SendEventContext(ctx, event)
+		}); e != nil && ctx.Err() == nil {
 			warn(e)
 		}
 		select {
