@@ -61,12 +61,13 @@ func (w *WebhookSender) Send(ctx context.Context, notification messageSender.Not
 	}
 
 	// 解析并设置自定义头部
-	if addition.Headers != "" {
+	if strings.TrimSpace(addition.Headers) != "" {
 		var headers map[string]string
-		if err := json.Unmarshal([]byte(addition.Headers), &headers); err == nil {
-			for key, value := range headers {
-				req.Header.Set(key, value)
-			}
+		if err := json.Unmarshal([]byte(addition.Headers), &headers); err != nil {
+			return fmt.Errorf("invalid webhook headers JSON: %w", err)
+		}
+		for key, value := range headers {
+			req.Header.Set(key, value)
 		}
 	}
 
@@ -114,7 +115,7 @@ func (w *WebhookSender) createPOSTRequest(addition Addition, message, title stri
 }
 
 func (w *WebhookSender) createGETRequest(addition Addition, message, title string) (*http.Request, error) {
-	URL := w.replaceTemplate(addition.URL, message, title)
+	URL := w.replaceTemplate(addition.URL, url.QueryEscape(message), url.QueryEscape(title))
 	u, err := url.Parse(URL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)

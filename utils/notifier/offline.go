@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"sync"
@@ -28,6 +29,66 @@ type notificationState struct {
 // clientStates 使用 sync.Map 实现对客户端状态的并发访问。
 // 映射关系：clientID (string) -> *notificationState
 var clientStates sync.Map
+
+var (
+	offlineLifecycleMu sync.Mutex
+	offlineCtx         context.Context
+	offlineCancel      context.CancelFunc
+	offlineWg          sync.WaitGroup
+	offlineClosed      bool
+)
+
+// InitOfflineNotifier prepares a fresh lifecycle context for offline/online
+// notification goroutines.
+func InitOfflineNotifier() {
+	offlineLifecycleMu.Lock()
+	defer offlineLifecycleMu.Unlock()
+	if offlineCancel != nil {
+		offlineCancel()
+	}
+	offlineCtx, offlineCancel = context.WithCancel(context.Background())
+	offlineClosed = false
+}
+
+// ShutdownOfflineNotifier cancels pending grace timers and waits for in-flight
+// offline/online notification goroutines to exit (or ctx to expire).
+func ShutdownOfflineNotifier(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	offlineLifecycleMu.Lock()
+	offlineClosed = true
+	cancel := offlineCancel
+	offlineCancel = nil
+	offlineLifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		offlineWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func acquireOfflineWork() (context.Context, bool) {
+	offlineLifecycleMu.Lock()
+	defer offlineLifecycleMu.Unlock()
+	if offlineClosed {
+		return nil, false
+	}
+	if offlineCtx == nil {
+		offlineCtx, offlineCancel = context.WithCancel(context.Background())
+	}
+	offlineWg.Add(1)
+	return offlineCtx, true
+}
 
 func ForgetClient(clientID string) {
 	value, exists := clientStates.LoadAndDelete(clientID)
@@ -127,9 +188,24 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		return
 	}
 
+	ctx, ok := acquireOfflineWork()
+	if !ok {
+		return
+	}
+
 	// 新建协程，等待宽限期后判断是否需要发送通知。
 	go func(startTime time.Time, expectedConnectionID int64) {
-		time.Sleep(gracePeriod)
+		defer offlineWg.Done()
+		timer := time.NewTimer(gracePeriod)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		state.mu.Lock()
 		defer state.mu.Unlock()
@@ -148,20 +224,29 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		state.isConnExist = false
 
 		// Send notification
-		message := fmt.Sprintf("🔴%s is offline", client.Name)
-		go func(msg string) {
-			if err := messageSender.SendEvent(models.EventMessage{
-				Kind:    messageSender.KindOffline,
-				Event:   messageevent.Offline,
-				Clients: []models.Client{client},
-				Time:    time.Now().UTC(),
-				//Message: msg,
-				Emoji: "🔴",
-			}); err != nil {
-				logger.ErrorArgs("notifier", "Failed to send offline notification:", err)
-			}
-		}(message)
+		if sendCtx, canSend := acquireOfflineWork(); canSend {
+			message := fmt.Sprintf("🔴%s is offline", client.Name)
+			go func(msg string) {
+				defer offlineWg.Done()
+				if sendCtx.Err() != nil {
+					return
+				}
+				if err := messageSender.SendEvent(models.EventMessage{
+					Kind:    messageSender.KindOffline,
+					Event:   messageevent.Offline,
+					Clients: []models.Client{client},
+					Time:    time.Now().UTC(),
+					//Message: msg,
+					Emoji: "🔴",
+				}); err != nil {
+					logger.ErrorArgs("notifier", "Failed to send offline notification:", err)
+				}
+			}(message)
+		}
 
+		if ctx.Err() != nil {
+			return
+		}
 		// 更新数据库中的最后通知时间
 		db := dbcore.GetDBInstance()
 		if err := db.Model(&models.OfflineNotification{}).Where("client = ?", clientID).Update("last_notified", now.UTC()).Error; err != nil {
@@ -197,17 +282,23 @@ func OnlineNotification(clientID string, connectionID int64) {
 	}
 
 	// 规则4：客户端离线足够久已通知（或未待离线），现在重新上线，发送上线通知。
-	message := fmt.Sprintf("🟢%s is online", client.Name)
-	go func(msg string) {
-		if err := messageSender.SendEvent(models.EventMessage{
-			Kind:    messageSender.KindOnline,
-			Event:   messageevent.Online,
-			Clients: []models.Client{client},
-			Time:    time.Now().UTC(),
-			//Message: msg,
-			Emoji: "🟢",
-		}); err != nil {
-			logger.ErrorArgs("notifier", "Failed to send online notification:", err)
-		}
-	}(message)
+	if sendCtx, canSend := acquireOfflineWork(); canSend {
+		message := fmt.Sprintf("🟢%s is online", client.Name)
+		go func(msg string) {
+			defer offlineWg.Done()
+			if sendCtx.Err() != nil {
+				return
+			}
+			if err := messageSender.SendEvent(models.EventMessage{
+				Kind:    messageSender.KindOnline,
+				Event:   messageevent.Online,
+				Clients: []models.Client{client},
+				Time:    time.Now().UTC(),
+				//Message: msg,
+				Emoji: "🟢",
+			}); err != nil {
+				logger.ErrorArgs("notifier", "Failed to send online notification:", err)
+			}
+		}(message)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/internal/datadir"
@@ -21,6 +22,24 @@ func resolveExportWorkerQueueDir(queueFlag string, queueChanged bool) string {
 		}
 	}
 	return queueFlag
+}
+
+func waitExportWorkerBackoff(ctx context.Context, current time.Duration) (time.Duration, error) {
+	next := 250 * time.Millisecond
+	if current > 0 {
+		next = current * 2
+		if next > 10*time.Second {
+			next = 10 * time.Second
+		}
+	}
+	timer := time.NewTimer(next)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return next, ctx.Err()
+	case <-timer.C:
+		return next, nil
+	}
 }
 
 func init() {
@@ -38,12 +57,21 @@ func init() {
 		queueDir := resolveExportWorkerQueueDir(dir, cmd.Flags().Changed("queue"))
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
+		var busyBackoff time.Duration
 		for {
 			q, err := historyexport.OpenWorkerQueue(ctx, queueDir)
 			if errors.Is(err, context.Canceled) {
 				return nil
 			}
 			if err != nil {
+				if historyexport.IsTransientDatabaseBusy(err) {
+					var waitErr error
+					busyBackoff, waitErr = waitExportWorkerBackoff(ctx, busyBackoff)
+					if waitErr != nil {
+						return nil
+					}
+					continue
+				}
 				return err
 			}
 			w := historyexport.Worker{Queue: q, InstanceCgroup: instance, IOBytesPerSecond: ioRate}
@@ -52,6 +80,15 @@ func init() {
 			if errors.Is(err, context.Canceled) {
 				return closeErr
 			}
+			if historyexport.IsTransientDatabaseBusy(err) && closeErr == nil {
+				var waitErr error
+				busyBackoff, waitErr = waitExportWorkerBackoff(ctx, busyBackoff)
+				if waitErr != nil {
+					return nil
+				}
+				continue
+			}
+			busyBackoff = 0
 			if !errors.Is(err, historyexport.ErrQueueReplaced) || closeErr != nil {
 				return errors.Join(err, closeErr)
 			}

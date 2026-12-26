@@ -139,14 +139,14 @@ func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeRes
 	client.SetReadLimit(maxWSFrameBytes)
 	client.SetCloseHandler(func(int, string) error { return nil })
 	client.SetPongHandler(func(appData string) error {
-		if err := writeWorkerWSMessage(conn, websocket.PongMessage, []byte(appData)); err != nil {
+		if err := writeWorkerWSWithTimeout(conn, websocket.PongMessage, []byte(appData), routeWSWriteTimeout); err != nil {
 			_ = conn.Close()
 			return err
 		}
 		return nil
 	})
 	client.SetPingHandler(func(appData string) error {
-		if err := writeWorkerWSMessage(conn, websocket.PingMessage, []byte(appData)); err != nil {
+		if err := writeWorkerWSWithTimeout(conn, websocket.PingMessage, []byte(appData), routeWSWriteTimeout); err != nil {
 			_ = conn.Close()
 			return err
 		}
@@ -168,7 +168,7 @@ func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeRes
 				}
 				return
 			}
-			if err := writeWorkerWSMessage(conn, kind, data); err != nil {
+			if err := writeWorkerWSWithTimeout(conn, kind, data, routeWSWriteTimeout); err != nil {
 				_ = conn.Close()
 				return
 			}
@@ -178,6 +178,9 @@ func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeRes
 	for {
 		kind, data, err := readWorkerWSMessage(conn)
 		if err != nil {
+			if wroteClose && errors.Is(err, io.EOF) {
+				return nil
+			}
 			return err
 		}
 		deadline := time.Now().Add(routeWSWriteTimeout)
@@ -228,6 +231,14 @@ func writeWorkerWSMessage(conn *net.UnixConn, kind int, data []byte) error {
 		return err
 	}
 	return writeWorkerBytes(conn, data, maxWSFrameBytes)
+}
+
+func writeWorkerWSWithTimeout(conn *net.UnixConn, kind int, data []byte, timeout time.Duration) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	err := writeWorkerWSMessage(conn, kind, data)
+	return errors.Join(err, conn.SetWriteDeadline(time.Time{}))
 }
 
 func parseWorkerWSClose(data []byte) (int, string, error) {

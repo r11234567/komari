@@ -81,6 +81,7 @@ const (
 	//
 	// defaultTDigestCompression 在调用方未提供有效值时使用。
 	defaultTDigestCompression = 100.0
+	maxTDigestCompression     = 10000.0
 	// tdigestMagic0 is the first magic byte in the binary format.
 	//
 	// tdigestMagic0 是二进制格式的第一个 magic 字节。
@@ -107,12 +108,24 @@ const (
 // NewTDigest 返回一个空 digest。compression 在大小和精度之间取舍；值越高会保留
 // 更多质心。小于等于 1 的值会回退到默认值（100），这通常能把每个 digest 控制在
 // 几 KB，同时让典型分布的尾部误差远低于 1%。
-func NewTDigest(compression float64) *TDigest {
-	if compression <= 1 {
-		compression = defaultTDigestCompression
+func sanitizeTDigestCompression(compression float64) float64 {
+	if math.IsNaN(compression) || math.IsInf(compression, 0) || compression <= 1 {
+		return defaultTDigestCompression
 	}
+	if compression > maxTDigestCompression {
+		return maxTDigestCompression
+	}
+	return compression
+}
+
+func isValidCentroid(c centroid) bool {
+	return !math.IsNaN(c.mean) && !math.IsInf(c.mean, 0) &&
+		!math.IsNaN(c.weight) && !math.IsInf(c.weight, 0) && c.weight > 0
+}
+
+func NewTDigest(compression float64) *TDigest {
 	return &TDigest{
-		compression: compression,
+		compression: sanitizeTDigestCompression(compression),
 		min:         math.Inf(1),
 		max:         math.Inf(-1),
 		processed:   true,
@@ -123,9 +136,10 @@ func NewTDigest(compression float64) *TDigest {
 //
 // Add 将一个观测值及其权重合入摘要；权重必须大于 0。
 func (t *TDigest) Add(x, w float64) {
-	if w <= 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 || math.IsNaN(x) || math.IsInf(x, 0) {
 		return
 	}
+	t.compression = sanitizeTDigestCompression(t.compression)
 	t.centroids = append(t.centroids, centroid{mean: x, weight: w})
 	t.count += w
 	if x < t.min {
@@ -149,18 +163,35 @@ func (t *TDigest) Add(x, w float64) {
 // Merge 将 other 的每个质心合入 t。rollup 合成依赖这个操作：粗桶会合并它所覆盖的
 // 细桶 digest。
 func (t *TDigest) Merge(other *TDigest) {
-	if other == nil || other.count == 0 {
+	if other == nil {
 		return
 	}
 	other.process()
-	for _, c := range other.centroids {
-		t.centroids = append(t.centroids, c)
+	if other.count <= 0 || len(other.centroids) == 0 {
+		return
 	}
-	t.count += other.count
-	if other.min < t.min {
+	added := false
+	for _, c := range other.centroids {
+		if !isValidCentroid(c) {
+			continue
+		}
+		t.centroids = append(t.centroids, c)
+		t.count += c.weight
+		if c.mean < t.min {
+			t.min = c.mean
+		}
+		if c.mean > t.max {
+			t.max = c.mean
+		}
+		added = true
+	}
+	if !added {
+		return
+	}
+	if !math.IsNaN(other.min) && !math.IsInf(other.min, 0) && other.min < t.min {
 		t.min = other.min
 	}
-	if other.max > t.max {
+	if !math.IsNaN(other.max) && !math.IsInf(other.max, 0) && other.max > t.max {
 		t.max = other.max
 	}
 	t.processed = false
@@ -184,14 +215,36 @@ func (t *TDigest) process() {
 	if t.processed {
 		return
 	}
+	t.compression = sanitizeTDigestCompression(t.compression)
 	if len(t.centroids) == 0 {
+		t.count = 0
+		t.min = math.Inf(1)
+		t.max = math.Inf(-1)
 		t.processed = true
 		return
 	}
+	valid := t.centroids[:0]
+	total := 0.0
+	for _, c := range t.centroids {
+		if !isValidCentroid(c) {
+			continue
+		}
+		valid = append(valid, c)
+		total += c.weight
+	}
+	if len(valid) == 0 || total <= 0 || math.IsNaN(total) || math.IsInf(total, 0) {
+		t.centroids = nil
+		t.count = 0
+		t.min = math.Inf(1)
+		t.max = math.Inf(-1)
+		t.processed = true
+		return
+	}
+	t.centroids = valid
+	t.count = total
 	sort.Slice(t.centroids, func(i, j int) bool {
 		return t.centroids[i].mean < t.centroids[j].mean
 	})
-	total := t.count
 	merged := t.centroids[:0:0] // fresh backing array; don't alias input mid-merge
 	cur := t.centroids[0]
 	weightBefore := 0.0
@@ -222,9 +275,12 @@ func (t *TDigest) process() {
 // Quantile 用质心中心之间的线性插值估算 [0,1] 分位点，极端尾部锚定到
 // 已观测的最小值和最大值。
 func (t *TDigest) Quantile(q float64) float64 {
+	if math.IsNaN(q) {
+		return math.NaN()
+	}
 	t.process()
 	n := len(t.centroids)
-	if n == 0 {
+	if n == 0 || t.count <= 0 || math.IsNaN(t.count) || math.IsInf(t.count, 0) {
 		return math.NaN()
 	}
 	if q <= 0 {
@@ -241,6 +297,9 @@ func (t *TDigest) Quantile(q float64) float64 {
 	// Head: between the observed min and the first centroid's center.
 	c0 := t.centroids[0]
 	if index < c0.weight/2 {
+		if c0.weight <= 0 {
+			return t.min
+		}
 		z := index / (c0.weight / 2)
 		return t.min + (c0.mean-t.min)*z
 	}
@@ -250,6 +309,9 @@ func (t *TDigest) Quantile(q float64) float64 {
 		next := t.centroids[i+1]
 		dw := (c.weight + next.weight) / 2
 		if index < weightSoFar+dw {
+			if dw <= 0 {
+				return c.mean
+			}
 			z := (index - weightSoFar) / dw
 			return c.mean*(1-z) + next.mean*z
 		}
@@ -257,6 +319,9 @@ func (t *TDigest) Quantile(q float64) float64 {
 	}
 	// Tail: between the last centroid's center and the observed max.
 	cl := t.centroids[n-1]
+	if cl.weight <= 0 {
+		return t.max
+	}
 	z := (index - weightSoFar) / (cl.weight / 2)
 	if z > 1 {
 		z = 1
@@ -394,9 +459,19 @@ func DecodeTDigest(b []byte) (*TDigest, error) {
 	for i := 0; i < n; i++ {
 		t.centroids[i].mean = getF()
 		t.centroids[i].weight = getF()
+		if !isValidCentroid(t.centroids[i]) {
+			return nil, errors.New("metric: invalid t-digest centroid")
+		}
 	}
-	if t.compression <= 1 {
-		t.compression = defaultTDigestCompression
+	if math.IsNaN(t.compression) || math.IsInf(t.compression, 0) {
+		return nil, errors.New("metric: invalid t-digest compression")
 	}
+	if n > 0 {
+		if math.IsNaN(t.min) || math.IsInf(t.min, 0) || math.IsNaN(t.max) || math.IsInf(t.max, 0) || t.min > t.max ||
+			math.IsNaN(t.count) || math.IsInf(t.count, 0) || t.count <= 0 {
+			return nil, errors.New("metric: invalid t-digest bounds")
+		}
+	}
+	t.compression = sanitizeTDigestCompression(t.compression)
 	return t, nil
 }

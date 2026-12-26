@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"testing"
+	"time"
 
 	"github.com/komari-monitor/komari/database/models"
 )
@@ -50,5 +51,42 @@ func TestCheckMetricThresholdUsesLoadedCapacity(t *testing.T) {
 	}
 	if checkMetricThreshold(records, task, nil) {
 		t.Fatal("capacity metric without client data should not trigger")
+	}
+}
+
+func TestLoadNotificationCooldownStatePreventsBurstAndUpdatesAcrossReload(t *testing.T) {
+	svc := &LoadNotificationService{
+		tasks:        make(map[int][]models.LoadNotification),
+		lastNotified: make(map[uint]time.Time),
+	}
+	task := models.LoadNotification{Id: 7, Interval: 10, Name: "high-cpu"}
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	if svc.shouldSkip(task, t0) {
+		t.Fatal("first run with nil LastNotified should not be skipped")
+	}
+	if !svc.tryMarkNotified(task, t0) {
+		t.Fatal("expected first tryMarkNotified to succeed")
+	}
+	// Repeat within 10m cooldown even though closure task.LastNotified is still nil.
+	if !svc.shouldSkip(task, t0.Add(5*time.Minute)) {
+		t.Fatal("expected repeat within cooldown to be skipped")
+	}
+	if svc.tryMarkNotified(task, t0.Add(5*time.Minute)) {
+		t.Fatal("expected duplicate tryMarkNotified within cooldown to fail")
+	}
+	// Reload with stale nil LastNotified must retain newer in-memory timestamp.
+	if err := svc.Reload([]models.LoadNotification{task}); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if !svc.shouldSkip(task, t0.Add(9*time.Minute)) {
+		t.Fatal("expected Reload with stale LastNotified to preserve cooldown")
+	}
+	// After cooldown elapses, alert may trigger again.
+	if svc.shouldSkip(task, t0.Add(11*time.Minute)) {
+		t.Fatal("expected run after cooldown to proceed")
+	}
+	if !svc.tryMarkNotified(task, t0.Add(11*time.Minute)) {
+		t.Fatal("expected tryMarkNotified after cooldown to succeed")
 	}
 }

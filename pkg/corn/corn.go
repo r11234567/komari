@@ -58,30 +58,106 @@ type cronSchedule struct {
 }
 
 func (s cronSchedule) Next(t time.Time) time.Time {
-	next := t.UTC().Truncate(time.Second).Add(time.Second)
-	limit := next.Add(366 * 24 * time.Hour)
-	for next.Before(limit) {
-		if s.match(next) {
-			return next
+	loc := s.location
+	if loc == nil {
+		loc = time.Local
+	}
+	cur := t.In(loc).Truncate(time.Second).Add(time.Second)
+	year, month, day := cur.Date()
+	hour, minute, second := cur.Clock()
+	maxYear := year + 8
+
+	// Advance calendar fields using UTC arithmetic so DST gaps/overlaps do not
+	// distort stepping, then verify the candidate wall-clock instant in loc.
+	stepDate := func(y int, mon time.Month, d int) (int, time.Month, int) {
+		u := time.Date(y, mon, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+		return u.Date()
+	}
+	stepMonth := func(y int, mon time.Month) (int, time.Month) {
+		mon++
+		if mon > time.December {
+			y++
+			mon = time.January
 		}
-		next = next.Add(time.Second)
+		return y, mon
+	}
+
+	for year <= maxYear {
+		if _, ok := s.months[int(month)]; !ok {
+			year, month = stepMonth(year, month)
+			day, hour, minute, second = 1, 0, 0, 0
+			continue
+		}
+		weekday := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Weekday()
+		_, okDOM := s.dom[day]
+		_, okDOW := s.dow[int(weekday)]
+		if !okDOM || !okDOW {
+			year, month, day = stepDate(year, month, day)
+			hour, minute, second = 0, 0, 0
+			continue
+		}
+		if _, ok := s.hours[hour]; !ok {
+			hour++
+			minute, second = 0, 0
+			if hour >= 24 {
+				year, month, day = stepDate(year, month, day)
+				hour = 0
+			}
+			continue
+		}
+		if _, ok := s.minutes[minute]; !ok {
+			minute++
+			second = 0
+			if minute >= 60 {
+				hour++
+				minute = 0
+				if hour >= 24 {
+					year, month, day = stepDate(year, month, day)
+					hour = 0
+				}
+			}
+			continue
+		}
+		if _, ok := s.seconds[second]; !ok {
+			second++
+			if second >= 60 {
+				minute++
+				second = 0
+				if minute >= 60 {
+					hour++
+					minute = 0
+					if hour >= 24 {
+						year, month, day = stepDate(year, month, day)
+						hour = 0
+					}
+				}
+			}
+			continue
+		}
+
+		cand := time.Date(year, month, day, hour, minute, second, 0, loc)
+		// Verify both strictly-after and exact wall-clock roundtrip so DST
+		// fall-back duplicates and spring-forward nonexistent times are skipped.
+		cy, cmon, cd := cand.Date()
+		ch, cmin, csec := cand.Clock()
+		if cand.After(t) && cy == year && cmon == month && cd == day && ch == hour && cmin == minute && csec == second {
+			return cand.UTC()
+		}
+		second++
+		if second >= 60 {
+			minute++
+			second = 0
+			if minute >= 60 {
+				hour++
+				minute = 0
+				if hour >= 24 {
+					year, month, day = stepDate(year, month, day)
+					hour = 0
+				}
+			}
+		}
 	}
 	return time.Time{}
-}
-
-func (s cronSchedule) match(t time.Time) bool {
-	location := s.location
-	if location == nil {
-		location = time.Local
-	}
-	t = t.In(location)
-	_, okSecond := s.seconds[t.Second()]
-	_, okMinute := s.minutes[t.Minute()]
-	_, okHour := s.hours[t.Hour()]
-	_, okDay := s.dom[t.Day()]
-	_, okMonth := s.months[int(t.Month())]
-	_, okWeek := s.dow[int(t.Weekday())]
-	return okSecond && okMinute && okHour && okDay && okMonth && okWeek
 }
 
 type Manager struct {
@@ -263,7 +339,7 @@ func (m *Manager) run(ctx context.Context, name string, s schedule, runImmediate
 					defer m.wg.Done()
 					safeRun(ctx, name, fn)
 				}()
-				nextTick = s.Next(nextTick)
+				nextTick = s.Next(time.Now())
 			}
 			if nextTick.IsZero() {
 				return

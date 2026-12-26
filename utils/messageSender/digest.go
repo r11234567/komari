@@ -1,6 +1,7 @@
 package messageSender
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -151,11 +152,21 @@ func mergeDigestClients(batch *digestBatch, event models.EventMessage) {
 }
 
 func flushDigestKey(key string) {
+	_ = flushDigestKeyContext(activeShutdownContext(), key)
+}
+
+func flushDigestKeyContext(ctx context.Context, key string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	digestMu.Lock()
 	batch := digestBatches[key]
 	if batch == nil {
 		digestMu.Unlock()
-		return
+		return nil
 	}
 	delete(digestBatches, key)
 	stop := batch.stop
@@ -164,13 +175,21 @@ func flushDigestKey(key string) {
 	if stop != nil {
 		stop()
 	}
-	err := deliverEvent(event)
+	err := deliverEventContext(ctx, event)
 	if err != nil {
 		logger.Errorf("message-sender", "Failed to send batched %s: %v", event.Event, err)
 	}
+	return err
 }
 
 func flushDigestBatches() {
+	_ = flushDigestBatchesContext(context.Background())
+}
+
+func flushDigestBatchesContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	digestMu.Lock()
 	keys := make([]string, 0, len(digestBatches))
 	for key := range digestBatches {
@@ -178,6 +197,18 @@ func flushDigestBatches() {
 	}
 	digestMu.Unlock()
 	for _, key := range keys {
-		flushDigestKey(key)
+		if err := ctx.Err(); err != nil {
+			digestMu.Lock()
+			for _, rem := range keys {
+				if batch := digestBatches[rem]; batch != nil && batch.stop != nil {
+					batch.stop()
+					batch.stop = nil
+				}
+			}
+			digestMu.Unlock()
+			return err
+		}
+		_ = flushDigestKeyContext(ctx, key)
 	}
+	return nil
 }

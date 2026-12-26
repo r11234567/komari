@@ -36,6 +36,7 @@ import (
 	"github.com/komari-monitor/komari/internal/plugin"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/pkg/corn"
+	"github.com/komari-monitor/komari/pkg/expiry"
 	"github.com/komari-monitor/komari/pkg/historyexport"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/migrations"
@@ -390,9 +391,7 @@ func (a *App) InitProviders() error {
 		return notifications.Shutdown()
 	})
 	messageSender.Initialize()
-	a.addCleanup("message-sender", func(context.Context) error {
-		return messageSender.Shutdown()
-	})
+	a.addCleanup("message-sender", messageSender.ShutdownContext)
 
 	return nil
 }
@@ -608,6 +607,8 @@ func (a *App) RunLegacyUpgrade(summary migrations.LegacyMonitoringSummary) (bool
 	select {
 	case err := <-serverErr:
 		return false, fmt.Errorf("listen in upgrade mode: %w", err)
+	case <-a.stopCh:
+		return false, a.Shutdown()
 	case <-quit:
 		return false, a.Shutdown()
 	case <-controller.Done():
@@ -691,6 +692,9 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 	select {
 	case err := <-serverErr:
 		return false, fmt.Errorf("listen in metric storage upgrade mode: %w", err)
+	case <-a.stopCh:
+		controller.Deactivate()
+		return false, a.Shutdown()
 	case <-quit:
 		controller.Deactivate()
 		return false, a.Shutdown()
@@ -723,6 +727,8 @@ func (a *App) StartBackground() error {
 	if err := notifier.RestoreTrafficAlerts(); err != nil {
 		logger.Errorf("notifier", "restore traffic alerts: %v", err)
 	}
+	notifier.InitOfflineNotifier()
+	a.addCleanup("notifier-offline", notifier.ShutdownOfflineNotifier)
 	a.expiryOnce.Do(a.startExpiryWorkers)
 
 	stopReturnRouteRules := tasks.StartReturnRouteRuleWatcher()
@@ -1262,7 +1268,7 @@ func registerScheduledWork() {
 	if err := corn.AddFunc("notifier:traffic", "@every 1m", notifier.CheckTraffic); err != nil {
 		logger.ErrorArgs("server", "Failed to add traffic notification task:", err)
 	}
-	if err := corn.AddFunc("notifier:expire", "0 0 9 * * *", notifier.CheckExpireScheduledWork); err != nil {
+	if err := corn.AddFuncInLocation("notifier:expire", "0 0 9 * * *", expiry.Location(expiry.DefaultTimezone), notifier.CheckExpireScheduledWork); err != nil {
 		logger.ErrorArgs("server", "Failed to add expire notification scheduled task:", err)
 	}
 	if err := corn.AddContextFunc("billing:fx-refresh", "@every 6h", true, func(ctx context.Context) {

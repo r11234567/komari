@@ -53,17 +53,23 @@ func CheckAndAutoRenewal(client models.Client) {
 		return
 	}
 
-	until := expiry.FormatLocalDisplay(next, client.ExpiryTimezone)
+	event, until := buildRenewalEvent(client, next)
 	auditlog.EventLog("renewal", fmt.Sprintf("Auto-renewed %s until %s", client.Name, until))
+	messageSender.SendEvent(event)
+}
 
-	messageSender.SendEvent(models.EventMessage{
+func buildRenewalEvent(client models.Client, next time.Time) (models.EventMessage, string) {
+	renewedAt := next.UTC()
+	client.ExpiredAt = &renewedAt
+	until := expiry.FormatLocalDisplay(renewedAt, client.ExpiryTimezone)
+	return models.EventMessage{
 		Kind:    messageSender.KindRenew,
 		Event:   messageevent.Renew,
 		Clients: []models.Client{client},
 		Time:    time.Now().UTC(),
 		Emoji:   "🔄",
 		Message: fmt.Sprintf("• %s until %s\n", client.Name, until),
-	})
+	}, until
 }
 
 // nextExpiry returns the first expiry strictly after now. Overdue short

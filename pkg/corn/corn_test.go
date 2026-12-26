@@ -1,6 +1,7 @@
 package corn
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -62,5 +63,62 @@ func TestCronScheduleCanUseExplicitLocation(t *testing.T) {
 	want := time.Date(2026, 7, 17, 1, 30, 0, 0, time.UTC)
 	if got := schedule.Next(after); !got.Equal(want) {
 		t.Fatalf("next run = %s, want %s", got, want)
+	}
+}
+
+func TestCronScheduleSkipsDSTFallBackDuplicate(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+	schedule, err := ParseInLocation("0 30 1 * * *", ny)
+	if err != nil {
+		t.Fatalf("parse schedule: %v", err)
+	}
+	// 2026-11-01 01:30 occurs twice in America/New_York (EDT then EST).
+	first := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC) // 01:30 EDT
+	next := schedule.Next(first)
+	want := time.Date(2026, 11, 2, 6, 30, 0, 0, time.UTC) // 2026-11-02 01:30 EST
+	if !next.Equal(want) {
+		t.Fatalf("next after DST fall-back = %s, want %s", next, want)
+	}
+}
+
+func TestCronScheduleFindsLeapDayBeyond366Days(t *testing.T) {
+	schedule, err := ParseInLocation("0 0 0 29 2 *", time.UTC)
+	if err != nil {
+		t.Fatalf("parse leap day: %v", err)
+	}
+	after := time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
+	want := time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC)
+	if got := schedule.Next(after); !got.Equal(want) {
+		t.Fatalf("leap day next = %s, want %s", got, want)
+	}
+}
+
+func TestCronScheduleImpossibleDateReturnsZero(t *testing.T) {
+	schedule, err := ParseInLocation("0 0 0 31 2 *", time.UTC)
+	if err != nil {
+		t.Fatalf("parse impossible date: %v", err)
+	}
+	if got := schedule.Next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)); !got.IsZero() {
+		t.Fatalf("expected zero time for Feb 31, got %s", got)
+	}
+}
+
+func TestNonPhasedJobReschedulesFromNowWithoutBurst(t *testing.T) {
+	m := NewManager()
+	t.Cleanup(m.StopAll)
+	runs := make(chan time.Time, 8)
+	if err := m.AddContextFunc("slow-every", "@every 40ms", false, func(context.Context) {
+		runs <- time.Now()
+		time.Sleep(120 * time.Millisecond)
+	}); err != nil {
+		t.Fatalf("add job: %v", err)
+	}
+	first := <-runs
+	second := <-runs
+	if gap := second.Sub(first); gap < 30*time.Millisecond {
+		t.Fatalf("expected no immediate catch-up burst, got gap=%v", gap)
 	}
 }
