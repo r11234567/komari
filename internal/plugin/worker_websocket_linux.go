@@ -17,17 +17,21 @@ import (
 type workerWSTransport struct {
 	*net.UnixConn
 	onClose func(int, string) error
+	onPing  func(string) error
 	onPong  func(string) error
 	writeMu sync.Mutex
 }
 
 func (s *workerWSTransport) netConnection() net.Conn                    { return s.UnixConn }
 func (s *workerWSTransport) SetCloseHandler(fn func(int, string) error) { s.onClose = fn }
-func (s *workerWSTransport) SetPingHandler(func(string) error)          {}
+func (s *workerWSTransport) SetPingHandler(fn func(string) error)       { s.onPing = fn }
 func (s *workerWSTransport) SetPongHandler(fn func(string) error)       { s.onPong = fn }
 
 func (s *workerWSTransport) ReadMessage() (int, []byte, error) {
 	kind, data, err := readWorkerWSMessage(s.UnixConn)
+	if err == nil && kind == websocket.PingMessage && s.onPing != nil {
+		_ = s.onPing(string(data))
+	}
 	if err == nil && kind == websocket.PongMessage && s.onPong != nil {
 		_ = s.onPong(string(data))
 	}
@@ -134,6 +138,20 @@ func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeRes
 	}
 	client.SetReadLimit(maxWSFrameBytes)
 	client.SetCloseHandler(func(int, string) error { return nil })
+	client.SetPongHandler(func(appData string) error {
+		if err := writeWorkerWSMessage(conn, websocket.PongMessage, []byte(appData)); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		return nil
+	})
+	client.SetPingHandler(func(appData string) error {
+		if err := writeWorkerWSMessage(conn, websocket.PingMessage, []byte(appData)); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		return nil
+	})
 	if err := writeWorkerFrame(conn, "", 4096); err != nil {
 		return err
 	}
@@ -171,6 +189,11 @@ func relayWorkerUpgrade(ctx context.Context, conn *net.UnixConn, state *routeRes
 			wroteClose = true
 			err = client.WriteControl(kind, data, deadline)
 			_ = conn.SetReadDeadline(time.Now().Add(routeWSCloseTimeout))
+		case websocket.PingMessage, websocket.PongMessage:
+			if wroteClose || len(data) > 125 {
+				return errors.New("invalid plugin WebSocket control frame")
+			}
+			err = client.WriteControl(kind, data, deadline)
 		case websocket.TextMessage, websocket.BinaryMessage:
 			if wroteClose || (kind == websocket.TextMessage && !utf8.Valid(data)) {
 				return errors.New("invalid plugin WebSocket data frame")
@@ -193,7 +216,7 @@ func readWorkerWSMessage(conn net.Conn) (int, []byte, error) {
 		return 0, nil, err
 	}
 	limit := maxWSFrameBytes
-	if kind[0] == websocket.CloseMessage {
+	if kind[0] == websocket.CloseMessage || kind[0] == websocket.PingMessage || kind[0] == websocket.PongMessage {
 		limit = 125
 	}
 	data, err := readWorkerBytes(conn, limit)

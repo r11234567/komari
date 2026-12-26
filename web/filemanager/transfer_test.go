@@ -1,6 +1,7 @@
 package filemanager
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -489,5 +490,117 @@ func TestUploadInitMinChunkSizeContentLengthOrderAndCancelError(t *testing.T) {
 	cancelUpload(cancelCtx, "agent-1")
 	if cancelRec.Code == http.StatusOK {
 		t.Fatalf("failed upload_cancel returned 200 OK: %s", cancelRec.Body.String())
+	}
+}
+
+func TestUploadChunkRejectsChunkedAndOfflineWithoutExtendingTTLOrLeakingSlot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	resetUploadSessionsForTest()
+	t.Cleanup(resetUploadSessionsForTest)
+	gin.SetMode(gin.TestMode)
+
+	ctx := testWorkspaceContext(t, "agent-chunked")
+	session, _, err := acquireUploadSession("", "agent-chunked", "/tmp/big", MinTransferChunkSize*2, 0, workspace.FromContext(ctx).ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { finishUploadSession(session) })
+	origExpiry := time.Now().Add(time.Minute).Truncate(time.Millisecond)
+	session.ChunkSize = MinTransferChunkSize
+	session.ExpiresAt = origExpiry
+	session.SystemUser = workspace.FromContext(ctx).Binding.SystemUser
+	if err := saveUploadSession(session); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatchCalls := 0
+	withDispatcher(t, func(agent string, assignment *filev1.FileAssignment) bool {
+		dispatchCalls++
+		return false
+	})
+
+	// 1. Transfer-Encoding: chunked (ContentLength == -1) must return 411 without
+	//    touching ExpiresAt, allocating a relay slot, or invoking dispatcher.
+	beforeSlots := len(streamSlots)
+	chunkedRec := httptest.NewRecorder()
+	chunkedCtx, _ := gin.CreateTestContext(chunkedRec)
+	chunkedReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/upload?operation=chunk&upload_id=%s&chunk_index=0", session.ID), strings.NewReader("0123456789")).WithContext(ctx)
+	chunkedReq.ContentLength = -1
+	chunkedReq.TransferEncoding = []string{"chunked"}
+	chunkedCtx.Request = chunkedReq
+	uploadRemoteChunkStream(chunkedCtx, "agent-chunked")
+
+	if chunkedRec.Code != http.StatusLengthRequired {
+		t.Fatalf("chunked upload status = %d, want 411 (%s)", chunkedRec.Code, chunkedRec.Body.String())
+	}
+	if len(streamSlots) != beforeSlots {
+		t.Fatalf("stream slot leaked on chunked rejection: before=%d after=%d", beforeSlots, len(streamSlots))
+	}
+	if dispatchCalls != 0 {
+		t.Fatalf("dispatcher called %d times on rejected chunked upload, want 0", dispatchCalls)
+	}
+	if !session.ExpiresAt.Equal(origExpiry) {
+		t.Fatalf("in-memory ExpiresAt changed on chunked upload: got %v, want %v", session.ExpiresAt, origExpiry)
+	}
+	persisted, err := loadUploadSession(session.ID)
+	if err != nil {
+		t.Fatalf("loadUploadSession: %v", err)
+	}
+	if !persisted.ExpiresAt.Equal(origExpiry) {
+		t.Fatalf("disk ExpiresAt changed on chunked upload: got %v, want %v", persisted.ExpiresAt, origExpiry)
+	}
+
+	// 2. Exact Content-Length against an offline agent (503) must NOT extend ExpiresAt.
+	offlineRec := httptest.NewRecorder()
+	offlineCtx, _ := gin.CreateTestContext(offlineRec)
+	offlineReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/upload?operation=chunk&upload_id=%s&chunk_index=0", session.ID), bytes.NewReader(make([]byte, MinTransferChunkSize))).WithContext(ctx)
+	offlineReq.ContentLength = MinTransferChunkSize
+	offlineCtx.Request = offlineReq
+	uploadRemoteChunkStream(offlineCtx, "agent-chunked")
+
+	if offlineRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline upload status = %d, want 503 (%s)", offlineRec.Code, offlineRec.Body.String())
+	}
+	if !session.ExpiresAt.Equal(origExpiry) {
+		t.Fatalf("in-memory ExpiresAt extended on failed offline chunk: got %v, want %v", session.ExpiresAt, origExpiry)
+	}
+	persisted, err = loadUploadSession(session.ID)
+	if err != nil {
+		t.Fatalf("loadUploadSession after offline chunk: %v", err)
+	}
+	if !persisted.ExpiresAt.Equal(origExpiry) {
+		t.Fatalf("disk ExpiresAt extended on failed offline chunk: got %v, want %v", persisted.ExpiresAt, origExpiry)
+	}
+
+	// 3. SweepExpiredUploads must not cancel or delete an in-memory session with activeChunks > 0
+	//    even when its persisted ExpiresAt is already in the past.
+	pastExpiry := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	session.mu.Lock()
+	session.ExpiresAt = pastExpiry
+	session.activeChunks = 1
+	if err := saveUploadSession(session); err != nil {
+		session.mu.Unlock()
+		t.Fatal(err)
+	}
+	session.mu.Unlock()
+	t.Cleanup(func() {
+		session.mu.Lock()
+		session.activeChunks = 0
+		session.mu.Unlock()
+	})
+
+	cancelCalls := 0
+	withDispatcher(t, func(agent string, assignment *filev1.FileAssignment) bool {
+		if assignment.GetOperation() == filev1.FileOperation_FILE_OPERATION_UPLOAD_CANCEL {
+			cancelCalls++
+		}
+		return Resolve(agent, &filev1.AgentFileEvent{RequestId: assignment.GetRequestId(), Success: true})
+	})
+	SweepExpiredUploads(context.Background(), time.Now(), "")
+	if cancelCalls != 0 {
+		t.Fatalf("SweepExpiredUploads cancelled active in-memory upload session (%d calls)", cancelCalls)
+	}
+	if _, err := loadUploadSession(session.ID); err != nil {
+		t.Fatalf("SweepExpiredUploads deleted disk metadata for active in-memory session: %v", err)
 	}
 }
