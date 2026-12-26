@@ -33,12 +33,14 @@ const (
 	latestCacheTTL          = 10 * time.Minute
 	latestErrorCacheTTL     = 1 * time.Minute
 	latestReleaseMaxBytes   = 2 << 20
-	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=20"
+	latestStableReleaseEP   = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
+	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=30"
 )
 
 var (
-	latestReleaseURL    = latestReleaseEP
-	latestReleaseClient = http.DefaultClient
+	latestStableReleaseURL = latestStableReleaseEP
+	latestReleaseURL       = latestReleaseEP
+	latestReleaseClient    = http.DefaultClient
 )
 
 // SignedUpgradeIntent matches komari-agent's hostcmd.PanelUpgradeIntent JSON contract.
@@ -459,6 +461,61 @@ func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapsh
 	return latestStable, latestSnapshot
 }
 
+func fetchStableRelease(ctx context.Context, endpoint string) (tag string, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "komari-panel")
+	resp, err := latestReleaseClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var item githubReleaseItem
+	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&item); err != nil {
+		return "", false
+	}
+	if item.Draft || item.Prerelease {
+		return "", false
+	}
+	candidate := strings.TrimSpace(item.TagName)
+	if candidate == "" || ValidateReleaseTag(candidate) != nil {
+		return "", false
+	}
+	if _, err := parseSemver(candidate); err != nil {
+		return "", false
+	}
+	return candidate, true
+}
+
+func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot string, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "komari-panel")
+	resp, err := latestReleaseClient.Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+	var items []githubReleaseItem
+	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&items); err != nil {
+		return "", "", false
+	}
+	s, snap := selectLatestReleases(items)
+	return s, snap, true
+}
+
 func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, checkedAt time.Time, ok bool) {
 	latestCache.mu.Lock()
 	ttl := latestCacheTTL
@@ -474,43 +531,35 @@ func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, ch
 
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, latestReleaseURL, nil)
-	if err != nil {
-		return "", "", time.Time{}, false
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "komari-panel")
-	resp, err := latestReleaseClient.Do(req)
+
+	var (
+		wg               sync.WaitGroup
+		stableFromLatest string
+		stableOK         bool
+		stableFromList   string
+		snapFromList     string
+		listOK           bool
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stableFromLatest, stableOK = fetchStableRelease(reqCtx, latestStableReleaseURL)
+	}()
+	go func() {
+		defer wg.Done()
+		stableFromList, snapFromList, listOK = fetchReleaseList(reqCtx, latestReleaseURL)
+	}()
+	wg.Wait()
+
 	now := time.Now().UTC()
-	if err != nil {
-		latestCache.mu.Lock()
-		latestCache.checkedAt = now
-		latestCache.lastSuccess = false
-		s, snap := latestCache.tag, latestCache.snapshotTag
-		latestCache.mu.Unlock()
-		return s, snap, now, false
+	nextStable := stableFromLatest
+	if nextStable == "" {
+		nextStable = stableFromList
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		latestCache.mu.Lock()
-		latestCache.checkedAt = now
-		latestCache.lastSuccess = false
-		s, snap := latestCache.tag, latestCache.snapshotTag
-		latestCache.mu.Unlock()
-		return s, snap, now, false
-	}
-	var items []githubReleaseItem
-	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&items); err != nil {
-		latestCache.mu.Lock()
-		latestCache.checkedAt = now
-		latestCache.lastSuccess = false
-		s, snap := latestCache.tag, latestCache.snapshotTag
-		latestCache.mu.Unlock()
-		return s, snap, now, false
-	}
-	nextStable, nextSnap := selectLatestReleases(items)
+	nextSnap := snapFromList
+
 	latestCache.mu.Lock()
-	if nextStable != "" || nextSnap != "" {
+	if (stableOK || listOK) && (nextStable != "" || nextSnap != "") {
 		if nextStable != "" {
 			latestCache.tag = nextStable
 		}
@@ -527,24 +576,50 @@ func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, ch
 	return s, snap, now, lastOK
 }
 
+// ReleaseCatalog separates remote GitHub versions (including cached values)
+// from local fleet fallback versions so unreachable GitHub is never masked as "cache".
+type ReleaseCatalog struct {
+	LatestVersion           string
+	LatestSnapshotVersion   string
+	Source                  string
+	FallbackVersion         string
+	FallbackSnapshotVersion string
+	CheckedAt               time.Time
+}
+
+// GetReleaseCatalog returns both upstream release channels and explicit local
+// fallback versions with accurate source attribution.
+func GetReleaseCatalog(ctx context.Context, reportedVersions map[string]string) ReleaseCatalog {
+	remoteStable, remoteSnapshot, checkedAt, ok := fetchLatestReleaseCatalog(ctx)
+	fallbackStable := selectFallbackAgentVersion(reportedVersions)
+	fallbackSnapshot := selectFallbackSnapshotVersion(reportedVersions)
+	hasRemote := remoteStable != "" || remoteSnapshot != ""
+	var source string
+	switch {
+	case hasRemote && ok:
+		source = "github"
+	case hasRemote:
+		source = "cache"
+	case fallbackStable != "" || fallbackSnapshot != "":
+		source = "fallback"
+	default:
+		source = "unavailable"
+	}
+	return ReleaseCatalog{
+		LatestVersion:           remoteStable,
+		LatestSnapshotVersion:   remoteSnapshot,
+		Source:                  source,
+		FallbackVersion:         fallbackStable,
+		FallbackSnapshotVersion: fallbackSnapshot,
+		CheckedAt:               checkedAt,
+	}
+}
+
 // LatestReleaseCatalog returns both stable SemVer and Snapshot release tags
 // alongside source metadata and a local fallback version.
 func LatestReleaseCatalog(ctx context.Context, reportedVersions map[string]string) (latestStable, latestSnapshot, source, fallback string, checkedAt time.Time) {
-	latestStable, latestSnapshot, checkedAt, ok := fetchLatestReleaseCatalog(ctx)
-	fallback = selectFallbackAgentVersion(reportedVersions)
-	if latestSnapshot == "" {
-		latestSnapshot = selectFallbackSnapshotVersion(reportedVersions)
-	}
-	switch {
-	case (latestStable != "" || latestSnapshot != "") && ok:
-		return latestStable, latestSnapshot, "github", fallback, checkedAt
-	case latestStable != "" || latestSnapshot != "":
-		return latestStable, latestSnapshot, "cache", fallback, checkedAt
-	case fallback != "":
-		return "", "", "fallback", fallback, checkedAt
-	default:
-		return "", "", "unavailable", "", checkedAt
-	}
+	cat := GetReleaseCatalog(ctx, reportedVersions)
+	return cat.LatestVersion, cat.LatestSnapshotVersion, cat.Source, cat.FallbackVersion, cat.CheckedAt
 }
 
 // LatestReleaseInfo returns the latest release tag alongside source metadata

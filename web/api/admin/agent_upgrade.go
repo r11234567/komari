@@ -47,18 +47,19 @@ func ListAgentUpgrades(c *gin.Context) {
 		}
 		intentViews = append(intentViews, agentupgrade.EnrichIntent(intent, statusPtr, now))
 	}
-	latest, latestSnapshot, source, fallback, checkedAt := agentupgrade.LatestReleaseCatalog(c.Request.Context(), versions)
+	catalog := agentupgrade.GetReleaseCatalog(c.Request.Context(), versions)
 	resp := gin.H{
-		"intents":                 intentViews,
-		"statuses":                statuses,
-		"latest_version":          latest,
-		"latest_snapshot_version": latestSnapshot,
-		"latest_source":           source,
-		"fallback_version":        fallback,
-		"readiness":               readiness,
+		"intents":                   intentViews,
+		"statuses":                  statuses,
+		"latest_version":            catalog.LatestVersion,
+		"latest_snapshot_version":   catalog.LatestSnapshotVersion,
+		"latest_source":             catalog.Source,
+		"fallback_version":          catalog.FallbackVersion,
+		"fallback_snapshot_version": catalog.FallbackSnapshotVersion,
+		"readiness":                 readiness,
 	}
-	if !checkedAt.IsZero() {
-		resp["latest_checked_at"] = checkedAt.Format(time.RFC3339)
+	if !catalog.CheckedAt.IsZero() {
+		resp["latest_checked_at"] = catalog.CheckedAt.Format(time.RFC3339)
 	}
 	api.RespondSuccess(c, resp)
 }
