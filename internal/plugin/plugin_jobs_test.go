@@ -691,3 +691,72 @@ func TestPluginJobReportIdempotentAfterAdvanceAndAcceptsCancelledOutcome(t *test
 		t.Fatal("expected job2.Done to be closed after cancelled report")
 	}
 }
+
+func TestPluginJobCancelDeselectedSealsDoneAndAllowsCancelledReport(t *testing.T) {
+	queue := newPluginJobQueue()
+	challenge := append(make([]byte, 31), 0x55)
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	digest := strings.Repeat("e", 64)
+	agent, err := queue.Attach(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId:         "node-deselect",
+		StreamChallenge: challenge,
+		Availability:    pluginjobv1.Availability_AVAILABILITY_READY,
+		Grants: []*pluginjobv1.PluginGrant{{
+			PluginId: "demo", PackageSha256: digest, Task: task.ID, GrantId: strings.Repeat("f", 32),
+		}},
+	})
+	require.NoError(t, err)
+
+	job := &PluginJob{
+		Done: make(chan struct{}),
+		Lease: &pluginjobv1.PluginLease{
+			AgentId: "node-deselect", JobId: "job-desel", LeaseId: "lease-desel", StreamChallenge: challenge,
+			Grant: &pluginjobv1.PluginGrant{PluginId: "demo", PackageSha256: digest, Task: task.ID},
+		},
+		task: task,
+	}
+	job.Ctx, job.cancel = context.WithCancel(context.Background())
+	queue.mu.Lock()
+	agent.active = job
+	queue.mu.Unlock()
+
+	queue.cancelDeselected("demo", digest, nil)
+	select {
+	case <-job.Done:
+	default:
+		t.Fatal("expected cancelDeselected to seal job.Done immediately")
+	}
+	require.True(t, job.ServerCancelled())
+	require.Equal(t, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED, job.done.GetOutcome())
+
+	// Agent reporting cancelled with JOB_ERROR_CANCELLED is accepted idempotently.
+	cancelReport := &pluginjobv1.ReportPluginJobRequest{
+		AgentId: "node-deselect", StreamChallenge: challenge, JobId: "job-desel", LeaseId: "lease-desel",
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED,
+		Error:   pluginjobv1.JobError_JOB_ERROR_CANCELLED,
+	}
+	require.NoError(t, queue.Report(cancelReport))
+
+	// Payload-bearing cancel report, wrong outcome, or wrong challenge must be rejected.
+	withPayload := proto.CloneOf(cancelReport)
+	withPayload.Result = &pluginjobv1.ReportPluginJobRequest_CpuStealSample{CpuStealSample: &pluginjobv1.CpuStealSampleResult{}}
+	require.ErrorContains(t, queue.Report(withPayload), "already final")
+
+	wrongOutcome := proto.CloneOf(cancelReport)
+	wrongOutcome.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
+	require.ErrorContains(t, queue.Report(wrongOutcome), "already final")
+
+	wrongChallenge := proto.CloneOf(cancelReport)
+	wrongChallenge.StreamChallenge = append(make([]byte, 31), 0x99)
+	require.ErrorContains(t, queue.Report(wrongChallenge), "does not match")
+
+	// Still accepted after Advance moves the sealed report to recentReports.
+	require.True(t, queue.Advance(agent, job))
+	require.NoError(t, queue.Report(cancelReport))
+
+	// Still accepted during Detach reconnect grace window with the same StreamChallenge.
+	queue.Detach(agent)
+	require.NoError(t, queue.Report(cancelReport))
+	require.ErrorContains(t, queue.Report(wrongChallenge), "does not match")
+	require.ErrorContains(t, queue.Report(withPayload), "already final")
+}

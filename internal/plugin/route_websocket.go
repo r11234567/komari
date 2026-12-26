@@ -296,7 +296,13 @@ func (ws *routeWebSocket) fail(err error) {
 func (ws *routeWebSocket) writePump() {
 	ticker := time.NewTicker(routeWSPingPeriod)
 	defer ticker.Stop()
+	pingDue := false
 	for {
+		select {
+		case <-ticker.C:
+			pingDue = true
+		default:
+		}
 		ws.mu.Lock()
 		if ws.finished {
 			ws.mu.Unlock()
@@ -308,12 +314,18 @@ func (ws *routeWebSocket) writePump() {
 			ws.finish(result)
 			return
 		}
+		if ws.closeWritten {
+			pingDue = false
+		}
 		var frame routeWSFrame
 		control, haveFrame := false, false
 		switch {
 		case ws.pongPending && !ws.closeWritten:
 			frame = routeWSFrame{kind: websocket.PongMessage, data: []byte(ws.pong)}
 			ws.pong, ws.pongPending, control, haveFrame = "", false, true, true
+		case pingDue && !ws.closeWritten:
+			frame = routeWSFrame{kind: websocket.PingMessage}
+			pingDue, control, haveFrame = false, true, true
 		case len(ws.queue) != 0:
 			frame, haveFrame = ws.queue[0], true
 			ws.queue[0] = routeWSFrame{}
@@ -328,16 +340,7 @@ func (ws *routeWebSocket) writePump() {
 			select {
 			case <-ws.wake:
 			case <-ticker.C:
-				ws.mu.Lock()
-				skipPing := ws.finished || ws.closeWritten
-				ws.mu.Unlock()
-				if skipPing {
-					continue
-				}
-				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(routeWSWriteTimeout)); err != nil {
-					ws.fail(err)
-					return
-				}
+				pingDue = true
 			case <-ws.done:
 				return
 			}

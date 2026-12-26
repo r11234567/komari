@@ -365,3 +365,56 @@ func TestFinalizeReleasesGlobalLockPreservesChunksOnTransientErrorAndSkipsSweep(
 		t.Fatalf("retry Finalize failed: %v", err)
 	}
 }
+
+func TestFinalizePanicResetsFinalizingAndAllowsRetryOrCancel(t *testing.T) {
+	s := NewStore(t.TempDir())
+	item, err := s.Init("owner-1", PurposePlugin, "panic.zip", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveChunk("owner-1", item.ID, 0, bytes.NewReader([]byte("test"))); err != nil {
+		t.Fatal(err)
+	}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = s.Finalize("owner-1", item.ID, func(session Session) (Result, error) {
+			panic("boom")
+		})
+	}()
+	if recovered != "boom" {
+		t.Fatalf("expected panic to propagate, got %v", recovered)
+	}
+	if _, err := os.Stat(filepath.Join(item.Directory, "archive.zip")); !os.IsNotExist(err) {
+		t.Fatalf("merged archive should be removed after panic, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(item.Directory, "0.part")); err != nil {
+		t.Fatalf("chunks should be preserved after panic: %v", err)
+	}
+	if _, err := s.Finalize("owner-1", item.ID, func(session Session) (Result, error) {
+		return Result{Message: "ok"}, nil
+	}); err != nil {
+		t.Fatalf("retry after panic failed: %v", err)
+	}
+
+	item2, err := s.Init("owner-1", PurposePlugin, "panic-cancel.zip", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveChunk("owner-1", item2.ID, 0, bytes.NewReader([]byte("test"))); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = s.Finalize("owner-1", item2.ID, func(session Session) (Result, error) {
+			if err := s.Cancel("owner-1", item2.ID); !errors.Is(err, ErrUploadFinalizing) {
+				t.Fatalf("expected ErrUploadFinalizing on Cancel during Finalize, got %v", err)
+			}
+			panic("boom-cancel")
+		})
+	}()
+	if _, err := os.Stat(item2.Directory); !os.IsNotExist(err) {
+		t.Fatalf("session directory should be removed after cancel+panic, err=%v", err)
+	}
+}
