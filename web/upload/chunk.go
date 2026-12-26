@@ -332,20 +332,32 @@ func (s *Store) Finalize(owner, id string, finish func(Session) (Result, error))
 	dir := state.directory
 	s.mu.Unlock()
 
-	session, err := mergeSessionDir(id, dir)
-	if err != nil {
+	completed := false
+	mergedArchive := ""
+	defer func() {
+		if completed {
+			return
+		}
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		if cur, ok := s.sessions[id]; ok {
 			if cur.cancelRequested {
 				s.removeLocked(id)
 			} else {
+				if mergedArchive != "" {
+					_ = os.Remove(mergedArchive)
+				}
 				cur.finalizing = false
 				s.sessions[id] = cur
 			}
 		}
-		s.mu.Unlock()
+	}()
+
+	session, err := mergeSessionDir(id, dir)
+	if err != nil {
 		return Result{}, err
 	}
+	mergedArchive = session.ArchivePath
 
 	result, finishErr := finish(session)
 	s.mu.Lock()
@@ -358,6 +370,7 @@ func (s *Store) Finalize(owner, id string, finish func(Session) (Result, error))
 			s.sessions[id] = cur
 		}
 	}
+	completed = true
 	s.mu.Unlock()
 	if finishErr != nil {
 		return Result{}, finishErr

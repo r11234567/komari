@@ -44,10 +44,12 @@ func newPluginJobQueue() *PluginJobQueue {
 }
 
 type pluginJobReconnect struct {
-	request      *pluginjobv1.LeasePluginJobsRequest
-	until        time.Time
-	cleanRefresh bool
-	timer        *time.Timer
+	request         *pluginjobv1.LeasePluginJobsRequest
+	until           time.Time
+	cleanRefresh    bool
+	timer           *time.Timer
+	streamChallenge []byte
+	recentReports   map[string]*pluginjobv1.ReportPluginJobRequest
 }
 
 type PluginJobAgent struct {
@@ -86,17 +88,64 @@ func (a *PluginJobAgent) recordRecentReport(report *pluginjobv1.ReportPluginJobR
 }
 
 type PluginJob struct {
-	Lease      *pluginjobv1.PluginLease
-	Ctx        context.Context
-	Done       chan struct{}
-	cancel     context.CancelFunc
-	done       *pluginjobv1.ReportPluginJobRequest
-	finishedAt time.Time
-	parent     context.Context
-	waitUntil  time.Time
-	duration   time.Duration
-	parameters []byte
-	task       pluginjob.Task
+	Lease           *pluginjobv1.PluginLease
+	Ctx             context.Context
+	Done            chan struct{}
+	cancel          context.CancelFunc
+	done            *pluginjobv1.ReportPluginJobRequest
+	finishedAt      time.Time
+	serverCancelled bool
+	parent          context.Context
+	waitUntil       time.Time
+	duration        time.Duration
+	parameters      []byte
+	task            pluginjob.Task
+}
+
+// ServerCancelled reports whether the panel cancelled this job before the Agent
+// reported a result. It is safe to call after <-job.Done completes.
+func (j *PluginJob) ServerCancelled() bool {
+	if j == nil {
+		return false
+	}
+	return j.serverCancelled
+}
+
+func syntheticOutcomeReport(lease *pluginjobv1.PluginLease, outcome pluginjobv1.JobOutcome) *pluginjobv1.ReportPluginJobRequest {
+	report := &pluginjobv1.ReportPluginJobRequest{Outcome: outcome}
+	if lease != nil {
+		report.AgentId = lease.AgentId
+		report.StreamChallenge = slices.Clone(lease.StreamChallenge)
+		report.JobId = lease.JobId
+		report.LeaseId = lease.LeaseId
+	}
+	return report
+}
+
+func sameTerminalReport(prev, incoming *pluginjobv1.ReportPluginJobRequest) bool {
+	if prev == nil || incoming == nil {
+		return false
+	}
+	if proto.Equal(prev, incoming) {
+		return true
+	}
+	if len(incoming.ProtoReflect().GetUnknown()) != 0 ||
+		incoming.Result != nil || incoming.TaskResult != nil ||
+		prev.Result != nil || prev.TaskResult != nil {
+		return false
+	}
+	if incoming.Outcome != pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED &&
+		incoming.Outcome != pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED {
+		return false
+	}
+	if prev.Outcome != incoming.Outcome {
+		return false
+	}
+	if prev.AgentId != incoming.AgentId || prev.JobId != incoming.JobId ||
+		prev.LeaseId != incoming.LeaseId || !bytes.Equal(prev.StreamChallenge, incoming.StreamChallenge) {
+		return false
+	}
+	return pluginjob.ValidJobDiagnostic(incoming.Outcome, incoming.Error)
 }
 
 type pluginJobBatch struct {
@@ -291,15 +340,28 @@ func (q *PluginJobQueue) detachWithReconnectLocked(agent *PluginJobAgent, cleanR
 					q.expireReconnect(node, until)
 				})
 			}
-			q.reconnecting[node] = pluginJobReconnect{
-				request:      agent.Request,
-				until:        until,
-				cleanRefresh: cleanRefresh,
-				timer:        timer,
+			q.detachLocked(agent, notify)
+			if agent.active != nil && agent.active.done != nil {
+				agent.recordRecentReport(agent.active.done)
 			}
-		} else {
-			notify = true
+			var recent map[string]*pluginjobv1.ReportPluginJobRequest
+			if len(agent.recentReports) > 0 {
+				recent = make(map[string]*pluginjobv1.ReportPluginJobRequest, len(agent.recentReports))
+				for key, report := range agent.recentReports {
+					recent[key] = proto.CloneOf(report)
+				}
+			}
+			q.reconnecting[node] = pluginJobReconnect{
+				request:         agent.Request,
+				until:           until,
+				cleanRefresh:    cleanRefresh,
+				timer:           timer,
+				streamChallenge: slices.Clone(agent.Request.StreamChallenge),
+				recentReports:   recent,
+			}
+			return
 		}
+		notify = true
 		q.detachLocked(agent, notify)
 	}
 }
@@ -321,7 +383,7 @@ func (q *PluginJobQueue) detachLocked(agent *PluginJobAgent, notify bool) {
 		q.notifyLocked()
 	}
 	if agent.active != nil && agent.active.done == nil {
-		q.finishLocked(agent.active, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+		q.finishLocked(agent.active, syntheticOutcomeReport(agent.active.Lease, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED))
 	}
 	close(agent.Closed)
 }
@@ -832,7 +894,7 @@ func (q *PluginJobQueue) Advance(agent *PluginJobAgent, job *PluginJob) bool {
 func (q *PluginJobQueue) Finish(job *PluginJob, outcome pluginjobv1.JobOutcome) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: outcome})
+	q.finishLocked(job, syntheticOutcomeReport(job.Lease, outcome))
 }
 
 // cancelLocked returns true while a dispatched lease still needs cancellation.
@@ -844,7 +906,7 @@ func (q *PluginJobQueue) cancelLocked(job *PluginJob) bool {
 		job.cancel()
 		return true
 	}
-	q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+	q.finishLocked(job, syntheticOutcomeReport(job.Lease, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED))
 	return false
 }
 
@@ -864,12 +926,21 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 	defer q.mu.Unlock()
 	agent := q.agents[report.AgentId]
 	if agent == nil || !bytes.Equal(agent.Request.StreamChallenge, report.StreamChallenge) {
+		if reconnect, ok := q.reconnecting[report.AgentId]; ok && time.Now().Before(reconnect.until) &&
+			bytes.Equal(reconnect.streamChallenge, report.StreamChallenge) {
+			if prev, exists := reconnect.recentReports[pluginJobReportKey(report.JobId, report.LeaseId)]; exists {
+				if sameTerminalReport(prev, report) {
+					return nil
+				}
+				return errors.New("plugin result is already final")
+			}
+		}
 		return errors.New("plugin result does not match an active Agent stream")
 	}
 	job := agent.active
 	if job == nil || job.Lease.JobId != report.JobId || job.Lease.LeaseId != report.LeaseId {
 		if prev, ok := agent.recentReports[pluginJobReportKey(report.JobId, report.LeaseId)]; ok {
-			if proto.Equal(prev, report) {
+			if sameTerminalReport(prev, report) {
 				return nil
 			}
 			return errors.New("plugin result is already final")
@@ -880,7 +951,7 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 		return errors.New("plugin result does not match the active lease")
 	}
 	if job.done != nil {
-		if proto.Equal(job.done, report) {
+		if sameTerminalReport(job.done, report) {
 			return nil
 		}
 		return errors.New("plugin result is already final")
@@ -929,7 +1000,7 @@ func (q *PluginJobQueue) cancelDeselected(short, digest string, targets []string
 		for _, job := range pending {
 			grant := job.Lease.Grant
 			if grant.PluginId == short && grant.PackageSha256 == digest {
-				q.finishLocked(job, &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED})
+				q.finishLocked(job, syntheticOutcomeReport(job.Lease, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED))
 			}
 		}
 	}
@@ -940,7 +1011,10 @@ func (q *PluginJobQueue) cancelDeselected(short, digest string, targets []string
 		}
 		lease := agent.active.Lease
 		if lease.Grant.PluginId == short && lease.Grant.PackageSha256 == digest && !slices.Contains(targets, lease.AgentId) {
-			agent.active.cancel()
+			if agent.active.done == nil {
+				agent.active.serverCancelled = true
+				q.finishLocked(agent.active, syntheticOutcomeReport(agent.active.Lease, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED))
+			}
 		}
 	}
 }

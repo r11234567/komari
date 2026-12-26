@@ -107,6 +107,17 @@ func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plu
 		return false, err
 	}
 
+	sendServerCancel := func() (bool, error) {
+		message := &pluginjobv1.PluginCancellation{Lease: lease}
+		envelope, err := signPluginControl(lease, "plugin-cancel:"+lease.LeaseId, message)
+		if err != nil {
+			return false, nil // Closing the stream also cancels the running task.
+		}
+		return false, stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Cancellation{
+			Cancellation: &pluginjobv1.SignedPluginCancellation{Cancellation: message, Envelope: envelope},
+		}})
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,16 +125,22 @@ func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plu
 		case <-agent.Closed:
 			return false, nil
 		case <-job.Done:
+			if job.ServerCancelled() {
+				return sendServerCancel()
+			}
 			return true, nil
 		case <-heartbeat:
 			if err := stream.Send(heartbeatFrame); err != nil {
 				return false, err
 			}
 		case <-job.Ctx.Done():
-			// Reporting closes both channels. Only an unfinished, cancelled
+			// Reporting closes both channels. Only an unfinished or panel-cancelled
 			// execution needs a cancellation frame.
 			select {
 			case <-job.Done:
+				if job.ServerCancelled() {
+					return sendServerCancel()
+				}
 				return true, nil
 			default:
 			}
@@ -132,14 +149,7 @@ func sendPluginLease(ctx context.Context, agent *plugin.PluginJobAgent, job *plu
 				return false, nil
 			}
 			plugin.PluginJobs.Finish(job, pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED)
-			message := &pluginjobv1.PluginCancellation{Lease: lease}
-			envelope, err := signPluginControl(lease, "plugin-cancel:"+lease.LeaseId, message)
-			if err != nil {
-				return false, nil // Closing the stream also cancels the running task.
-			}
-			return false, stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Cancellation{
-				Cancellation: &pluginjobv1.SignedPluginCancellation{Cancellation: message, Envelope: envelope},
-			}})
+			return sendServerCancel()
 		}
 	}
 }
