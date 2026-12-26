@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -85,8 +86,31 @@ type databaseMaintenanceResult struct {
 	Before    *int64 `json:"before"`
 	After     *int64 `json:"after"`
 	Success   bool   `json:"success"`
+	Deferred  bool   `json:"deferred,omitempty"`
 	Error     string `json:"error,omitempty"`
 	SizeError string `json:"size_error,omitempty"`
+}
+
+func (r databaseMaintenanceResponse) AllFailuresDeferred() bool {
+	if r.AllSucceeded {
+		return false
+	}
+	checked := 0
+	for _, item := range []databaseMaintenanceResult{r.Main, r.Monitoring} {
+		if !item.Success {
+			checked++
+			if !item.Deferred {
+				return false
+			}
+		}
+	}
+	if r.TrafficEvidence != nil && !r.TrafficEvidence.Success {
+		checked++
+		if !r.TrafficEvidence.Deferred {
+			return false
+		}
+	}
+	return checked > 0
 }
 
 type databaseMaintenanceResponse struct {
@@ -145,7 +169,9 @@ func adminVacuumDatabase(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.
 	actor, ip := auditActor(ctx)
 	level := "warn"
 	message := "reclaimed database space"
-	if !response.AllSucceeded {
+	if response.AllFailuresDeferred() {
+		message = "database space reclaim deferred while active readers held WAL snapshot"
+	} else if !response.AllSucceeded {
 		message = "database space reclaim completed with errors"
 		level = "error"
 	}
@@ -271,6 +297,7 @@ func maintainMainDatabase(ctx context.Context) databaseMaintenanceResult {
 		result.Error = "main database maintenance is only supported for SQLite"
 	} else if err := dbcore.ReclaimSpace(ctx); err != nil {
 		result.Error = err.Error()
+		result.Deferred = errors.Is(err, dbcore.ErrSQLiteReclaimDeferred)
 	} else {
 		result.Success = true
 	}
@@ -324,6 +351,7 @@ func maintainTrafficEvidenceDatabase(ctx context.Context) *databaseMaintenanceRe
 	}
 	if err := store.ReclaimSpace(ctx); err != nil {
 		result.Error = err.Error()
+		result.Deferred = errors.Is(err, trafficevidence.ErrSQLiteReclaimDeferred)
 	} else {
 		result.Success = true
 	}
@@ -355,6 +383,7 @@ func maintainMonitoringDatabase(ctx context.Context) databaseMaintenanceResult {
 	}
 	if maintenanceErr != nil {
 		result.Error = maintenanceErr.Error()
+		result.Deferred = errors.Is(maintenanceErr, metric.ErrSQLiteReclaimDeferred)
 	}
 	return result
 }

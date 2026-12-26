@@ -162,4 +162,25 @@ func TestLocalDatabaseTotalAndMaintenanceIncludeTrafficEvidence(t *testing.T) {
 	if failRes.AllSucceeded {
 		t.Fatal("expected AllSucceeded=false when traffic evidence reclaim fails/defers")
 	}
+	if failRes.AllFailuresDeferred() {
+		t.Fatal("expected AllFailuresDeferred=false when Deferred flag is unset")
+	}
+
+	deferredRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+		databaseMaintenanceResult{Success: true},
+		&databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+	)
+	if deferredRes.AllSucceeded || !deferredRes.AllFailuresDeferred() {
+		t.Fatalf("expected AllSucceeded=false and AllFailuresDeferred=true, got %+v", deferredRes)
+	}
+
+	mixedRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+		databaseMaintenanceResult{Success: false, Deferred: false, Error: "disk full"},
+		&databaseMaintenanceResult{Success: true},
+	)
+	if mixedRes.AllFailuresDeferred() {
+		t.Fatal("expected AllFailuresDeferred=false when any store has a hard failure")
+	}
 }
