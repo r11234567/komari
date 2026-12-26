@@ -51,10 +51,38 @@ type pluginJobReconnect struct {
 }
 
 type PluginJobAgent struct {
-	Request *pluginjobv1.LeasePluginJobsRequest
-	Jobs    chan *PluginJob
-	Closed  chan struct{}
-	active  *PluginJob
+	Request       *pluginjobv1.LeasePluginJobsRequest
+	Jobs          chan *PluginJob
+	Closed        chan struct{}
+	active        *PluginJob
+	recentReports map[string]*pluginjobv1.ReportPluginJobRequest
+	recentOrder   []string
+}
+
+const maxRecentPluginJobReports = 16
+
+func pluginJobReportKey(jobID, leaseID string) string {
+	return jobID + "\x00" + leaseID
+}
+
+func (a *PluginJobAgent) recordRecentReport(report *pluginjobv1.ReportPluginJobRequest) {
+	if a == nil || report == nil || report.JobId == "" || report.LeaseId == "" {
+		return
+	}
+	key := pluginJobReportKey(report.JobId, report.LeaseId)
+	if a.recentReports == nil {
+		a.recentReports = make(map[string]*pluginjobv1.ReportPluginJobRequest, maxRecentPluginJobReports)
+	}
+	if _, exists := a.recentReports[key]; !exists {
+		if len(a.recentOrder) >= maxRecentPluginJobReports {
+			evict := a.recentOrder[0]
+			a.recentOrder[0] = ""
+			a.recentOrder = a.recentOrder[1:]
+			delete(a.recentReports, evict)
+		}
+		a.recentOrder = append(a.recentOrder, key)
+	}
+	a.recentReports[key] = proto.CloneOf(report)
 }
 
 type PluginJob struct {
@@ -795,6 +823,7 @@ func (q *PluginJobQueue) Advance(agent *PluginJobAgent, job *PluginJob) bool {
 	if q.agents[agent.Request.AgentId] != agent || agent.active != job || job.done == nil {
 		return false
 	}
+	agent.recordRecentReport(job.done)
 	agent.active = nil
 	q.dispatchNextLocked(agent, time.Now())
 	return true
@@ -834,11 +863,20 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	agent := q.agents[report.AgentId]
-	if agent == nil || agent.active == nil || !bytes.Equal(agent.Request.StreamChallenge, report.StreamChallenge) {
+	if agent == nil || !bytes.Equal(agent.Request.StreamChallenge, report.StreamChallenge) {
 		return errors.New("plugin result does not match an active Agent stream")
 	}
 	job := agent.active
-	if job.Lease.JobId != report.JobId || job.Lease.LeaseId != report.LeaseId {
+	if job == nil || job.Lease.JobId != report.JobId || job.Lease.LeaseId != report.LeaseId {
+		if prev, ok := agent.recentReports[pluginJobReportKey(report.JobId, report.LeaseId)]; ok {
+			if proto.Equal(prev, report) {
+				return nil
+			}
+			return errors.New("plugin result is already final")
+		}
+		if job == nil {
+			return errors.New("plugin result does not match an active Agent stream")
+		}
 		return errors.New("plugin result does not match the active lease")
 	}
 	if job.done != nil {
@@ -847,11 +885,13 @@ func (q *PluginJobQueue) Report(report *pluginjobv1.ReportPluginJobRequest) erro
 		}
 		return errors.New("plugin result is already final")
 	}
-	if job.Ctx.Err() != nil || !pluginJobStillAuthorized(job.Lease) {
-		return errors.New("plugin lease has expired or permission has been withdrawn")
-	}
 	if len(report.ProtoReflect().GetUnknown()) != 0 || !pluginjob.ValidJobDiagnostic(report.Outcome, report.Error) {
 		return errors.New("invalid plugin job diagnostic")
+	}
+	isCancelOrExpired := report.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED ||
+		report.Outcome == pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED
+	if !isCancelOrExpired && (job.Ctx.Err() != nil || !pluginJobStillAuthorized(job.Lease)) {
+		return errors.New("plugin lease has expired or permission has been withdrawn")
 	}
 	switch report.Outcome {
 	case pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED:

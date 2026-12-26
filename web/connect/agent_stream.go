@@ -34,8 +34,7 @@ func GuardAgentTransfer(c *gin.Context) {
 	}
 	c.Request = req
 	if err := verifyDPoP(c, principal); err != nil {
-		security.SetPrincipalHeader(c, rpc.NewAnonymousPrincipal())
-		security.AbortRequest(c, http.StatusUnauthorized, err.Error())
+		abortDPoPError(c, err)
 		return
 	}
 	serveAgentStream(c, principal, c.Next)

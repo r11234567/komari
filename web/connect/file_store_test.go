@@ -36,6 +36,10 @@ func TestFileStoreDispatchAndTake(t *testing.T) {
 	if got := store.takeAssignment("agent-1", "a-1"); got == nil || got.GetRequestId() != "r-1" {
 		t.Fatalf("take assignment = %+v", got)
 	}
+	// takeAssignment must be single-consume (no duplicate attach allowed).
+	if got := store.takeAssignment("agent-1", "a-1"); got != nil {
+		t.Fatal("taken assignment still resolvable on second take")
+	}
 	store.finishAssignment("a-1")
 	if got := store.takeAssignment("agent-1", "a-1"); got != nil {
 		t.Fatal("finished assignment still resolvable")
@@ -55,6 +59,9 @@ func TestFileStoreRejectsWrongAgent(t *testing.T) {
 	}
 	if got := store.takeAssignment("agent-1", "a-2"); got == nil {
 		t.Fatal("another agent removed the assignment")
+	}
+	if got := store.takeAssignment("agent-1", "a-2"); got != nil {
+		t.Fatal("single-consume takeAssignment returned duplicate assignment")
 	}
 }
 

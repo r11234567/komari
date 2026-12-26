@@ -103,12 +103,13 @@ func TestUploadRemoteChunkStreamConcurrentChunksAndMergeConflict(t *testing.T) {
 	t.Cleanup(resetUploadSessionsForTest)
 	ctx := testWorkspaceContext(t, "agent-chunks")
 	wsID := workspace.FromContext(ctx).ID
-	session, _, err := acquireUploadSession("", "agent-chunks", "/tmp/concurrent.bin", 8, 0, wsID)
+	const chunkSz = MinTransferChunkSize
+	session, _, err := acquireUploadSession("", "agent-chunks", "/tmp/concurrent.bin", chunkSz*2, 0, wsID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	session.mu.Lock()
-	session.ChunkSize = 4
+	session.ChunkSize = chunkSz
 	err = saveUploadSession(session)
 	session.mu.Unlock()
 	if err != nil {
@@ -136,8 +137,9 @@ func TestUploadRemoteChunkStreamConcurrentChunksAndMergeConflict(t *testing.T) {
 		go func() {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/upload?upload_id=%s&chunk_index=%d", session.ID, idx), bytes.NewReader([]byte("abcd"))).WithContext(ctx)
-			req.ContentLength = 4
+			payload := make([]byte, chunkSz)
+			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/upload?upload_id=%s&chunk_index=%d", session.ID, idx), bytes.NewReader(payload)).WithContext(ctx)
+			req.ContentLength = chunkSz
 			c.Request = req
 			uploadRemoteChunkStream(c, "agent-chunks")
 			done <- rec.Code

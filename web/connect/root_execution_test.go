@@ -222,3 +222,40 @@ func TestExecutionInlineTOTPGrantsSudoAndRejectsBlankCodeEvenWithActiveSudo(t *t
 	require.Error(t, err)
 	require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
 }
+
+func TestUnlockWorkspaceInlineTOTPAndTokenBothGrantSudoAndRejectBlankProof(t *testing.T) {
+	// Token path grants sudo.
+	ctxTok, userTok, loginTok := actionFixture(t)
+	idTok := rootPolicyNode(t, false)
+	token := actionAuthorization(t, ctxTok, credential.UnlockWorkspace, credentialaction.WorkspaceResource(idTok, "alice"))
+	respTok, err := (&workspaceService{}).UnlockWorkspace(ctxTok, connect.NewRequest(&workspacev1.UnlockWorkspaceRequest{
+		AgentId: idTok, SystemUser: "alice",
+		TwoFactor: &commonv1.TwoFactorProof{AuthorizationToken: token},
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = workspace.Default.Lock(respTok.Msg.Authorization.GrantToken, userTok, loginTok) })
+	_, activeTok := credentialaction.SudoActive(ctxTok)
+	require.True(t, activeTok, "UnlockWorkspace authorization_token must grant sudo")
+
+	// Inline TOTP path grants sudo symmetrically.
+	ctxOTP, userOTP, loginOTP := actionFixture(t)
+	idOTP := rootPolicyNode(t, false)
+	code, err := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Now())
+	require.NoError(t, err)
+	respOTP, err := (&workspaceService{}).UnlockWorkspace(ctxOTP, connect.NewRequest(&workspacev1.UnlockWorkspaceRequest{
+		AgentId: idOTP, SystemUser: "alice",
+		TwoFactor: &commonv1.TwoFactorProof{Code: code},
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = workspace.Default.Lock(respOTP.Msg.Authorization.GrantToken, userOTP, loginOTP) })
+	_, activeOTP := credentialaction.SudoActive(ctxOTP)
+	require.True(t, activeOTP, "UnlockWorkspace inline TOTP must grant sudo symmetrically")
+
+	// Even with active sudo, UnlockWorkspace requires fresh verification.
+	_, err = (&workspaceService{}).UnlockWorkspace(ctxOTP, connect.NewRequest(&workspacev1.UnlockWorkspaceRequest{
+		AgentId: idOTP, SystemUser: "alice",
+		TwoFactor: &commonv1.TwoFactorProof{},
+	}))
+	require.Error(t, err)
+	require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
+}

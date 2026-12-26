@@ -17,15 +17,20 @@ import (
 type workerWSTransport struct {
 	*net.UnixConn
 	onClose func(int, string) error
+	onPong  func(string) error
 	writeMu sync.Mutex
 }
 
 func (s *workerWSTransport) netConnection() net.Conn                    { return s.UnixConn }
 func (s *workerWSTransport) SetCloseHandler(fn func(int, string) error) { s.onClose = fn }
 func (s *workerWSTransport) SetPingHandler(func(string) error)          {}
+func (s *workerWSTransport) SetPongHandler(fn func(string) error)       { s.onPong = fn }
 
 func (s *workerWSTransport) ReadMessage() (int, []byte, error) {
 	kind, data, err := readWorkerWSMessage(s.UnixConn)
+	if err == nil && kind == websocket.PongMessage && s.onPong != nil {
+		_ = s.onPong(string(data))
+	}
 	if err == nil && kind == websocket.CloseMessage {
 		code, reason, closeErr := parseWorkerWSClose(data)
 		if closeErr != nil {

@@ -38,20 +38,38 @@ func Shutdown() error {
 	return err
 }
 
-func LoadProvider(name string, configJson string) error {
-	mu.Lock()
-	defer mu.Unlock()
+func buildProvider(name string, configJson string) (factory.IOidcProvider, error) {
 	constructor, exists := factory.GetConstructor(name)
 	if !exists {
-		return fmt.Errorf("provider %s not found", name)
+		return nil, fmt.Errorf("provider %s not found", name)
 	}
 	next := constructor()
 	if err := json.Unmarshal([]byte(configJson), next.GetConfiguration()); err != nil {
-		return fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
+		return nil, fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
 	}
 	if err := next.Init(); err != nil {
 		_ = next.Destroy()
-		return fmt.Errorf("failed to initialize provider %s: %w", name, err)
+		return nil, fmt.Errorf("failed to initialize provider %s: %w", name, err)
+	}
+	return next, nil
+}
+
+// ValidateProviderConfig verifies provider configuration without mutating the
+// currently active OAuth provider instance.
+func ValidateProviderConfig(name string, configJson string) error {
+	next, err := buildProvider(name, configJson)
+	if err != nil {
+		return err
+	}
+	return next.Destroy()
+}
+
+func LoadProvider(name string, configJson string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	next, err := buildProvider(name, configJson)
+	if err != nil {
+		return err
 	}
 	prev := currentProvider
 	currentProvider = next

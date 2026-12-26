@@ -162,7 +162,7 @@ func (g *Gateway) Complete(ctx context.Context, id string, proof json.RawMessage
 	auth, err := g.core.Complete(ctx, b, id, proof)
 	if err == nil {
 		switch auth.Purpose {
-		case credential.SensitiveOperation, credential.LoginSettings:
+		case credential.SensitiveOperation, credential.LoginSettings, credential.UnlockWorkspace:
 			g.grantSudoBinding(b)
 		}
 	}

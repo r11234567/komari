@@ -448,6 +448,29 @@ func TestReplayCacheDistinguishesDuplicateAndCapacityAndRecoversAfterExpiry(t *t
 	// Verify production cache budgets exceed old 1024 DPoP ceiling.
 	require.GreaterOrEqual(t, maxDPoPPerSubject, 8192)
 	require.GreaterOrEqual(t, maxDPoPNonceEntries, 262144)
-	require.LessOrEqual(t, maxRefreshPerSubject, 64)
+	require.Equal(t, 128, maxRefreshPerSubject)
 	require.GreaterOrEqual(t, maxRefreshNonceEntries, 65536)
+}
+
+func TestAbortDPoPErrorStatusMappings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantRetry  string
+	}{
+		{"storage-unavailable", errAuthStorageUnavailable, http.StatusServiceUnavailable, "2"},
+		{"replay-capacity", errReplayCacheCapacityExceeded, http.StatusTooManyRequests, "5"},
+		{"invalid-proof", errors.New("dpop: jti replay detected"), http.StatusUnauthorized, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			abortDPoPError(c, tc.err)
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantRetry, rec.Header().Get("Retry-After"))
+		})
+	}
 }

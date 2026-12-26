@@ -27,6 +27,11 @@ const (
 	routeWSCloseTimeout    = 5 * time.Second
 )
 
+var (
+	routeWSPongWait   = 60 * time.Second
+	routeWSPingPeriod = 25 * time.Second
+)
+
 type routeWSFrame struct {
 	kind int
 	data []byte
@@ -44,9 +49,11 @@ type routeWSTransport interface {
 	ReadMessage() (int, []byte, error)
 	WriteMessage(int, []byte) error
 	WriteControl(int, []byte, time.Time) error
+	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
 	SetCloseHandler(func(int, string) error)
 	SetPingHandler(func(string) error)
+	SetPongHandler(func(string) error)
 	Close() error
 }
 
@@ -56,8 +63,14 @@ type routeSafeTransport struct {
 }
 
 func (t routeSafeTransport) netConnection() net.Conn { return t.raw.UnderlyingConn() }
+func (t routeSafeTransport) SetReadDeadline(d time.Time) error {
+	return t.raw.SetReadDeadline(d)
+}
 func (t routeSafeTransport) SetPingHandler(h func(string) error) {
 	t.raw.SetPingHandler(h)
+}
+func (t routeSafeTransport) SetPongHandler(h func(string) error) {
+	t.raw.SetPongHandler(h)
 }
 
 // routeWebSocket is registered before hijacking: runtime shutdown must be able
@@ -162,6 +175,7 @@ func (ws *routeWebSocket) attachTransport(conn routeWSTransport) bool {
 		return nil // the writer, not the reader, sends the close reply
 	})
 	conn.SetPingHandler(func(data string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(routeWSPongWait))
 		ws.mu.Lock()
 		if !ws.finished {
 			// A ping flood must not allocate an unbounded control queue. RFC 6455
@@ -171,6 +185,9 @@ func (ws *routeWebSocket) attachTransport(conn routeWSTransport) bool {
 		ws.mu.Unlock()
 		ws.signal()
 		return nil
+	})
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(routeWSPongWait))
 	})
 
 	ws.mu.Lock()
@@ -217,7 +234,9 @@ func (ws *routeWebSocket) finish(result routeWSCloseEvent) {
 	if netConn != nil {
 		_ = netConn.Close()
 	}
-	ws.host.RemoveResource(id)
+	if ws.host != nil {
+		ws.host.RemoveResource(id)
+	}
 	close(ws.done)
 	if conn != nil {
 		go func() { _ = conn.Close() }()
@@ -275,6 +294,8 @@ func (ws *routeWebSocket) fail(err error) {
 }
 
 func (ws *routeWebSocket) writePump() {
+	ticker := time.NewTicker(routeWSPingPeriod)
+	defer ticker.Stop()
 	for {
 		ws.mu.Lock()
 		if ws.finished {
@@ -306,6 +327,17 @@ func (ws *routeWebSocket) writePump() {
 		if !haveFrame {
 			select {
 			case <-ws.wake:
+			case <-ticker.C:
+				ws.mu.Lock()
+				skipPing := ws.finished || ws.closeWritten
+				ws.mu.Unlock()
+				if skipPing {
+					continue
+				}
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(routeWSWriteTimeout)); err != nil {
+					ws.fail(err)
+					return
+				}
 			case <-ws.done:
 				return
 			}
@@ -340,6 +372,7 @@ func (ws *routeWebSocket) writePump() {
 }
 
 func (ws *routeWebSocket) readPump() {
+	_ = ws.conn.SetReadDeadline(time.Now().Add(routeWSPongWait))
 	for {
 		kind, data, err := ws.conn.ReadMessage()
 		if err != nil {
@@ -353,6 +386,7 @@ func (ws *routeWebSocket) readPump() {
 			}
 			return
 		}
+		_ = ws.conn.SetReadDeadline(time.Now().Add(routeWSPongWait))
 		if len(data) > maxWSFrameBytes {
 			ws.fail(fmt.Errorf("WebSocket message exceeds %d bytes", maxWSFrameBytes))
 			return

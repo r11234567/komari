@@ -56,6 +56,7 @@ import (
 	migrationweb "github.com/komari-monitor/komari/web/migration"
 	"github.com/komari-monitor/komari/web/oauth"
 	frontendpublic "github.com/komari-monitor/komari/web/public"
+	"github.com/komari-monitor/komari/web/rescueapp"
 	"github.com/komari-monitor/komari/web/router"
 	"github.com/komari-monitor/komari/web/security"
 	storageupdateweb "github.com/komari-monitor/komari/web/storageupdate"
@@ -727,6 +728,12 @@ func (a *App) StartBackground() error {
 	stopReturnRouteRules := tasks.StartReturnRouteRuleWatcher()
 	a.addCleanup("return-route-rules", func(context.Context) error {
 		stopReturnRouteRules()
+		return nil
+	})
+
+	stopRescueReaper := rescueapp.StartReaper(a.serverCtx)
+	a.addCleanup("rescue-reaper", func(context.Context) error {
+		stopRescueReaper()
 		return nil
 	})
 

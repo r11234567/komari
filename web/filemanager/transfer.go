@@ -229,8 +229,8 @@ func initRemoteUpload(c *gin.Context, clientUUID string) {
 	if chunkSize == 0 {
 		chunkSize = DefaultTransferChunkSize
 	}
-	if chunkSize <= 0 || chunkSize > MaxTransferChunkSize {
-		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("chunk_size must be between 1 and %d bytes", MaxTransferChunkSize))
+	if chunkSize < MinTransferChunkSize || chunkSize > MaxTransferChunkSize {
+		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("chunk_size must be between %d and %d bytes", MinTransferChunkSize, MaxTransferChunkSize))
 		return
 	}
 	if request.Size == 0 {
@@ -314,9 +314,9 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 	if chunkSize <= 0 {
 		chunkSize = DefaultTransferChunkSize
 	}
-	if chunkSize > MaxTransferChunkSize {
+	if chunkSize < MinTransferChunkSize || chunkSize > MaxTransferChunkSize {
 		session.mu.Unlock()
-		api.RespondError(c, http.StatusBadRequest, "upload session chunk size exceeds the maximum")
+		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("upload session chunk size must be between %d and %d bytes", MinTransferChunkSize, MaxTransferChunkSize))
 		return
 	}
 	chunkCount := uploadChunkCount(session.Size, chunkSize)
@@ -330,27 +330,7 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 	targetPath := session.Path
 	sessionSize := session.Size
 	sessionID := session.ID
-	// A raw stream can legitimately stay open longer than the normal idle
-	// session TTL on a slow uplink. Keep the persisted session alive for at
-	// least the duration allowed for this transfer.
-	session.ExpiresAt = time.Now().Add(streamCallTimeout)
-	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
-	err = saveUploadSession(session)
-	if err == nil {
-		session.activeChunks++
-	}
 	session.mu.Unlock()
-	if err != nil {
-		respondTransferError(c, err)
-		return
-	}
-	defer func() {
-		session.mu.Lock()
-		if session.activeChunks > 0 {
-			session.activeChunks--
-		}
-		session.mu.Unlock()
-	}()
 
 	if c.Request.ContentLength >= 0 && c.Request.ContentLength != expectedSize {
 		logger.Warnf("file-transfer", "upload chunk content length mismatch client=%s upload_id=%s chunk=%d got=%d want=%d", clientUUID, uploadID, index, c.Request.ContentLength, expectedSize)
@@ -364,6 +344,35 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		respondTransferError(c, transferErr)
 		return
 	}
+
+	// Only extend and persist the session TTL once request bounds are validated
+	// and the relay slot is allocated.
+	session.mu.Lock()
+	if session.closed || session.inFlight {
+		session.mu.Unlock()
+		transfer.close(ErrUnknownToken)
+		respondTransferError(c, ErrUnknownToken)
+		return
+	}
+	session.ExpiresAt = time.Now().Add(streamCallTimeout)
+	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
+	err = saveUploadSession(session)
+	if err == nil {
+		session.activeChunks++
+	}
+	session.mu.Unlock()
+	if err != nil {
+		transfer.close(err)
+		respondTransferError(c, err)
+		return
+	}
+	defer func() {
+		session.mu.Lock()
+		if session.activeChunks > 0 {
+			session.activeChunks--
+		}
+		session.mu.Unlock()
+	}()
 	defer transfer.close(nil)
 
 	args := map[string]any{
@@ -582,6 +591,10 @@ func cancelUpload(c *gin.Context, clientUUID string) {
 		detachUploadSession(session)
 	}
 	session.mu.Unlock()
+	if err != nil {
+		respondTransferError(c, err)
+		return
+	}
 	api.RespondSuccess(c, gin.H{"cancelled": true})
 }
 

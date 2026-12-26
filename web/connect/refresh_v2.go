@@ -98,11 +98,14 @@ func verifyRefreshV2(envelope *securityv1.SignedEnvelope, record models.AgentCre
 	// expires (at + 2m + 5s margin) so future-skewed proofs cannot be replayed
 	// after a shorter fixed retention elapses.
 	nonceTTL := time.Until(at.Add(2*time.Minute + 5*time.Second))
-	if nonceTTL < 2*time.Minute {
-		nonceTTL = 2 * time.Minute
+	if nonceTTL < 5*time.Second {
+		nonceTTL = 5 * time.Second
 	}
-	if !refreshReplayCache.CheckAndRecord(record.Client, hex.EncodeToString(digest[:]), nonceTTL) {
+	switch refreshReplayCache.checkAndRecord(record.Client, hex.EncodeToString(digest[:]), nonceTTL) {
+	case replayDuplicate:
 		return "", nil, denied
+	case replayCapacityExceeded:
+		return "", nil, errReplayCacheCapacityExceeded
 	}
 	return proof.RequestID, proof.Generation, nil
 }

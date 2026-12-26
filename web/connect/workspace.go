@@ -11,7 +11,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/internal/credentialaction"
-	"github.com/komari-monitor/komari/internal/credentialgateway"
 	credential "github.com/komari-monitor/komari/internal/trustedcredential"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/workspace"
@@ -44,14 +43,8 @@ func (s *workspaceService) UnlockWorkspace(ctx context.Context, req *connect.Req
 			return nil, connectError(connect.CodePermissionDenied, errors.New("root WebSSH is not approved for this agent"))
 		}
 	}
-	if token := req.Msg.TwoFactor.GetAuthorizationToken(); token != "" {
-		if _, err := credentialgateway.Default.Consume(ctx, token, credential.UnlockWorkspace, credentialaction.WorkspaceResource(agent, req.Msg.SystemUser)); err != nil {
-			return nil, credentialConnectError(err)
-		}
-	} else {
-		if err := verifyConnectTwoFactor(meta, req.Msg.TwoFactor); err != nil {
-			return nil, err
-		}
+	if err := verifyConnectCredentialForPurpose(ctx, req.Msg.TwoFactor, credential.UnlockWorkspace, credentialaction.WorkspaceResource(agent, req.Msg.SystemUser), true); err != nil {
+		return nil, err
 	}
 	token, snapshot, err := workspace.Default.Create(workspace.Binding{UserID: user, Session: session, AgentID: agent, SystemUser: req.Msg.SystemUser})
 	if err != nil {

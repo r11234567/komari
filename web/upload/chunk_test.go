@@ -302,3 +302,66 @@ func TestStoreDefaultRootFollowsCustomDatabaseDirAndReadOnlyCWD(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFinalizeReleasesGlobalLockPreservesChunksOnTransientErrorAndSkipsSweep(t *testing.T) {
+	s := NewStore(t.TempDir())
+	now := time.Now()
+	s.now = func() time.Time { return now }
+
+	item, err := s.Init("owner-1", PurposePlugin, "retry.zip", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveChunk("owner-1", item.ID, 0, bytes.NewReader([]byte("test"))); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Finalize("owner-1", item.ID, func(session Session) (Result, error) {
+			close(entered)
+			<-release
+			return Result{}, errors.New("transient install error")
+		})
+		done <- err
+	}()
+	<-entered
+
+	// Another admin must be able to Init + SaveChunk concurrently while Finalize runs.
+	other, err := s.Init("owner-2", PurposePlugin, "other.zip", 2)
+	if err != nil {
+		t.Fatalf("concurrent Init blocked during Finalize: %v", err)
+	}
+	if err := s.SaveChunk("owner-2", other.ID, 0, bytes.NewReader([]byte("ok"))); err != nil {
+		t.Fatalf("concurrent SaveChunk blocked during Finalize: %v", err)
+	}
+
+	// Sweep must NOT delete the finalizing session even after Lifetime elapses.
+	now = now.Add(Lifetime + time.Second)
+	s.Sweep()
+	if _, err := os.Stat(item.Directory); err != nil {
+		t.Fatalf("Sweep removed finalizing session: %v", err)
+	}
+
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("expected transient finish error")
+	}
+	// Chunks must be preserved after transient finish failure without Cancel.
+	if _, err := os.Stat(filepath.Join(item.Directory, "0.part")); err != nil {
+		t.Fatalf("chunks were deleted after transient Finalize failure: %v", err)
+	}
+	// Extend clock back within session lifetime and verify retry succeeds.
+	now = time.Now()
+	s.mu.Lock()
+	cur := s.sessions[item.ID]
+	cur.expires = now.Add(Lifetime)
+	s.sessions[item.ID] = cur
+	s.mu.Unlock()
+	if _, err := s.Finalize("owner-1", item.ID, func(session Session) (Result, error) {
+		return Result{Message: "retried"}, nil
+	}); err != nil {
+		t.Fatalf("retry Finalize failed: %v", err)
+	}
+}
