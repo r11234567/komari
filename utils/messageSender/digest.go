@@ -26,7 +26,14 @@ var (
 	}
 	digestMu      sync.Mutex
 	digestBatches = map[string]*digestBatch{}
+	digestClosed  bool
 )
+
+func reopenDigestQueue() {
+	digestMu.Lock()
+	digestClosed = false
+	digestMu.Unlock()
+}
 
 type digestBatch struct {
 	event models.EventMessage
@@ -91,9 +98,13 @@ func NormalizeDigestSeconds(raw any) (int, error) {
 
 var errDigestWindow = errors.New("digest window must be a whole number of seconds from 1 to 3600")
 
-func enqueueDigest(event models.EventMessage, window time.Duration) {
+func enqueueDigest(event models.EventMessage, window time.Duration) error {
 	key := digestKey(event)
 	digestMu.Lock()
+	if digestClosed {
+		digestMu.Unlock()
+		return context.Canceled
+	}
 	batch := digestBatches[key]
 	start := false
 	if batch == nil {
@@ -112,20 +123,18 @@ func enqueueDigest(event models.EventMessage, window time.Duration) {
 		stop := scheduleDigest(window, func() { flushDigestKey(key) })
 		digestMu.Lock()
 		current := digestBatches[key]
-		if current != batch {
+		if digestClosed || current != batch || current.stop != nil {
 			digestMu.Unlock()
 			stop()
-		} else if current.stop == nil {
+		} else {
 			current.stop = stop
 			digestMu.Unlock()
-		} else {
-			digestMu.Unlock()
-			stop()
 		}
 	}
 	if afterDigestEnqueue != nil {
 		afterDigestEnqueue()
 	}
+	return nil
 }
 
 // afterDigestEnqueue lets tests observe that a caller is waiting on the batch.
@@ -182,33 +191,49 @@ func flushDigestKeyContext(ctx context.Context, key string) error {
 	return err
 }
 
+func drainDigestBatches(closeQueue bool) []models.EventMessage {
+	digestMu.Lock()
+	if closeQueue {
+		digestClosed = true
+	}
+	events := make([]models.EventMessage, 0, len(digestBatches))
+	stops := make([]func(), 0, len(digestBatches))
+	for _, batch := range digestBatches {
+		if batch == nil {
+			continue
+		}
+		events = append(events, batch.event)
+		if batch.stop != nil {
+			stops = append(stops, batch.stop)
+		}
+	}
+	digestBatches = map[string]*digestBatch{}
+	digestMu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
+	return events
+}
+
+func deliverDigestEventsContext(ctx context.Context, events []models.EventMessage) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, event := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := deliverEventContext(ctx, event); err != nil {
+			logger.Errorf("message-sender", "Failed to send batched %s: %v", event.Event, err)
+		}
+	}
+	return nil
+}
+
 func flushDigestBatches() {
 	_ = flushDigestBatchesContext(context.Background())
 }
 
 func flushDigestBatchesContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	digestMu.Lock()
-	keys := make([]string, 0, len(digestBatches))
-	for key := range digestBatches {
-		keys = append(keys, key)
-	}
-	digestMu.Unlock()
-	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
-			digestMu.Lock()
-			for _, rem := range keys {
-				if batch := digestBatches[rem]; batch != nil && batch.stop != nil {
-					batch.stop()
-					batch.stop = nil
-				}
-			}
-			digestMu.Unlock()
-			return err
-		}
-		_ = flushDigestKeyContext(ctx, key)
-	}
-	return nil
+	return deliverDigestEventsContext(ctx, drainDigestBatches(false))
 }

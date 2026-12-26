@@ -231,14 +231,14 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 				if sendCtx.Err() != nil {
 					return
 				}
-				if err := messageSender.SendEvent(models.EventMessage{
+				if err := messageSender.SendEventContext(sendCtx, models.EventMessage{
 					Kind:    messageSender.KindOffline,
 					Event:   messageevent.Offline,
 					Clients: []models.Client{client},
 					Time:    time.Now().UTC(),
 					//Message: msg,
 					Emoji: "🔴",
-				}); err != nil {
+				}); err != nil && sendCtx.Err() == nil {
 					logger.ErrorArgs("notifier", "Failed to send offline notification:", err)
 				}
 			}(message)
@@ -289,14 +289,14 @@ func OnlineNotification(clientID string, connectionID int64) {
 			if sendCtx.Err() != nil {
 				return
 			}
-			if err := messageSender.SendEvent(models.EventMessage{
+			if err := messageSender.SendEventContext(sendCtx, models.EventMessage{
 				Kind:    messageSender.KindOnline,
 				Event:   messageevent.Online,
 				Clients: []models.Client{client},
 				Time:    time.Now().UTC(),
 				//Message: msg,
 				Emoji: "🟢",
-			}); err != nil {
+			}); err != nil && sendCtx.Err() == nil {
 				logger.ErrorArgs("notifier", "Failed to send online notification:", err)
 			}
 		}(message)

@@ -2,11 +2,13 @@ package messageSender
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/utils/messageSender/factory"
 )
 
@@ -158,5 +160,190 @@ func TestShutdownContextCancelsSlowDigestFlush(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("ShutdownContext blocked for %v despite canceled context", elapsed)
+	}
+}
+
+func TestSendEventContextHonorsCallerCancellation(t *testing.T) {
+	ch := &lockFreeBlockingChannel{entered: make(chan struct{}), release: make(chan struct{})}
+	prevLoad := loadNotificationSettings
+	prevAudit := writeSendAudit
+	prevRoutes := channelsForKind
+	if err := RegisterNotificationChannel("test-caller-cancel", models.Configuration{}, ch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = UnregisterNotificationChannel("test-caller-cancel")
+		loadNotificationSettings = prevLoad
+		writeSendAudit = prevAudit
+		channelsForKind = prevRoutes
+		resetShutdownContext()
+	})
+	resetShutdownContext()
+	writeSendAudit = func(string, string, string, string, map[string]string) {}
+	loadNotificationSettings = func(map[string]any) (map[string]any, error) {
+		return map[string]any{
+			config.NotificationEnabledKey:       true,
+			config.NotificationTemplateKey:      "{{message}}",
+			config.NotificationDigestEnabledKey: false,
+			config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+		}, nil
+	}
+	channelsForKind = func(string) ([]string, error) { return []string{"test-caller-cancel"}, nil }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- SendEventContext(ctx, models.EventMessage{Kind: KindLogin, Event: "Login", Message: "hi"})
+	}()
+	<-ch.entered
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendEventContext err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SendEventContext did not abort when caller ctx canceled")
+	}
+	if activeShutdownContext().Err() != nil {
+		t.Fatal("caller cancellation must not cancel global shutdown context")
+	}
+}
+
+type shutdownRaceChannel struct {
+	onSend func(ctx context.Context, note Notification) error
+}
+
+func (c *shutdownRaceChannel) Send(ctx context.Context, note Notification, _ map[string]any) error {
+	return c.onSend(ctx, note)
+}
+func (c *shutdownRaceChannel) Unload() error { return nil }
+
+func TestShutdownContextCancelsInFlightAndRejectsNewDigestDuringFlush(t *testing.T) {
+	prevLoad := loadNotificationSettings
+	prevAudit := writeSendAudit
+	prevRoutes := channelsForKind
+	prevSchedule := scheduleDigest
+	digestMu.Lock()
+	prevBatches := digestBatches
+	prevClosed := digestClosed
+	digestBatches = map[string]*digestBatch{}
+	digestClosed = false
+	digestMu.Unlock()
+	resetShutdownContext()
+
+	flushEntered := make(chan struct{})
+	flushRelease := make(chan struct{})
+	var flushDelivered atomic.Int32
+	var scheduledCount atomic.Int32
+	var timerStopped atomic.Int32
+
+	ch := &shutdownRaceChannel{
+		onSend: func(ctx context.Context, note Notification) error {
+			if note.Event.Kind == KindLoad {
+				select {
+				case <-flushEntered:
+				default:
+					close(flushEntered)
+				}
+				select {
+				case <-flushRelease:
+					flushDelivered.Add(1)
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	if err := RegisterNotificationChannel("test-shutdown-race", models.Configuration{}, ch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = UnregisterNotificationChannel("test-shutdown-race")
+		loadNotificationSettings = prevLoad
+		writeSendAudit = prevAudit
+		channelsForKind = prevRoutes
+		scheduleDigest = prevSchedule
+		digestMu.Lock()
+		digestBatches = prevBatches
+		digestClosed = prevClosed
+		digestMu.Unlock()
+		resetShutdownContext()
+	})
+	writeSendAudit = func(string, string, string, string, map[string]string) {}
+	loadNotificationSettings = func(map[string]any) (map[string]any, error) {
+		return map[string]any{
+			config.NotificationEnabledKey:       true,
+			config.NotificationTemplateKey:      "{{message}}",
+			config.NotificationDigestEnabledKey: true,
+			config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+		}, nil
+	}
+	channelsForKind = func(string) ([]string, error) { return []string{"test-shutdown-race"}, nil }
+	scheduleDigest = func(time.Duration, func()) func() {
+		scheduledCount.Add(1)
+		return func() { timerStopped.Add(1) }
+	}
+
+	// Enqueue a pre-shutdown digest batch and start an unrelated non-digest delivery.
+	if err := SendEvent(models.EventMessage{Kind: KindLoad, Event: "Alert", Message: "before-shutdown"}); err != nil {
+		t.Fatalf("enqueue pre-shutdown digest: %v", err)
+	}
+	if scheduledCount.Load() != 1 {
+		t.Fatalf("scheduledCount = %d, want 1", scheduledCount.Load())
+	}
+
+	inFlightDone := make(chan error, 1)
+	go func() {
+		inFlightDone <- deliverTo("test-shutdown-race", models.EventMessage{Kind: KindLogin, Event: "Login", Message: "inflight"}, "{{message}}")
+	}()
+
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer flushCancel()
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- ShutdownContext(flushCtx)
+	}()
+
+	// Wait until ShutdownContext is actively flushing the snapshotted digest batch.
+	<-flushEntered
+
+	// Existing timer must have been stopped immediately before flush completes.
+	if timerStopped.Load() != 1 {
+		t.Fatalf("expected pending digest timer to be stopped before flush, got %d", timerStopped.Load())
+	}
+
+	// Concurrent non-flush delivery must be canceled immediately during flush (not wait for flushRelease).
+	select {
+	case err := <-inFlightDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight non-flush err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ShutdownContext did not cancel in-flight non-flush delivery before digest flush completed")
+	}
+
+	// New digest event arriving during flush must be rejected without scheduling any timer.
+	if err := SendEvent(models.EventMessage{Kind: KindLoad, Event: "Alert", Message: "during-shutdown"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SendEvent during shutdown = %v, want context.Canceled", err)
+	}
+	digestMu.Lock()
+	remaining := len(digestBatches)
+	digestMu.Unlock()
+	if remaining != 0 || scheduledCount.Load() != 1 {
+		t.Fatalf("late digest leaked: remaining=%d scheduled=%d", remaining, scheduledCount.Load())
+	}
+
+	// Release the snapshotted flush and confirm it finishes cleanly via flushCtx.
+	close(flushRelease)
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("ShutdownContext returned error: %v", err)
+	}
+	if flushDelivered.Load() != 1 {
+		t.Fatalf("expected pre-shutdown digest batch to flush once, got %d", flushDelivered.Load())
 	}
 }
