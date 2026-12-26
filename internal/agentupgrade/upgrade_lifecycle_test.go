@@ -125,6 +125,77 @@ func TestLatestReleaseCatalogDualChannelAndDraftFiltering(t *testing.T) {
 	}
 }
 
+func TestFetchReleaseListHandlesMultiMegabytePayloadAndStreamingTruncation(t *testing.T) {
+	origStableURL := latestStableReleaseURL
+	origURL := latestReleaseURL
+	origClient := latestReleaseClient
+	origMax := latestReleaseMaxBytes
+	resetCache := func() {
+		latestCache.mu.Lock()
+		latestCache.tag = ""
+		latestCache.snapshotTag = ""
+		latestCache.checkedAt = time.Time{}
+		latestCache.lastSuccess = false
+		latestCache.mu.Unlock()
+	}
+	t.Cleanup(func() {
+		latestStableReleaseURL = origStableURL
+		latestReleaseURL = origURL
+		latestReleaseClient = origClient
+		latestReleaseMaxBytes = origMax
+		resetCache()
+	})
+	resetCache()
+
+	// Real GitHub releases payload exceeds 2 MiB (~3.9 MiB for 30 releases).
+	// Build a >4.5 MiB 10-release payload with Snapshot-2612260428 first and legacy 1.2.100 second.
+	bigAsset := strings.Repeat("x", 450*1024)
+	var listItems []string
+	listItems = append(listItems, fmt.Sprintf(`{"tag_name":"Snapshot-2612260428","draft":false,"prerelease":true,"assets":[{"name":"%s"}]}`, bigAsset))
+	listItems = append(listItems, fmt.Sprintf(`{"tag_name":"1.2.100","draft":false,"prerelease":false,"assets":[{"name":"%s"}]}`, bigAsset))
+	for i := 0; i < 8; i++ {
+		listItems = append(listItems, fmt.Sprintf(`{"tag_name":"1.2.%d","draft":false,"prerelease":false,"assets":[{"name":"%s"}]}`, 98-i, bigAsset))
+	}
+	listBody := "[" + strings.Join(listItems, ",") + "]"
+	if len(listBody) <= 4<<20 {
+		t.Fatalf("expected test payload > 4 MiB, got %d bytes", len(listBody))
+	}
+	latestBody := `{"tag_name":"1.2.100","draft":false,"prerelease":false}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/latest" {
+			_, _ = w.Write([]byte(latestBody))
+			return
+		}
+		_, _ = w.Write([]byte(listBody))
+	}))
+	t.Cleanup(srv.Close)
+
+	latestStableReleaseURL = srv.URL + "/latest"
+	latestReleaseURL = srv.URL + "/list"
+	latestReleaseClient = srv.Client()
+
+	cat := GetReleaseCatalog(t.Context(), map[string]string{"legacy": "1.2.100"})
+	if cat.Source != "github" {
+		t.Fatalf("expected source=github for >4 MiB payload, got %+v", cat)
+	}
+	if cat.LatestSnapshotVersion != "Snapshot-2612260428" {
+		t.Fatalf("expected LatestSnapshotVersion=Snapshot-2612260428, got %+v", cat)
+	}
+	if cat.LatestVersion != "" || cat.FallbackVersion != "" {
+		t.Fatalf("expected legacy 1.2.100 filtered from LatestVersion and FallbackVersion, got %+v", cat)
+	}
+
+	// Simulate hitting the byte cap mid-array after item #0: streaming decoder must preserve item #0.
+	resetCache()
+	latestReleaseMaxBytes = 600 * 1024
+	cat = GetReleaseCatalog(t.Context(), nil)
+	if cat.Source != "github" || cat.LatestSnapshotVersion != "Snapshot-2612260428" {
+		t.Fatalf("expected streaming decoder to preserve item #0 under cap truncation, got %+v", cat)
+	}
+}
+
 func TestEvaluateNodeReadinessMatrix(t *testing.T) {
 	baseNode := NodeInfo{
 		UUID:           "n1",

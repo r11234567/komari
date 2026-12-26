@@ -32,15 +32,15 @@ const (
 	IntentTTL               = 24 * time.Hour
 	latestCacheTTL          = 10 * time.Minute
 	latestErrorCacheTTL     = 1 * time.Minute
-	latestReleaseMaxBytes   = 2 << 20
 	latestStableReleaseEP   = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
-	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=30"
+	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=10"
 )
 
 var (
-	latestStableReleaseURL = latestStableReleaseEP
-	latestReleaseURL       = latestReleaseEP
-	latestReleaseClient    = http.DefaultClient
+	latestReleaseMaxBytes  int64 = 16 << 20
+	latestStableReleaseURL       = latestStableReleaseEP
+	latestReleaseURL             = latestReleaseEP
+	latestReleaseClient          = http.DefaultClient
 )
 
 // SignedUpgradeIntent matches komari-agent's hostcmd.PanelUpgradeIntent JSON contract.
@@ -379,14 +379,14 @@ func compareSemverTuple(a, b [3]int) int {
 }
 
 func selectFallbackAgentVersion(reportedVersions map[string]string) string {
-	if envVer := strings.TrimSpace(os.Getenv("KOMARI_AGENT_DEFAULT_VERSION")); envVer != "" && ValidateReleaseTag(envVer) == nil {
+	if envVer := strings.TrimSpace(os.Getenv("KOMARI_AGENT_DEFAULT_VERSION")); envVer != "" && ValidateReleaseTag(envVer) == nil && !isLegacySemver(envVer) {
 		return envVer
 	}
 	var best string
 	var bestTuple [3]int
 	for _, ver := range reportedVersions {
 		ver = strings.TrimSpace(ver)
-		if ver == "" || ValidateReleaseTag(ver) != nil {
+		if ver == "" || ValidateReleaseTag(ver) != nil || isLegacySemver(ver) {
 			continue
 		}
 		tuple, ok := parseThreePartSemver(ver)
@@ -447,7 +447,7 @@ func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapsh
 		if item.Prerelease {
 			continue
 		}
-		if _, err := parseSemver(tag); err != nil {
+		if _, err := parseSemver(tag); err != nil || isLegacySemver(tag) {
 			continue
 		}
 		if latestStable == "" {
@@ -464,24 +464,31 @@ func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapsh
 func fetchStableRelease(ctx context.Context, endpoint string) (tag string, ok bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to build stable release request (%s): %v", endpoint, err)
 		return "", false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
 	resp, err := latestReleaseClient.Do(req)
 	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to fetch stable release (%s): %v", endpoint, err)
 		return "", false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", false
+	}
 	if resp.StatusCode != http.StatusOK {
+		logger.Warnf("agent-upgrade", "stable release endpoint (%s) returned HTTP %d", endpoint, resp.StatusCode)
 		return "", false
 	}
 	var item githubReleaseItem
 	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&item); err != nil {
+		logger.Warnf("agent-upgrade", "failed to decode stable release (%s): %v", endpoint, err)
 		return "", false
 	}
 	if item.Draft || item.Prerelease {
-		return "", false
+		return "", true
 	}
 	candidate := strings.TrimSpace(item.TagName)
 	if candidate == "" || ValidateReleaseTag(candidate) != nil {
@@ -490,26 +497,50 @@ func fetchStableRelease(ctx context.Context, endpoint string) (tag string, ok bo
 	if _, err := parseSemver(candidate); err != nil {
 		return "", false
 	}
+	if isLegacySemver(candidate) {
+		return "", true
+	}
 	return candidate, true
 }
 
 func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot string, ok bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to build release list request (%s): %v", endpoint, err)
 		return "", "", false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
 	resp, err := latestReleaseClient.Do(req)
 	if err != nil {
+		logger.Warnf("agent-upgrade", "failed to fetch release list (%s): %v", endpoint, err)
 		return "", "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		logger.Warnf("agent-upgrade", "release list endpoint (%s) returned HTTP %d", endpoint, resp.StatusCode)
+		return "", "", false
+	}
+	// Stream-decode one release object at a time so huge asset arrays are
+	// discarded immediately instead of blowing memory or discarding item #0 on EOF.
+	dec := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		logger.Warnf("agent-upgrade", "release list (%s) did not start with JSON array: %v", endpoint, err)
 		return "", "", false
 	}
 	var items []githubReleaseItem
-	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&items); err != nil {
+	truncated := false
+	for dec.More() {
+		var item githubReleaseItem
+		if err := dec.Decode(&item); err != nil {
+			truncated = true
+			logger.Warnf("agent-upgrade", "release list (%s) truncated after %d item(s): %v", endpoint, len(items), err)
+			break
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 && truncated {
 		return "", "", false
 	}
 	s, snap := selectLatestReleases(items)
@@ -560,10 +591,10 @@ func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, ch
 
 	latestCache.mu.Lock()
 	if (stableOK || listOK) && (nextStable != "" || nextSnap != "") {
-		if nextStable != "" {
+		if stableOK || nextStable != "" {
 			latestCache.tag = nextStable
 		}
-		if nextSnap != "" {
+		if listOK || nextSnap != "" {
 			latestCache.snapshotTag = nextSnap
 		}
 		latestCache.lastSuccess = true
