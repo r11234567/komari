@@ -332,7 +332,12 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 	sessionID := session.ID
 	session.mu.Unlock()
 
-	if c.Request.ContentLength >= 0 && c.Request.ContentLength != expectedSize {
+	if c.Request.ContentLength < 0 {
+		logger.Warnf("file-transfer", "upload chunk missing content length client=%s upload_id=%s chunk=%d want=%d", clientUUID, uploadID, index, expectedSize)
+		api.RespondError(c, http.StatusLengthRequired, fmt.Sprintf("chunk %d requires Content-Length %d", index, expectedSize))
+		return
+	}
+	if c.Request.ContentLength != expectedSize {
 		logger.Warnf("file-transfer", "upload chunk content length mismatch client=%s upload_id=%s chunk=%d got=%d want=%d", clientUUID, uploadID, index, c.Request.ContentLength, expectedSize)
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("chunk %d has size %d, want %d", index, c.Request.ContentLength, expectedSize))
 		return
@@ -345,8 +350,9 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		return
 	}
 
-	// Only extend and persist the session TTL once request bounds are validated
-	// and the relay slot is allocated.
+	// Track active chunks in memory without extending disk TTL until the chunk
+	// completes successfully; SweepExpiredUploads skips sessions present in
+	// uploadSessions.
 	session.mu.Lock()
 	if session.closed || session.inFlight {
 		session.mu.Unlock()
@@ -354,18 +360,8 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		respondTransferError(c, ErrUnknownToken)
 		return
 	}
-	session.ExpiresAt = time.Now().Add(streamCallTimeout)
-	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
-	err = saveUploadSession(session)
-	if err == nil {
-		session.activeChunks++
-	}
+	session.activeChunks++
 	session.mu.Unlock()
-	if err != nil {
-		transfer.close(err)
-		respondTransferError(c, err)
-		return
-	}
 	defer func() {
 		session.mu.Lock()
 		if session.activeChunks > 0 {
@@ -456,6 +452,8 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 	}
 
 	session.mu.Lock()
+	session.ExpiresAt = time.Now().Add(uploadSessionTTL)
+	session.SystemUser = workspace.FromContext(c.Request.Context()).Binding.SystemUser
 	session.NextOffset = max(session.NextOffset, offset+expectedSize)
 	nextOffset := session.NextOffset
 	err = saveUploadSession(session)
@@ -1213,6 +1211,12 @@ func SweepExpiredUploads(ctx context.Context, now time.Time, cursor string) stri
 		name, prefixed := strings.CutPrefix(entry.Name(), ".komari-upload-")
 		id, suffixed := strings.CutSuffix(name, ".json")
 		if !prefixed || !suffixed || !entry.Type().IsRegular() {
+			continue
+		}
+		uploadMu.Lock()
+		_, activeInMem := uploadSessions[id]
+		uploadMu.Unlock()
+		if activeInMem {
 			continue
 		}
 		session, err := loadUploadSession(id)

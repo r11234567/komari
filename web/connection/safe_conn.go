@@ -277,6 +277,10 @@ func (sc *SafeConn) SetReadLimit(limit int64) {
 	sc.conn.SetReadLimit(limit)
 }
 
+func (sc *SafeConn) SetPingHandler(handler func(string) error) {
+	sc.conn.SetPingHandler(handler)
+}
+
 func (sc *SafeConn) SetPongHandler(handler func(string) error) {
 	sc.conn.SetPongHandler(handler)
 }
