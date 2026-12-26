@@ -142,13 +142,24 @@ func resetShutdownContext() {
 
 // Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
 func Shutdown() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ShutdownContext(ctx)
+}
+
+// ShutdownContext flushes pending digest batches within ctx, cancels in-flight
+// deliveries, and retires loaded message sender providers.
+func ShutdownContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	flushErr := flushDigestBatchesContext(ctx)
 	shutdownMu.Lock()
 	cancel := shutdownCancel
 	shutdownMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	flushDigestBatches()
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 	mu.Lock()
@@ -161,6 +172,9 @@ func Shutdown() error {
 	}
 	mu.Unlock()
 	var errs []error
+	if flushErr != nil {
+		errs = append(errs, flushErr)
+	}
 	for _, holder := range retired {
 		if err := holder.retire(); err != nil {
 			errs = append(errs, err)
@@ -294,6 +308,10 @@ func SendEvent(event models.EventMessage) error {
 }
 
 func deliverEvent(event models.EventMessage) error {
+	return deliverEventContext(activeShutdownContext(), event)
+}
+
+func deliverEventContext(ctx context.Context, event models.EventMessage) error {
 	if event.Time.IsZero() {
 		event.Time = time.Now().UTC()
 	} else {
@@ -317,14 +335,25 @@ func deliverEvent(event models.EventMessage) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	return deliverPrepared(event, channels, template)
+	return deliverPreparedContext(ctx, event, channels, template)
 }
 
 func deliverPrepared(event models.EventMessage, channels []string, template string) error {
+	return deliverPreparedContext(activeShutdownContext(), event, channels, template)
+}
+
+func deliverPreparedContext(ctx context.Context, event models.EventMessage, channels []string, template string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var failures []error
 	sent := 0
 	for _, name := range channels {
-		if err := deliverTo(name, event, template); err != nil {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
+		if err := deliverToContext(ctx, name, event, template); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", name, err))
 			writeSendAudit("", "", "error", "audit.event_fail", map[string]string{
 				"event": event.Event,
@@ -486,8 +515,18 @@ func SyncProviders() error {
 }
 
 func deliverTo(name string, event models.EventMessage, template string) error {
+	return deliverToContext(activeShutdownContext(), name, event, template)
+}
+
+func deliverToContext(ctx context.Context, name string, event models.EventMessage, template string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if NotificationChannelRegistered(name) {
-		return CallNotificationChannel(activeShutdownContext(), name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
+		return CallNotificationChannel(ctx, name, Notification{Event: event, Title: event.Event, Message: parseTemplate(template, event)})
 	}
 
 	holder := acquireProvider(name)
@@ -506,7 +545,6 @@ func deliverTo(name string, event models.EventMessage, template string) error {
 	}
 	defer holder.release()
 	provider := holder.sender
-	ctx := activeShutdownContext()
 	retryBackoffs := [...]time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
 	var err error
 	if eventCtxSender, ok := provider.(factory.IContextEventMessageSender); ok {

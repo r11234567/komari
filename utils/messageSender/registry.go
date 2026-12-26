@@ -40,6 +40,7 @@ type NotificationChannelInfo struct {
 type notificationChannelEntry struct {
 	configuration models.Configuration
 	channel       NotificationChannel
+	wg            sync.WaitGroup
 }
 
 var notificationChannels = struct {
@@ -103,11 +104,12 @@ func UnregisterNotificationChannel(id string) error {
 	if !exists {
 		return nil
 	}
+	found.wg.Wait()
 	return found.channel.Unload()
 }
 
 // CallNotificationChannel invokes one registered channel with the latest
-// saved, defaulted, and resolved configuration.
+// saved, defaulted, and resolved configuration without holding the registry lock.
 func CallNotificationChannel(ctx context.Context, id string, notification Notification) error {
 	id = strings.TrimSpace(id)
 	notificationChannels.RLock()
@@ -116,9 +118,11 @@ func CallNotificationChannel(ctx context.Context, id string, notification Notifi
 		notificationChannels.RUnlock()
 		return fmt.Errorf("notification channel %q is not registered", id)
 	}
+	found.wg.Add(1)
 	configuration := found.configuration
 	notificationChannel := found.channel
-	defer notificationChannels.RUnlock()
+	notificationChannels.RUnlock()
+	defer found.wg.Done()
 
 	values, err := resolveNotificationChannelConfiguration(id, configuration)
 	if err != nil {

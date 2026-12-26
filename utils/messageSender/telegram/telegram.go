@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -47,13 +48,12 @@ func (t *TelegramSender) SendTextMessageContext(ctx context.Context, message, ti
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fullMessage := message
-	if title != "" {
-		fullMessage = fmt.Sprintf("<b>%s</b>\n%s", title, message)
-	}
-
-	if fullMessage == "" {
+	if title == "" && message == "" {
 		return errors.New("message is empty")
+	}
+	fullMessage := html.EscapeString(message)
+	if title != "" {
+		fullMessage = fmt.Sprintf("<b>%s</b>\n%s", html.EscapeString(title), html.EscapeString(message))
 	}
 
 	endpoint := t.Addition.Endpoint + t.Addition.BotToken + "/sendMessage"

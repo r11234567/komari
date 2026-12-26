@@ -67,3 +67,48 @@ func TestWebhookUsesOutboundPolicyAndBoundsErrorResponse(t *testing.T) {
 		t.Fatalf("protected request reused a private connection: %v, %d requests", err, hits.Load())
 	}
 }
+
+func TestCreateGETRequestQueryEscapesTemplateValues(t *testing.T) {
+	sender := &WebhookSender{}
+	req, err := sender.createGETRequest(Addition{
+		URL: "https://example.com/hook?title={{title}}&msg={{message}}",
+	}, "a&b=1#frag%20c d", "t&1#2")
+	if err != nil {
+		t.Fatalf("createGETRequest: %v", err)
+	}
+	q := req.URL.Query()
+	if got := q.Get("title"); got != "t&1#2" {
+		t.Fatalf("title query param = %q, want %q", got, "t&1#2")
+	}
+	if got := q.Get("msg"); got != "a&b=1#frag%20c d" {
+		t.Fatalf("msg query param = %q, want %q", got, "a&b=1#frag%20c d")
+	}
+	if req.URL.Fragment != "" {
+		t.Fatalf("unexpected fragment leak: %q", req.URL.Fragment)
+	}
+}
+
+func TestSendRejectsMalformedHeadersJSON(t *testing.T) {
+	called := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	sender := &WebhookSender{}
+	err := sender.Send(context.Background(), messageSender.Notification{
+		Title:   "test",
+		Message: "hello",
+	}, map[string]any{
+		"url":     server.URL,
+		"method":  "GET",
+		"headers": "{not-valid-json",
+	})
+	if err == nil || !strings.Contains(err.Error(), "headers") {
+		t.Fatalf("expected invalid headers JSON error, got %v", err)
+	}
+	if called {
+		t.Fatal("webhook request must not be sent when headers JSON is invalid")
+	}
+}

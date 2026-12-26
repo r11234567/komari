@@ -31,46 +31,21 @@ func CheckExpire() {
 		return
 	}
 
+	// 先执行在线节点自动续费，再重新读取节点列表，避免已续费节点误发过期告警。
+	for _, client := range clients_all {
+		renewal.CheckAndAutoRenewal(client)
+	}
+	clients_all, err = clients.GetAllClientBasicInfo()
+	if err != nil {
+		return
+	}
+
 	checkTime := time.Now().UTC()
 
 	// 过期提醒检查（仅当启用过期通知时）
 	if cfg[config.ExpireNotificationEnabledKey].(bool) {
 		notificationLeadDays := int(cfg[config.ExpireNotificationLeadDaysKey].(float64)) // Json unmarshal 会将数字解析为 float64
-
-		type clientToExpireInfo struct {
-			Name     string
-			DaysLeft int
-		}
-
-		var clientLeadToExpire []clientToExpireInfo
-
-		for _, client := range clients_all {
-			if !expiry.IsFinite(client.ExpiredAt) {
-				continue
-			}
-			clientExpireTime := client.ExpiredAt.UTC()
-
-			if clientExpireTime.Before(checkTime) {
-				continue
-			}
-
-			notificationThreshold := checkTime.Add(time.Duration(notificationLeadDays) * 24 * time.Hour)
-
-			if clientExpireTime.Before(notificationThreshold) || clientExpireTime.Equal(notificationThreshold) {
-				daysLeft := expiry.RemainingDaysCeil(clientExpireTime, checkTime)
-
-				clientLeadToExpire = append(clientLeadToExpire, clientToExpireInfo{
-					Name:     client.Name,
-					DaysLeft: daysLeft,
-				})
-			}
-		}
-
-		if len(clientLeadToExpire) > 0 {
-			message := ""
-			for _, clientInfo := range clientLeadToExpire {
-				message += fmt.Sprintf("• %s (%dd)\n", clientInfo.Name, clientInfo.DaysLeft)
-			}
+		if message := formatExpireNotificationMessage(clients_all, checkTime, notificationLeadDays); message != "" {
 			messageSender.SendEvent(models.EventMessage{
 				Kind:    messageSender.KindExpire,
 				Event:   messageevent.Expire,
@@ -80,8 +55,24 @@ func CheckExpire() {
 			})
 		}
 	}
+}
 
-	for _, client := range clients_all {
-		renewal.CheckAndAutoRenewal(client)
+func formatExpireNotificationMessage(clientsAll []models.Client, checkTime time.Time, notificationLeadDays int) string {
+	notificationThreshold := checkTime.Add(time.Duration(notificationLeadDays) * 24 * time.Hour)
+	var message string
+	for _, client := range clientsAll {
+		if !expiry.IsFinite(client.ExpiredAt) {
+			continue
+		}
+		clientExpireTime := client.ExpiredAt.UTC()
+		if clientExpireTime.Before(checkTime) {
+			message += fmt.Sprintf("• %s (expired)\n", client.Name)
+			continue
+		}
+		if clientExpireTime.Before(notificationThreshold) || clientExpireTime.Equal(notificationThreshold) {
+			daysLeft := expiry.RemainingDaysCeil(clientExpireTime, checkTime)
+			message += fmt.Sprintf("• %s (%dd)\n", client.Name, daysLeft)
+		}
 	}
+	return message
 }

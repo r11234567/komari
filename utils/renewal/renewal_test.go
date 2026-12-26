@@ -80,3 +80,24 @@ func TestNextExpiryRebasesWhenOverdueMoreThan30Days(t *testing.T) {
 		t.Fatalf("30-day rebase = %q", expiry.FormatLocalDateTime(next, "Asia/Shanghai"))
 	}
 }
+
+func TestBuildRenewalEventCarriesNewExpiredAt(t *testing.T) {
+	oldExpiry := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	newExpiry := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := models.Client{
+		UUID:           "node-1",
+		Name:           "tokyo-1",
+		ExpiryTimezone: "Asia/Shanghai",
+		ExpiredAt:      &oldExpiry,
+	}
+	event, _ := buildRenewalEvent(client, newExpiry)
+	if len(event.Clients) != 1 || event.Clients[0].ExpiredAt == nil {
+		t.Fatalf("expected renewed client with ExpiredAt, got %+v", event.Clients)
+	}
+	if !event.Clients[0].ExpiredAt.Equal(newExpiry) {
+		t.Fatalf("event ExpiredAt = %v, want %v", event.Clients[0].ExpiredAt, newExpiry)
+	}
+	if !client.ExpiredAt.Equal(oldExpiry) {
+		t.Fatalf("original client mutated: got %v, want %v", client.ExpiredAt, oldExpiry)
+	}
+}

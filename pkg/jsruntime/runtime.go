@@ -492,24 +492,42 @@ func (r *Runtime) HasFunction(name string) bool {
 // Call invokes a named JavaScript function and accepts either a truthy
 // synchronous result or a Promise resolving to a truthy value.
 func (r *Runtime) Call(name string, args ...any) error {
-	return r.call(name, true, args...)
+	return r.callContext(context.Background(), name, true, args...)
+}
+
+// CallContext invokes a named JavaScript function and stops waiting if ctx is
+// cancelled or expires before r.timeout.
+func (r *Runtime) CallContext(ctx context.Context, name string, args ...any) error {
+	return r.callContext(ctx, name, true, args...)
 }
 
 // CallVoid invokes a named JavaScript function and reports errors without
 // requiring a truthy result. It is used for side-effect entry points such as
 // plugin load()/unload() hooks.
 func (r *Runtime) CallVoid(name string, args ...any) error {
-	return r.call(name, false, args...)
+	return r.callContext(context.Background(), name, false, args...)
 }
 
-func (r *Runtime) call(name string, requireTruthy bool, args ...any) error {
+func (r *Runtime) callContext(ctx context.Context, name string, requireTruthy bool, args ...any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.closed {
 		return errors.New("JavaScript runtime is closed")
 	}
 
 	deadline := time.Now().Add(r.timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 	result := make(chan error, 1)
 	var completed atomic.Bool
 	finish := func(err error) {
@@ -519,8 +537,12 @@ func (r *Runtime) call(name string, requireTruthy bool, args ...any) error {
 	}
 
 	if !r.loop.RunOnLoop(func(vm *moe.Runtime) {
-		if time.Now().After(deadline) {
-			finish(bridge.ErrExecutionTimeout)
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				finish(err)
+			} else {
+				finish(bridge.ErrExecutionTimeout)
+			}
 			return
 		}
 		err := bridge.RunWithDeadline(vm, deadline, func() (err error) {
@@ -551,6 +573,9 @@ func (r *Runtime) call(name string, requireTruthy bool, args ...any) error {
 	select {
 	case err := <-result:
 		return err
+	case <-ctx.Done():
+		finish(ctx.Err())
+		return ctx.Err()
 	case <-timer.C:
 		finish(bridge.ErrExecutionTimeout)
 		return fmt.Errorf("JavaScript execution timeout after %s", r.timeout)

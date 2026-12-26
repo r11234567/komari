@@ -167,8 +167,13 @@ func TestRelayWorkerUpgradeKeepaliveAndControlFrames(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("worker WebSocket did not close after handshake")
 		}
+		select {
+		case err := <-relayErr:
+			require.NoError(t, err, "clean close handshake must not return EOF error")
+		case <-time.After(2 * time.Second):
+			t.Fatal("relayWorkerUpgrade did not exit cleanly after close handshake")
+		}
 		cancel()
-		<-relayErr
 	})
 
 	t.Run("silent client times out on worker pong wait", func(t *testing.T) {
@@ -241,4 +246,20 @@ func TestRelayWorkerUpgradeKeepaliveAndControlFrames(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestWriteWorkerWSWithTimeoutFailsFastOnStalledPeer(t *testing.T) {
+	hostConn, _ := unixSocketPair(t)
+	// Fill the Unix socket send buffer with a stalled reader so write blocks and hits timeout.
+	payload := make([]byte, 256<<10)
+	start := time.Now()
+	var writeErr error
+	for range 64 {
+		if err := writeWorkerWSWithTimeout(hostConn, websocket.BinaryMessage, payload, 80*time.Millisecond); err != nil {
+			writeErr = err
+			break
+		}
+	}
+	require.Error(t, writeErr, "expected write timeout on stalled Unix socket peer")
+	require.Less(t, time.Since(start), 2*time.Second)
 }

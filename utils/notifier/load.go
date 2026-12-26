@@ -18,12 +18,14 @@ import (
 
 // LoadNotificationService 管理定时器和任务
 type LoadNotificationService struct {
-	mu    sync.Mutex
-	tasks map[int][]models.LoadNotification
+	mu           sync.Mutex
+	tasks        map[int][]models.LoadNotification
+	lastNotified map[uint]time.Time
 }
 
 var LoadNotificationManager = &LoadNotificationService{
-	tasks: make(map[int][]models.LoadNotification),
+	tasks:        make(map[int][]models.LoadNotification),
+	lastNotified: make(map[uint]time.Time),
 }
 
 // Reload 重载时间表
@@ -33,6 +35,20 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 
 	corn.RemovePrefix("load-notification:")
 	m.tasks = make(map[int][]models.LoadNotification)
+	nextLast := make(map[uint]time.Time, len(loadNotifications))
+	for _, task := range loadNotifications {
+		var seeded time.Time
+		if task.LastNotified != nil && !task.LastNotified.IsZero() {
+			seeded = task.LastNotified.UTC()
+		}
+		if prev, ok := m.lastNotified[task.Id]; ok && prev.After(seeded) {
+			seeded = prev
+		}
+		if !seeded.IsZero() {
+			nextLast[task.Id] = seeded
+		}
+	}
+	m.lastNotified = nextLast
 
 	// 按Interval分组任务
 	taskGroups := make(map[int][]models.LoadNotification)
@@ -57,14 +73,46 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 	return nil
 }
 
+func (m *LoadNotificationService) shouldSkip(task models.LoadNotification, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := m.lastNotified[task.Id]
+	if last.IsZero() && task.LastNotified != nil && !task.LastNotified.IsZero() {
+		last = task.LastNotified.UTC()
+	}
+	if last.IsZero() {
+		return false
+	}
+	cooldownPeriod := time.Duration(task.Interval) * time.Minute
+	return now.Sub(last) < cooldownPeriod
+}
+
+func (m *LoadNotificationService) tryMarkNotified(task models.LoadNotification, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastNotified == nil {
+		m.lastNotified = make(map[uint]time.Time)
+	}
+	last := m.lastNotified[task.Id]
+	if last.IsZero() && task.LastNotified != nil && !task.LastNotified.IsZero() {
+		last = task.LastNotified.UTC()
+	}
+	cooldownPeriod := time.Duration(task.Interval) * time.Minute
+	if !last.IsZero() && now.Sub(last) < cooldownPeriod {
+		return false
+	}
+	m.lastNotified[task.Id] = now.UTC()
+	return true
+}
+
 // executeLoadNotificationTask 执行单个LoadNotificationTask
 func executeLoadNotificationTask(task models.LoadNotification) {
+	now := time.Now().UTC()
 	// 检查是否在冷却期内
-	if shouldSkipNotification(task) {
+	if LoadNotificationManager.shouldSkip(task, now) {
 		return
 	}
 
-	now := time.Now().UTC()
 	windowStart := now.Add(-time.Duration(task.Interval) * time.Minute)
 	overloadClients := make([]string, 0)
 	for _, clientUUID := range task.Clients {
@@ -88,6 +136,12 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 			overloadClients = append(overloadClients, clientUUID)
 		}
 
+	}
+	if len(overloadClients) == 0 {
+		return
+	}
+	if !LoadNotificationManager.tryMarkNotified(task, now) {
+		return
 	}
 	sendLoadNotification(overloadClients, task)
 	updateLastNotified(task.Id, now)

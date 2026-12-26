@@ -153,6 +153,28 @@ func (w *Worker) heartbeat(ctx context.Context) error {
 	return e
 }
 
+func nextBusyBackoff(current time.Duration) time.Duration {
+	if current <= 0 {
+		return 250 * time.Millisecond
+	}
+	next := current * 2
+	if next > 10*time.Second {
+		return 10 * time.Second
+	}
+	return next
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (w *Worker) Run(ctx context.Context) error {
 	if _, e := w.proof(); e != nil {
 		return e
@@ -166,8 +188,20 @@ func (w *Worker) Run(ctx context.Context) error {
 		runtime.GOMAXPROCS(1)
 		debug.SetMemoryLimit(90 << 20)
 	}
-	if e = w.Queue.Recover(ctx); e != nil {
-		return e
+	var busyBackoff time.Duration
+	for {
+		if e = w.Queue.Recover(ctx); e != nil {
+			if transientDatabaseBusy(e) {
+				busyBackoff = nextBusyBackoff(busyBackoff)
+				if waitErr := sleepWithContext(ctx, busyBackoff); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			return e
+		}
+		busyBackoff = 0
+		break
 	}
 	lastPrune := time.Time{}
 	for {
@@ -175,30 +209,58 @@ func (w *Worker) Run(ctx context.Context) error {
 			return e
 		}
 		if e = w.heartbeat(ctx); e != nil {
+			if transientDatabaseBusy(e) {
+				busyBackoff = nextBusyBackoff(busyBackoff)
+				if waitErr := sleepWithContext(ctx, busyBackoff); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
 			return e
 		}
 		if time.Since(lastPrune) > time.Hour {
 			if e = w.Queue.Prune(ctx, time.Now()); e != nil {
+				if transientDatabaseBusy(e) {
+					busyBackoff = nextBusyBackoff(busyBackoff)
+					if waitErr := sleepWithContext(ctx, busyBackoff); waitErr != nil {
+						return waitErr
+					}
+					continue
+				}
 				return e
 			}
 			lastPrune = time.Now()
 		}
 		job, err := w.Queue.Next(ctx, w.lastOwner)
 		if err != nil {
+			if transientDatabaseBusy(err) {
+				busyBackoff = nextBusyBackoff(busyBackoff)
+				if waitErr := sleepWithContext(ctx, busyBackoff); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
 			return err
 		}
 		if job == nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
+			busyBackoff = 0
+			if err := sleepWithContext(ctx, time.Second); err != nil {
+				return err
 			}
 			continue
 		}
 		w.lastOwner = job.Owner
 		if err = w.Step(ctx, job); err != nil {
+			if transientDatabaseBusy(err) {
+				busyBackoff = nextBusyBackoff(busyBackoff)
+				if waitErr := sleepWithContext(ctx, busyBackoff); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
 			return err
 		}
+		busyBackoff = 0
 	}
 }
 

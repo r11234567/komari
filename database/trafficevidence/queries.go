@@ -59,6 +59,9 @@ type NodeSnapshot struct {
 }
 
 func (s *Store) HourWindow(ctx context.Context, agent string, now time.Time, buckets int) ([]CurrentHour, error) {
+	if buckets < 1 {
+		return nil, errors.New("trafficevidence: buckets must be >= 1")
+	}
 	from := now.Truncate(time.Hour).Add(-time.Duration(buckets-1) * time.Hour)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT summary,received_at FROM evidence WHERE agent_id=? AND kind='hour' AND expires_at>? AND revision>? ORDER BY captured_at DESC, revision DESC, record_id

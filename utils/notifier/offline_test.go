@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -51,5 +52,40 @@ func TestReconnectDuringGraceCancelsPreviousOfflineEvent(t *testing.T) {
 	}
 	if !beginOfflineGrace(state, 201, time.Now().UTC()) {
 		t.Fatal("current connection event was rejected after reconnect")
+	}
+}
+
+func TestShutdownOfflineNotifierCancelsPendingGrace(t *testing.T) {
+	InitOfflineNotifier()
+	t.Cleanup(InitOfflineNotifier)
+
+	ctx, ok := acquireOfflineWork()
+	if !ok {
+		t.Fatal("expected acquireOfflineWork to succeed after InitOfflineNotifier")
+	}
+	exited := make(chan struct{})
+	go func() {
+		defer offlineWg.Done()
+		defer close(exited)
+		timer := time.NewTimer(10 * time.Second)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := ShutdownOfflineNotifier(shutdownCtx); err != nil {
+		t.Fatalf("ShutdownOfflineNotifier: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("ShutdownOfflineNotifier waited for full grace timer")
+	}
+	<-exited
+	if _, ok := acquireOfflineWork(); ok {
+		t.Fatal("acquireOfflineWork must reject new work after shutdown")
 	}
 }

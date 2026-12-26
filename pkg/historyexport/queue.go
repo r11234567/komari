@@ -309,8 +309,8 @@ func (q *Queue) Get(ctx context.Context, owner, id string) (*Job, error) {
 		return nil, err
 	}
 	j, e := decodeJob(b)
-	if e != nil {
-		logger.Warnf("historyexport", "corrupt job record id=%s during get: %v", id, e)
+	if e != nil || !ValidID(j.ID) || j.ID != id {
+		logger.Warnf("historyexport", "corrupt or mismatched job record id=%s during get: %v", id, e)
 		return nil, ErrNotFound
 	}
 	q.decorate(j, control)
@@ -355,21 +355,22 @@ func (q *Queue) List(ctx context.Context, owner string) ([]*Job, error) {
 	if err := q.checkGeneration(); err != nil {
 		return nil, err
 	}
-	rows, err := q.db.QueryContext(ctx, "SELECT body,control FROM jobs WHERE owner=? ORDER BY CASE WHEN status IN ('queued','running','paused','publishing','recovering','retry_wait') THEN 0 ELSE 1 END,created DESC LIMIT 64", owner)
+	rows, err := q.db.QueryContext(ctx, "SELECT id,body,control FROM jobs WHERE owner=? ORDER BY CASE WHEN status IN ('queued','running','paused','publishing','recovering','retry_wait') THEN 0 ELSE 1 END,created DESC LIMIT 64", owner)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]*Job, 0)
 	for rows.Next() {
+		var rowID string
 		var b []byte
 		var control string
-		if err = rows.Scan(&b, &control); err != nil {
+		if err = rows.Scan(&rowID, &b, &control); err != nil {
 			return nil, err
 		}
 		j, e := decodeJob(b)
-		if e != nil {
-			logger.Warnf("historyexport", "skipping corrupt job record during list: %v", e)
+		if e != nil || !ValidID(j.ID) || j.ID != rowID {
+			logger.Warnf("historyexport", "skipping corrupt or mismatched job record id=%s during list: %v", rowID, e)
 			continue
 		}
 		q.decorate(j, control)
@@ -398,8 +399,8 @@ func (q *Queue) Control(ctx context.Context, owner, id, action string) error {
 		return err
 	}
 	j, err := decodeJob(b)
-	if err != nil {
-		logger.Warnf("historyexport", "isolating corrupt job record id=%s during control: %v", id, err)
+	if err != nil || !ValidID(j.ID) || j.ID != id {
+		logger.Warnf("historyexport", "isolating corrupt or mismatched job record id=%s during control: %v", id, err)
 		if isoErr := isolateCorruptRowExec(ctx, tx, id, owner, "corrupt job record isolated during control"); isoErr != nil {
 			return isoErr
 		}
