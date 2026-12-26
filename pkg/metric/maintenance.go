@@ -202,44 +202,46 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 
 	switch s.cfg.Driver {
 	case DriverSQLite:
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return fmt.Errorf("metric: acquire sqlite connection: %w", err)
-		}
-		defer conn.Close()
+		err := func() error {
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				return fmt.Errorf("metric: acquire sqlite connection: %w", err)
+			}
+			defer conn.Close()
 
-		if err := sqliteCheckpointConn(ctx, conn); err != nil {
-			if errors.Is(err, ErrSQLiteReclaimDeferred) && s.readDB != nil {
-				_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+			if err := sqliteCheckpointConn(ctx, conn); err != nil {
+				return err
 			}
-			return err
-		}
-		if err := vacuumSQLiteConn(ctx, conn); err != nil {
-			if errors.Is(err, ErrSQLiteReclaimDeferred) && s.readDB != nil {
-				_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+			if err := vacuumSQLiteConn(ctx, conn); err != nil {
+				return err
 			}
+			// VACUUM and optimize can populate the WAL. Checkpoint around optimize so
+			// the reported physical size reflects the completed reclamation.
+			if err := sqliteCheckpointConn(ctx, conn); err != nil && !errors.Is(err, ErrSQLiteReclaimDeferred) {
+				return err
+			}
+			if err := optimizeSQLiteConn(ctx, conn); err != nil {
+				return err
+			}
+			err = sqliteCheckpointConn(ctx, conn)
+			if errors.Is(err, ErrSQLiteReclaimDeferred) {
+				err = nil
+			}
+			_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
 			return err
-		}
-		// VACUUM and optimize can populate the WAL. Checkpoint around optimize so
-		// the reported physical size reflects the completed reclamation.
-		if err := sqliteCheckpointConn(ctx, conn); err != nil && !errors.Is(err, ErrSQLiteReclaimDeferred) {
-			return err
-		}
-		if err := optimizeSQLiteConn(ctx, conn); err != nil {
-			return err
-		}
-		err = sqliteCheckpointConn(ctx, conn)
-		if errors.Is(err, ErrSQLiteReclaimDeferred) {
-			err = nil
-		}
-		_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
+		}()
 		if s.readDB != nil {
 			_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
 		}
-		if t := s.Telemetry(); t != nil {
-			_, _, _ = t.PruneOrphanArchives(ctx, time.Now().UTC(), time.Hour)
+		if err != nil {
+			return err
 		}
-		return err
+		if t := s.Telemetry(); t != nil {
+			pruneCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _, _ = t.PruneOrphanArchives(pruneCtx, time.Now().UTC(), time.Hour)
+			cancel()
+		}
+		return nil
 	case DriverMySQL:
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
 		if err != nil {

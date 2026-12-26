@@ -12,6 +12,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/notifier"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
+	client_api "github.com/komari-monitor/komari/web/api/client"
 	remote_api "github.com/komari-monitor/komari/web/api/remote"
 	terminal_api "github.com/komari-monitor/komari/web/api/terminal"
 	deploymentapp "github.com/komari-monitor/komari/web/deployment"
@@ -150,6 +151,7 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	remote_api.CloseClientSessions(params.UUID)
 	terminal_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
+	client_api.ForgetAgentPresence(params.UUID)
 	notifier.ForgetClient(params.UUID)
 	if err := clients.DeleteClient(params.UUID); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client: "+err.Error(), nil)
@@ -157,6 +159,7 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	remote_api.CloseClientSessions(params.UUID)
 	terminal_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
+	client_api.ForgetAgentPresence(params.UUID)
 	if err := d_notification.ReloadLoadNotificationSchedule(); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Client deleted but failed to reload load notification schedule: "+err.Error(), nil)
 	}
