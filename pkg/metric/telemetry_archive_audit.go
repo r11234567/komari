@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/komari-monitor/komari/internal/datadir"
 )
 
 const archiveAuditSampleLimit = 12
@@ -32,16 +34,17 @@ type ArchiveAuditStatus struct {
 
 type archiveAuditRun struct {
 	sync.Mutex
-	published atomic.Pointer[ArchiveAuditStatus]
-	running   bool
-	previous  ArchiveAuditStatus
-	current   ArchiveAuditStatus
-	after     string
-	segment   *telemetrySegment
-	index     *telemetryArchiveIndex
-	frame     int
-	disk      bool
-	dirs      []archiveAuditDirectory
+	published   atomic.Pointer[ArchiveAuditStatus]
+	running     bool
+	previous    ArchiveAuditStatus
+	current     ArchiveAuditStatus
+	after       string
+	segment     *telemetrySegment
+	index       *telemetryArchiveIndex
+	frame       int
+	disk        bool
+	pendingPath string
+	dirs        []archiveAuditDirectory
 }
 
 type archiveAuditDirectory struct {
@@ -127,56 +130,61 @@ func (t *Telemetry) AuditArchiveStep(ctx context.Context) (done bool, auditErr e
 		}
 		return false, t.auditCatalogExtent(ctx, a)
 	}
-	for range 32 {
+	for range 128 {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if len(a.dirs) == 0 {
-			now := time.Now().UTC()
-			a.current.CheckedAt = &now
-			a.previous, a.current = a.current, ArchiveAuditStatus{}
-			a.after, a.disk, a.running = "", false, false
-			return true, nil
-		}
-		dir := a.dirs[len(a.dirs)-1]
-		entries, err := dir.file.ReadDir(1)
-		if errors.Is(err, io.EOF) {
-			_ = dir.file.Close()
-			a.dirs = a.dirs[:len(a.dirs)-1]
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		entry := entries[0]
-		if strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		path := filepath.Join(dir.path, entry.Name())
-		if entry.IsDir() {
-			child, err := t.root.Open(path)
-			if errors.Is(err, fs.ErrNotExist) {
+		var path string
+		if a.pendingPath != "" {
+			path = a.pendingPath
+		} else {
+			if len(a.dirs) == 0 {
+				now := time.Now().UTC()
+				a.current.CheckedAt = &now
+				a.previous, a.current = a.current, ArchiveAuditStatus{}
+				a.after, a.disk, a.running = "", false, false
+				return true, nil
+			}
+			dir := a.dirs[len(a.dirs)-1]
+			entries, err := dir.file.ReadDir(1)
+			if errors.Is(err, io.EOF) {
+				_ = dir.file.Close()
+				a.dirs = a.dirs[:len(a.dirs)-1]
 				continue
 			}
 			if err != nil {
-				a.closeDirs()
-				a.after, a.disk, a.current = "", false, ArchiveAuditStatus{}
 				return false, err
 			}
-			a.dirs = append(a.dirs, archiveAuditDirectory{path: path, file: child})
-			continue
-		}
-		if !strings.HasSuffix(entry.Name(), ".jsonl.zst") {
-			continue
+			entry := entries[0]
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			path = filepath.Join(dir.path, entry.Name())
+			if entry.IsDir() {
+				child, err := t.root.Open(path)
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					a.closeDirs()
+					a.after, a.disk, a.pendingPath, a.current = "", false, "", ArchiveAuditStatus{}
+					return false, err
+				}
+				a.dirs = append(a.dirs, archiveAuditDirectory{path: path, file: child})
+				continue
+			}
+			if !strings.HasSuffix(entry.Name(), ".jsonl.zst") {
+				continue
+			}
 		}
 		found, err := t.auditFileOwner(ctx, path)
 		if err != nil {
-			// A directory stream cannot rewind an entry; restart the disk pass so
-			// transient SQL failures cannot turn into a clean report.
-			a.closeDirs()
-			a.after, a.disk, a.current = "", false, ArchiveAuditStatus{}
+			// Retain the pending entry so transient SQL timeouts retry this
+			// file instead of resetting the entire disk audit back to zero.
+			a.pendingPath = path
 			return false, err
 		}
+		a.pendingPath = ""
 		if !found {
 			a.issue("orphan", path, "")
 		}
@@ -239,9 +247,8 @@ func (t *Telemetry) auditCatalogExtent(ctx context.Context, a *archiveAuditRun) 
 			return fail("corrupt")
 		}
 	}
-	// Verify at most four checksummed frames per step. A merged catalog
-	// extent can represent many appends; always make progress through it.
-	for stop := min(a.frame+4, len(a.index.Frames)); a.frame < stop; a.frame++ {
+	// Verify up to 32 checksummed frames per step so large archives finish promptly.
+	for stop := min(a.frame+32, len(a.index.Frames)); a.frame < stop; a.frame++ {
 		frame := a.index.Frames[a.frame]
 		part := seg
 		part.Points, part.First, part.Last = frame.Points, frame.First, frame.Last
@@ -279,4 +286,91 @@ func (t *Telemetry) auditFileOwner(ctx context.Context, path string) (bool, erro
 		}
 	}
 	return false, rows.Err()
+}
+
+const maxOrphanArchivePrunesPerCall = 64
+
+// PruneOrphanArchives safely removes unreferenced .jsonl.zst archive files
+// strictly older than minAge while holding the archive gate and lease so
+// concurrent publications or in-flight writes are never deleted.
+func (t *Telemetry) PruneOrphanArchives(ctx context.Context, now time.Time, minAge time.Duration) (removed int, bytesFreed int64, err error) {
+	if minAge <= 0 {
+		return 0, 0, ErrInvalidArgument
+	}
+	select {
+	case t.archiveGate <- struct{}{}:
+		defer func() { <-t.archiveGate }()
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+	if err := t.claimWork(ctx, "archive"); err != nil {
+		return 0, 0, err
+	}
+	defer t.releaseWork("archive")
+
+	stack := []string{"."}
+	for len(stack) > 0 && removed < maxOrphanArchivePrunesPerCall {
+		if err := ctx.Err(); err != nil {
+			return removed, bytesFreed, err
+		}
+		dirPath := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		dir, openErr := t.root.Open(dirPath)
+		if errors.Is(openErr, fs.ErrNotExist) {
+			continue
+		}
+		if openErr != nil {
+			return removed, bytesFreed, openErr
+		}
+		entries, readErr := dir.ReadDir(-1)
+		_ = dir.Close()
+		if readErr != nil {
+			return removed, bytesFreed, readErr
+		}
+		for _, entry := range entries {
+			if removed >= maxOrphanArchivePrunesPerCall {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return removed, bytesFreed, err
+			}
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			relPath := filepath.Join(dirPath, entry.Name())
+			if entry.IsDir() {
+				stack = append(stack, relPath)
+				continue
+			}
+			if !strings.HasSuffix(entry.Name(), ".jsonl.zst") {
+				continue
+			}
+			info, statErr := t.root.Lstat(relPath)
+			if errors.Is(statErr, fs.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return removed, bytesFreed, statErr
+			}
+			if !info.Mode().IsRegular() || now.Sub(info.ModTime()) < minAge {
+				continue
+			}
+			found, ownerErr := t.auditFileOwner(ctx, relPath)
+			if ownerErr != nil {
+				return removed, bytesFreed, ownerErr
+			}
+			if found {
+				continue
+			}
+			if rmErr := t.root.Remove(relPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				return removed, bytesFreed, rmErr
+			}
+			if syncErr := datadir.SyncRootDirectory(t.root, filepath.Dir(relPath)); syncErr != nil {
+				return removed, bytesFreed, syncErr
+			}
+			removed++
+			bytesFreed += info.Size()
+		}
+	}
+	return removed, bytesFreed, nil
 }

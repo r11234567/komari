@@ -24,10 +24,11 @@ import (
 
 const (
 	// 如果超过这个时间没有收到任何消息，则认为连接已死
-	// 因为目前server没有存agent的信息上报间隔。只有写一个默认的
-	readWait        = 11 * time.Second
-	postPresenceTTL = 35 * time.Second
-	maxLegacyReport = 1 << 20
+	// 未配置节点上报间隔时使用默认下限 35s。
+	readWait           = 11 * time.Second
+	postPresenceTTL    = 35 * time.Second
+	maxPostPresenceTTL = 20 * time.Minute
+	maxLegacyReport    = 1 << 20
 )
 
 // postPresenceEntry 保存单个客户端的 POST 上报会话状态
@@ -38,13 +39,41 @@ type postPresenceEntry struct {
 }
 
 var (
-	postPresenceMu     sync.Mutex
-	postPresenceStates = make(map[string]*postPresenceEntry)
+	postPresenceMu       sync.Mutex
+	postPresenceStates   = make(map[string]*postPresenceEntry)
+	agentReportIntervals sync.Map // map[string]time.Duration
 )
+
+// SetAgentReportInterval records an Agent's effective report interval so
+// HTTP/Connect presence expiration tracks long configured intervals instead of
+// falsely marking healthy nodes offline at 35s.
+func SetAgentReportInterval(uuid string, interval time.Duration) {
+	if uuid == "" || interval <= 0 {
+		return
+	}
+	agentReportIntervals.Store(uuid, interval)
+}
+
+func presenceTTLFor(uuid string) time.Duration {
+	if v, ok := agentReportIntervals.Load(uuid); ok {
+		if interval, ok := v.(time.Duration); ok && interval > 0 {
+			ttl := interval*3 + 15*time.Second
+			if ttl < postPresenceTTL {
+				return postPresenceTTL
+			}
+			if ttl > maxPostPresenceTTL {
+				return maxPostPresenceTTL
+			}
+			return ttl
+		}
+	}
+	return postPresenceTTL
+}
 
 // refreshPostPresence 管理 HTTP POST 上报者的在线/离线状态。
 // 每次 POST 刷新 TTL 定时器；定时器到期后触发离线通知。
 func refreshPostPresence(uuid string) {
+	ttl := presenceTTLFor(uuid)
 	postPresenceMu.Lock()
 	defer postPresenceMu.Unlock()
 
@@ -54,16 +83,16 @@ func refreshPostPresence(uuid string) {
 		entry.timer.Stop()
 		// 重新创建 AfterFunc 以在闭包中捕获新的 generation
 		gen := entry.generation
-		entry.timer = time.AfterFunc(postPresenceTTL, func() {
+		entry.timer = time.AfterFunc(ttl, func() {
 			postPresenceExpired(uuid, entry.connID, gen)
 		})
-		agent_runtime.KeepAlivePresence(uuid, entry.connID, postPresenceTTL)
+		agent_runtime.KeepAlivePresence(uuid, entry.connID, ttl)
 		return
 	}
 
 	// 新 POST 会话：生成 connID，标记在线，启动超时定时器
 	connID := time.Now().UnixNano()
-	agent_runtime.KeepAlivePresence(uuid, connID, postPresenceTTL)
+	agent_runtime.KeepAlivePresence(uuid, connID, ttl)
 	go notifier.OnlineNotification(uuid, connID)
 
 	defaultGeneration := uint64(0)
@@ -73,7 +102,7 @@ func refreshPostPresence(uuid string) {
 		generation: defaultGeneration,
 	}
 
-	entry.timer = time.AfterFunc(postPresenceTTL, func() {
+	entry.timer = time.AfterFunc(ttl, func() {
 		postPresenceExpired(uuid, connID, defaultGeneration)
 	})
 

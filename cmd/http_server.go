@@ -23,7 +23,7 @@ func newH2CServer(addr string, handler http.Handler) *http.Server {
 	protocols.SetUnencryptedHTTP2(true)
 
 	http2Handler := h2c.NewHandler(handler, &http2.Server{
-		MaxConcurrentStreams: 128,
+		MaxConcurrentStreams: 1024,
 		IdleTimeout:          2 * time.Minute,
 		ReadIdleTimeout:      time.Minute,
 		PingTimeout:          15 * time.Second,
@@ -32,7 +32,7 @@ func newH2CServer(addr string, handler http.Handler) *http.Server {
 		Addr:      addr,
 		Protocols: protocols,
 		HTTP2: &http.HTTP2Config{
-			MaxConcurrentStreams: 128,
+			MaxConcurrentStreams: 1024,
 			SendPingTimeout:      time.Minute,
 			PingTimeout:          15 * time.Second,
 		},

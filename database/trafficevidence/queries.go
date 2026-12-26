@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
 	"time"
 )
 
@@ -16,11 +15,11 @@ type Storage struct {
 
 func (s *Store) Storage(ctx context.Context, now time.Time) (Storage, error) {
 	var result Storage
-	info, err := os.Stat(s.path)
+	files, err := s.StorageFiles()
 	if err != nil {
 		return result, err
 	}
-	result.Bytes = uint64(info.Size())
+	result.Bytes = uint64(files.Total())
 	result.CleanupFailed = s.cleanupFailed.Load()
 	if n := s.lastCleanup.Load(); n != 0 {
 		result.LastCleanup = time.Unix(0, n).UTC()

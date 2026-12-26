@@ -5,9 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,6 +45,7 @@ type Store struct {
 	lastCleanup   atomic.Int64
 	cleanupFailed atomic.Bool
 	maintenance   sqliteupkeep.Maintenance
+	reclaimMu     sync.Mutex
 }
 
 func Current() *Store { return active.Load() }
@@ -99,7 +103,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	dsn := "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath() +
-		"?mode=rw&_busy_timeout=2000&_secure_delete=on"
+		"?mode=rw&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=2000&_secure_delete=off"
 	if info.Size() == 0 {
 		dsn += "&_auto_vacuum=incremental"
 	}
@@ -108,6 +112,10 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=16777216;"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	store := &Store{db: db, path: path}
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS evidence (
@@ -157,7 +165,165 @@ func Open(path string) (*Store, error) {
 	return store, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+const (
+	walCheckpointMaxAttempts   = 3
+	walCheckpointBusyTimeoutMS = 250
+	walCheckpointRetryDelay    = 100 * time.Millisecond
+	sqliteVacuumBusyTimeoutMS  = 1000
+)
+
+// ErrSQLiteReclaimDeferred reports that TRUNCATE checkpoint or VACUUM could not
+// proceed because active readers held a WAL snapshot within the bounded busy
+// budget. A passive checkpoint and shrink_memory ran instead (without writing
+// incremental_vacuum frames into the pinned WAL).
+var ErrSQLiteReclaimDeferred = errors.New("traffic evidence vacuum deferred: active readers hold WAL snapshot; passive checkpoint completed, retry when quieter")
+
+// SQLiteFileSizes separates the main database file from WAL and SHM sidecars.
+type SQLiteFileSizes struct {
+	Database int64
+	WAL      int64
+	SHM      int64
+}
+
+func (sizes SQLiteFileSizes) Total() int64 {
+	return sizes.Database + sizes.WAL + sizes.SHM
+}
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database is busy") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func setSQLiteBusyTimeout(ctx context.Context, conn *sql.Conn, timeoutMS int) func() {
+	original := 2000
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&original); err != nil {
+		original = 2000
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", timeoutMS)); err != nil {
+		return func() {}
+	}
+	return func() {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(restoreCtx, fmt.Sprintf("PRAGMA busy_timeout = %d", original))
+	}
+}
+
+func passiveCheckpointAndShrink(ctx context.Context, conn *sql.Conn) {
+	_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	_, _ = conn.ExecContext(ctx, "PRAGMA shrink_memory")
+}
+
+func checkpointSQLiteWALConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, walCheckpointBusyTimeoutMS)
+	defer restore()
+	var busy, logFrames, checkpointedFrames int
+	for attempt := 1; attempt <= walCheckpointMaxAttempts; attempt++ {
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+			if isSQLiteBusyError(err) {
+				busy = 1
+			} else {
+				return fmt.Errorf("checkpoint traffic evidence WAL: %w", err)
+			}
+		} else if busy == 0 {
+			return nil
+		}
+		if attempt < walCheckpointMaxAttempts {
+			timer := time.NewTimer(walCheckpointRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	passiveCheckpointAndShrink(ctx, conn)
+	return fmt.Errorf("%w (%d log frames, %d checkpointed)", ErrSQLiteReclaimDeferred, logFrames, checkpointedFrames)
+}
+
+func vacuumSQLiteConn(ctx context.Context, conn *sql.Conn) error {
+	restore := setSQLiteBusyTimeout(ctx, conn, sqliteVacuumBusyTimeoutMS)
+	defer restore()
+	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
+		if isSQLiteBusyError(err) {
+			passiveCheckpointAndShrink(ctx, conn)
+			return fmt.Errorf("%w: %v", ErrSQLiteReclaimDeferred, err)
+		}
+		return fmt.Errorf("vacuum traffic evidence database: %w", err)
+	}
+	return nil
+}
+
+// StorageFiles returns physical sizes for the traffic evidence DB and its WAL/SHM sidecars.
+func (s *Store) StorageFiles() (SQLiteFileSizes, error) {
+	var sizes SQLiteFileSizes
+	found := false
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Stat(s.path + suffix)
+		switch {
+		case err == nil:
+			switch suffix {
+			case "":
+				sizes.Database = info.Size()
+				found = true
+			case "-wal":
+				sizes.WAL = info.Size()
+			case "-shm":
+				sizes.SHM = info.Size()
+			}
+		case errors.Is(err, os.ErrNotExist):
+		default:
+			return SQLiteFileSizes{}, err
+		}
+	}
+	if !found {
+		return SQLiteFileSizes{}, os.ErrNotExist
+	}
+	return sizes, nil
+}
+
+// ReclaimSpace runs a bounded WAL checkpoint and VACUUM on the traffic evidence DB.
+func (s *Store) ReclaimSpace(ctx context.Context) error {
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire traffic evidence connection: %w", err)
+	}
+	defer conn.Close()
+	if err := checkpointSQLiteWALConn(ctx, conn); err != nil {
+		return err
+	}
+	if err := vacuumSQLiteConn(ctx, conn); err != nil {
+		return err
+	}
+	if err := checkpointSQLiteWALConn(ctx, conn); err != nil && !errors.Is(err, ErrSQLiteReclaimDeferred) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var checkpointErr error
+	if conn, err := s.db.Conn(ctx); err == nil {
+		checkpointErr = checkpointSQLiteWALConn(ctx, conn)
+		_ = conn.Close()
+	}
+	if errors.Is(checkpointErr, ErrSQLiteReclaimDeferred) {
+		checkpointErr = nil
+	}
+	return errors.Join(checkpointErr, s.db.Close())
+}
 
 func (s *Store) IncrementalReclaim(ctx context.Context) (int64, error) {
 	return s.maintenance.Reclaim(ctx, s.db)

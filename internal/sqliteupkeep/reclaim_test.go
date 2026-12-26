@@ -86,3 +86,37 @@ func TestIncrementalReclaimOnlyEligibleFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestIncrementalReclaimTriggersOnMediumDatabaseBelow32MiB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "medium.sqlite")
+	db, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(path)+"?_journal_mode=WAL&_auto_vacuum=incremental")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	for _, query := range []string{
+		"CREATE TABLE keep(v TEXT)",
+		"INSERT INTO keep VALUES ('kept')",
+		"CREATE TABLE disposable(v BLOB)",
+		"INSERT INTO disposable VALUES (zeroblob(8*1024*1024))",
+		"DELETE FROM disposable",
+		"PRAGMA wal_checkpoint(TRUNCATE)",
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var maintenance Maintenance
+	n, err := maintenance.Reclaim(context.Background(), db)
+	if err != nil {
+		t.Fatalf("Reclaim failed on medium DB: %v", err)
+	}
+	if n <= 0 {
+		t.Fatalf("expected medium DB (8 MiB free > 2 MiB and > 15%%) to reclaim space, got %d", n)
+	}
+	status, err := maintenance.Status(context.Background(), db)
+	if err != nil || status.LastBatch == nil || status.LastBatch.ReclaimedBytes != n || status.LastBatch.Failed {
+		t.Fatalf("unexpected status after medium DB reclaim: %+v, err=%v", status, err)
+	}
+}

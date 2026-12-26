@@ -133,3 +133,54 @@ func TestDatabaseFileSizesTotalIncludesRuntimeSidecars(t *testing.T) {
 		t.Fatalf("file total = %d, want 48", got)
 	}
 }
+
+func TestLocalDatabaseTotalAndMaintenanceIncludeTrafficEvidence(t *testing.T) {
+	mainSize, monitoringSize, archiveSize, evidenceSize := int64(10), int64(15), int64(7), int64(5)
+	main := databaseStorageStatus{Driver: "sqlite", Location: databaseLocationLocal, Size: &mainSize}
+	monitoring := databaseStorageStatus{Driver: "sqlite", Location: databaseLocationLocal, Size: &monitoringSize, ArchiveSize: &archiveSize}
+	evidence := databaseStorageStatus{Driver: "sqlite", Location: databaseLocationLocal, Size: &evidenceSize}
+
+	total := localDatabaseTotal(main, monitoring, evidence)
+	if total == nil || *total != 37 {
+		t.Fatalf("local total with traffic evidence = %v, want 37", total)
+	}
+
+	okRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: true},
+		databaseMaintenanceResult{Success: true},
+		&databaseMaintenanceResult{Success: true},
+	)
+	if !okRes.AllSucceeded {
+		t.Fatal("expected AllSucceeded=true when all three stores succeed")
+	}
+
+	failRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: true},
+		databaseMaintenanceResult{Success: true},
+		&databaseMaintenanceResult{Success: false, Error: "deferred"},
+	)
+	if failRes.AllSucceeded {
+		t.Fatal("expected AllSucceeded=false when traffic evidence reclaim fails/defers")
+	}
+	if failRes.AllFailuresDeferred() {
+		t.Fatal("expected AllFailuresDeferred=false when Deferred flag is unset")
+	}
+
+	deferredRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+		databaseMaintenanceResult{Success: true},
+		&databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+	)
+	if deferredRes.AllSucceeded || !deferredRes.AllFailuresDeferred() {
+		t.Fatalf("expected AllSucceeded=false and AllFailuresDeferred=true, got %+v", deferredRes)
+	}
+
+	mixedRes := newDatabaseMaintenanceResponseWithEvidence(
+		databaseMaintenanceResult{Success: false, Deferred: true, Error: "deferred"},
+		databaseMaintenanceResult{Success: false, Deferred: false, Error: "disk full"},
+		&databaseMaintenanceResult{Success: true},
+	)
+	if mixedRes.AllFailuresDeferred() {
+		t.Fatal("expected AllFailuresDeferred=false when any store has a hard failure")
+	}
+}

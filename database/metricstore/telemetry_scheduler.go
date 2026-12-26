@@ -231,15 +231,21 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 		switch task.Name {
 		case "archive", "delete":
 			budget = 40 * time.Second
+		case "archive-audit", "expire":
+			budget = 15 * time.Second
 		}
 		work, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		began := time.Now()
+		yieldPause := 600 * time.Millisecond
+		if task.Name == "archive-audit" {
+			yieldPause = 150 * time.Millisecond
+		}
 		work = metric.WithTelemetryWorkYield(work, func(ctx context.Context) error {
 			if time.Since(began) < 200*time.Millisecond {
 				return nil
 			}
-			if !telemetryWait(ctx, 600*time.Millisecond) {
+			if !telemetryWait(ctx, yieldPause) {
 				return ctx.Err()
 			}
 			began = time.Now()
@@ -307,14 +313,35 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 			}
 		case "expire":
 			days := 30
-			if cfg := activeTelemetrySettings.Load(); cfg != nil && cfg.ArchiveRetentionDays > 0 {
-				days = cfg.ArchiveRetentionDays
+			maxBytes := int64(0)
+			if cfg := activeTelemetrySettings.Load(); cfg != nil {
+				if cfg.ArchiveRetentionDays > 0 {
+					days = cfg.ArchiveRetentionDays
+				}
+				if cfg.ArchiveMaxMiB > 0 {
+					maxBytes = int64(cfg.ArchiveMaxMiB) << 20
+				}
 			}
 			var ok bool
 			ok, err = t.ExpireArchiveNext(work, now, time.Duration(days)*24*time.Hour)
 			if ok {
 				out.Progress = 1
 				out.Delay = time.Second
+			} else if err == nil && maxBytes > 0 {
+				var evicted bool
+				evicted, err = t.EnforceArchiveQuotaNext(work, now, maxBytes)
+				if evicted {
+					out.Progress = 1
+					out.Delay = time.Second
+				}
+			}
+			if out.Progress == 0 && err == nil {
+				var removed int
+				removed, _, err = t.PruneOrphanArchives(work, now, time.Hour)
+				if removed > 0 {
+					out.Progress = removed
+					out.Delay = time.Second
+				}
 			}
 		case "receipts":
 			out.Progress, err = t.PruneReceipts(work, now, chunk)

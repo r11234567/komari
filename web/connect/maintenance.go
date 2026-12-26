@@ -213,7 +213,9 @@ func (s *maintenanceService) VacuumDatabase(ctx context.Context, req *connect.Re
 		return nil, connectError(connect.CodeInternal, err)
 	}
 	message, level := "reclaimed database space", "warn"
-	if !report.AllSucceeded {
+	if report.AllFailuresDeferred() {
+		message, level = "database space reclaim deferred while active readers held WAL snapshot", "warn"
+	} else if !report.AllSucceeded {
 		message, level = "database space reclaim completed with errors", "error"
 	}
 	auditMaintenance(ctx, message, level)

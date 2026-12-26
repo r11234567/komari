@@ -236,6 +236,9 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 		if s.readDB != nil {
 			_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
 		}
+		if t := s.Telemetry(); t != nil {
+			_, _, _ = t.PruneOrphanArchives(ctx, time.Now().UTC(), time.Hour)
+		}
 		return err
 	case DriverMySQL:
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)

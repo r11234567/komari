@@ -112,6 +112,12 @@ func metricReadBusy(wait time.Duration) error {
 	return err
 }
 
+func metricWriteBusy(wait time.Duration) error {
+	err := connect.NewError(connect.CodeResourceExhausted, errors.New("metric telemetry ingestion spool is full; retry shortly"))
+	err.Meta().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+	return err
+}
+
 func connectMetricReadWeight(start, end time.Time) int64 {
 	duration := end.Sub(start)
 	if duration <= time.Hour {
