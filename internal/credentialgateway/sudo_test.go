@@ -17,7 +17,6 @@ func TestSudoGraceWindowAndStrictFreshPolicies(t *testing.T) {
 	}
 	for _, res := range []string{
 		"account:password:u1",
-		credentialaction.LoginSettings,
 		"rest:POST:/api/admin/2fa/disable",
 		"rest:POST:/api/admin/upload/backup",
 		"rest:POST:/api/admin/upload/init",
@@ -35,6 +34,7 @@ func TestSudoGraceWindowAndStrictFreshPolicies(t *testing.T) {
 		"rest:GET:/api/admin/download/backup",
 		"rest:POST:/api/admin/settings/https/reload",
 		credentialaction.AccountEntry,
+		credentialaction.LoginSettings,
 	} {
 		if credentialaction.IsStrictFreshResource(res) {
 			t.Fatalf("resource %q should allow 3-min sudo window", res)

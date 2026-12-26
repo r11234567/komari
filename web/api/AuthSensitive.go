@@ -142,6 +142,17 @@ func VerifySensitive2FA(c *gin.Context) error {
 		}
 		if _, ok := credentialaction.SudoActive(sudoCtx); ok {
 			if !credentialaction.IsStrictFreshResource(resource) {
+				if c.Request.URL.Path == "/api/admin/2fa/sign-on" {
+					session, _ := c.Cookie(security.SessionCookieName)
+					state, err := credentialaction.SessionState(sudoCtx, principal.UserUUID, session)
+					if err != nil {
+						return err
+					}
+					if state != "" {
+						c.Set("trusted_credential_state", state)
+						c.Set("trusted_credential_verified", true)
+					}
+				}
 				c.Set("sensitive_sudo_verified", true)
 				return nil
 			}

@@ -20,7 +20,7 @@ const (
 	CookieName       = "__Host-komari_sign_on_grant"
 	LegacyCookieName = "komari_sign_on_grant"
 )
-const Lifetime = 30 * time.Minute
+const Lifetime = 10 * time.Minute
 
 var ErrLocked = errors.New("login settings locked: fresh interactive 2FA is required")
 

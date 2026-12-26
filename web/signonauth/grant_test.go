@@ -9,6 +9,9 @@ import (
 )
 
 func TestGrantSessionExpiryAndRevocation(t *testing.T) {
+	if Lifetime != 10*time.Minute {
+		t.Fatalf("signonauth Lifetime = %v, want 10m", Lifetime)
+	}
 	now := time.Now()
 	valid := true
 	s := newStore(func() time.Time { return now }, func(binding) bool { return valid })

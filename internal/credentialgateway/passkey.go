@@ -45,12 +45,9 @@ func (g *Gateway) CompletePasskeyRegistration(ctx context.Context, id string, ra
 	}
 	return passkeycredential.CompleteRegistration(ctx, b, user, id, raw)
 }
-func (g *Gateway) ListPasskeys(ctx context.Context, token string) ([]models.UserPasskey, error) {
+func (g *Gateway) ListPasskeys(ctx context.Context, _ string) ([]models.UserPasskey, error) {
 	b, _, err := identity(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if _, err = g.core.Consume(ctx, b, token, credential.ManageCredentials, "passkey:list"); err != nil {
 		return nil, err
 	}
 	return passkeycredential.List(ctx, b.UserID)

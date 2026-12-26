@@ -120,11 +120,44 @@ func TestTrustedActionRESTConsumers(t *testing.T) {
 				if cookie == nil || !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
 					t.Fatal("missing protected sign-on cookie")
 				}
+				if cookie.MaxAge != int((10 * time.Minute).Seconds()) {
+					t.Fatalf("sign-on cookie MaxAge = %d, want 600", cookie.MaxAge)
+				}
 				if err := signonauth.Require(signonauth.WithToken(ctx, cookie.Value)); err != nil {
 					t.Fatal(err)
 				}
 			}
 		})
+	}
+}
+
+func TestSignOnUnlockReusesActiveSudoWith10MinCookie(t *testing.T) {
+	ctx, user, session := actionFixture(t)
+	credentialgateway.Default.GrantSudo(ctx)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) { api.SetPrincipal(c, rpc.NewUserPrincipal(user)); c.Set("uuid", user); c.Next() })
+	router.POST("/api/admin/2fa/sign-on", api.RequireSensitive2FA(), admin.UnlockSignOn)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/2fa/sign-on", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: "__Host-komari_session", Value: session})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sign-on unlock with active sudo failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var cookie *http.Cookie
+	for _, item := range rec.Result().Cookies() {
+		if item.Name == signonauth.CookieName {
+			cookie = item
+		}
+	}
+	if cookie == nil || cookie.MaxAge != 600 || !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unexpected sign-on cookie: %#v", cookie)
+	}
+	if err := signonauth.Require(signonauth.WithToken(ctx, cookie.Value)); err != nil {
+		t.Fatalf("signonauth.Require rejected sudo-issued grant: %v", err)
 	}
 }
 
