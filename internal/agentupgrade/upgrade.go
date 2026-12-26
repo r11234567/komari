@@ -447,7 +447,7 @@ func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapsh
 		if item.Prerelease {
 			continue
 		}
-		if _, err := parseSemver(tag); err != nil || isLegacySemver(tag) {
+		if _, err := parseSemver(tag); err != nil {
 			continue
 		}
 		if latestStable == "" {
@@ -496,9 +496,6 @@ func fetchStableRelease(ctx context.Context, endpoint string) (tag string, ok bo
 	}
 	if _, err := parseSemver(candidate); err != nil {
 		return "", false
-	}
-	if isLegacySemver(candidate) {
-		return "", true
 	}
 	return candidate, true
 }

@@ -5,13 +5,29 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/komari-monitor/komari/database/enrollment"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/security"
 )
 
 // principalContextKey 是 principal 在 gin.Context 中的存储键。
 const principalContextKey = "principal"
+const authStorageUnavailableKey = "auth_storage_unavailable"
 const retiredInstallTokenPrefix = "ki_"
+
+// AuthStorageUnavailable reports whether credential lookup failed due to a
+// temporary database/storage error so callers can return 503 instead of 401.
+func AuthStorageUnavailable(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(authStorageUnavailableKey)
+	if !ok {
+		return false
+	}
+	b, ok := v.(bool)
+	return ok && b
+}
 
 // IdentifyPrincipal reuses verified API credentials and resolves browser and device identities.
 func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
@@ -22,14 +38,14 @@ func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 		if scheme == "DPoP" && !strings.HasPrefix(c.FullPath(), "/komari.") {
 			return rpc.NewAnonymousPrincipal()
 		}
-		return agentPrincipal(token)
+		return agentPrincipal(c, token)
 	}
 	if session, err := c.Cookie(security.SessionCookieName); err == nil && session != "" {
 		if uuid, err := accounts.GetSession(session); err == nil && uuid != "" {
 			return rpc.NewUserPrincipal(uuid)
 		}
 	}
-	return agentPrincipal(extractClientToken(c))
+	return agentPrincipal(c, extractClientToken(c))
 }
 
 func requestAuthCredential(header string) (scheme string, token string, ok bool) {
@@ -64,10 +80,14 @@ func requestBearer(header string) (string, bool) {
 	return token, ok && scheme == "Bearer"
 }
 
-func agentPrincipal(token string) *rpc.Principal {
+func agentPrincipal(c *gin.Context, token string) *rpc.Principal {
 	if token != "" && !strings.HasPrefix(token, retiredInstallTokenPrefix) {
-		if uuid, err := checkTokenAndGetUUID(token); err == nil && uuid != "" {
+		uuid, err := checkTokenAndGetUUID(token)
+		if err == nil && uuid != "" {
 			return rpc.NewAgentPrincipal(uuid)
+		}
+		if enrollment.IsStorageError(err) && c != nil {
+			c.Set(authStorageUnavailableKey, true)
 		}
 	}
 

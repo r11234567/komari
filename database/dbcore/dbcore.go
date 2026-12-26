@@ -221,6 +221,25 @@ func TryGetDBInstance() *gorm.DB {
 	return instance
 }
 
+// SetDBInstanceForTest swaps the global primary database handle for unit tests
+// and returns a cleanup function that restores the previous state.
+func SetDBInstanceForTest(db *gorm.DB) func() {
+	once.Do(func() {})
+	prev := instance
+	prevInit := initializedInstance.Load()
+	prevErr := initErr
+	instance = db
+	initializedInstance.Store(db)
+	initErr = nil
+	notifyAuthCacheInvalidators()
+	return func() {
+		instance = prev
+		initializedInstance.Store(prevInit)
+		initErr = prevErr
+		notifyAuthCacheInvalidators()
+	}
+}
+
 // Close 关闭底层数据库连接，供关闭流程调用。
 func Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

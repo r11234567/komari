@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +21,31 @@ import (
 
 const securityEpochFileName = "security-epoch.json"
 
-var activeSecurityEpoch atomic.Uint64
+var (
+	activeSecurityEpoch    atomic.Uint64
+	authCacheInvalidatorsM sync.Mutex
+	authCacheInvalidators  []func()
+)
+
+// RegisterAuthCacheInvalidator registers a callback invoked whenever the
+// active security epoch changes or a staged backup restore completes.
+func RegisterAuthCacheInvalidator(fn func()) {
+	if fn == nil {
+		return
+	}
+	authCacheInvalidatorsM.Lock()
+	authCacheInvalidators = append(authCacheInvalidators, fn)
+	authCacheInvalidatorsM.Unlock()
+}
+
+func notifyAuthCacheInvalidators() {
+	authCacheInvalidatorsM.Lock()
+	hooks := append([]func(){}, authCacheInvalidators...)
+	authCacheInvalidatorsM.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
 
 // CurrentSecurityEpoch returns the active control-plane security epoch (>= 1).
 func CurrentSecurityEpoch() uint64 {
@@ -36,6 +61,7 @@ func SetCurrentSecurityEpoch(epoch uint64) {
 		epoch = 1
 	}
 	activeSecurityEpoch.Store(epoch)
+	notifyAuthCacheInvalidators()
 }
 
 type securityEpochFileDoc struct {

@@ -81,7 +81,11 @@ func restoreFilePerm(cleanPath string, mode os.FileMode) os.FileMode {
 
 // RestoreStagedBackup validates and applies dataDir/backup.zip atomically.
 func RestoreStagedBackup(dataDir string) error {
-	return restoreStagedBackup(dataDir)
+	err := restoreStagedBackup(dataDir)
+	if err == nil {
+		notifyAuthCacheInvalidators()
+	}
+	return err
 }
 
 func validateRestoredSQLite(path, label string) error {

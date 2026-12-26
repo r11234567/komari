@@ -1,6 +1,7 @@
 package connectapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -213,11 +214,21 @@ func bridge(handler http.Handler, streams map[string]bool) gin.HandlerFunc {
 		if principal == nil {
 			principal = api.IdentifyPrincipal(c)
 		}
+		if api.AuthStorageUnavailable(c) {
+			c.Header("Retry-After", "2")
+			security.AbortRequest(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
+			return
+		}
 		if onAgentPlane(c.Request.Context()) && !agentBootstrapProcedure(req.URL.Path) && principal.Type != rpc.PrincipalAgent {
 			security.AbortRequest(c, http.StatusUnauthorized, "an Agent DPoP credential is required")
 			return
 		}
 		if err := verifyDPoP(c, principal); err != nil {
+			if errors.Is(err, errAuthStorageUnavailable) {
+				c.Header("Retry-After", "2")
+				security.AbortRequest(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
+				return
+			}
 			security.SetPrincipalHeader(c, rpc.NewAnonymousPrincipal())
 			security.AbortRequest(c, http.StatusUnauthorized, err.Error())
 			return

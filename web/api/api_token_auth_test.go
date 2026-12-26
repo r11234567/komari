@@ -256,7 +256,7 @@ func TestRetiredInstallCredentialCannotResolveIdentity(t *testing.T) {
 		}
 	}
 
-	if p := agentPrincipal(token); p.Type != rpc.PrincipalAnonymous {
+	if p := agentPrincipal(nil, token); p.Type != rpc.PrincipalAnonymous {
 		t.Fatal("retired credential was directly accepted")
 	}
 }

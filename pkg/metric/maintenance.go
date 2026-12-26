@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 )
 
 // MaintenanceAction identifies the backend-specific operation used to reclaim
@@ -201,21 +202,28 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 
 	switch s.cfg.Driver {
 	case DriverSQLite:
-		if err := sqliteCheckpoint(ctx, s.db); err != nil {
+		busy, err := sqliteCheckpointWithFallback(ctx, s.db)
+		if err != nil {
 			return err
+		}
+		if busy {
+			if s.readDB != nil {
+				_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
+			}
+			return nil
 		}
 		if _, err := s.db.ExecContext(ctx, sqliteVacuumSQL); err != nil {
 			return fmt.Errorf("metric: vacuum sqlite database: %w", err)
 		}
 		// VACUUM and optimize can populate the WAL. Checkpoint around optimize so
 		// the reported physical size reflects the completed reclamation.
-		if err := sqliteCheckpoint(ctx, s.db); err != nil {
+		if _, err := sqliteCheckpointWithFallback(ctx, s.db); err != nil {
 			return err
 		}
 		if err := optimizeSQLite(ctx, s.db); err != nil {
 			return err
 		}
-		err := sqliteCheckpoint(ctx, s.db)
+		_, err = sqliteCheckpointWithFallback(ctx, s.db)
 		_, _ = s.db.ExecContext(ctx, "PRAGMA shrink_memory")
 		if s.readDB != nil {
 			_, _ = s.readDB.ExecContext(ctx, "PRAGMA shrink_memory")
@@ -436,15 +444,39 @@ func (s *Store) sqliteFileSizes(ctx context.Context) (SQLiteFileSizes, error) {
 	return sizes, nil
 }
 
+const (
+	sqliteCheckpointMaxAttempts = 5
+	sqliteCheckpointRetryDelay  = 150 * time.Millisecond
+)
+
 func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
+	_, err := sqliteCheckpointWithFallback(ctx, db)
+	return err
+}
+
+func sqliteCheckpointWithFallback(ctx context.Context, db *sql.DB) (fellBack bool, err error) {
 	var busy, logFrames, checkpointedFrames int
-	if err := db.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
-		return fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
+	for attempt := 1; attempt <= sqliteCheckpointMaxAttempts; attempt++ {
+		if err := db.QueryRowContext(ctx, sqliteCheckpointSQL).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+			return false, fmt.Errorf("metric: checkpoint sqlite WAL: %w", err)
+		}
+		if busy == 0 {
+			return false, nil
+		}
+		if attempt < sqliteCheckpointMaxAttempts {
+			timer := time.NewTimer(sqliteCheckpointRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	if busy != 0 {
-		return fmt.Errorf("metric: checkpoint sqlite WAL: database is busy (%d log frames, %d checkpointed)", logFrames, checkpointedFrames)
-	}
-	return nil
+	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	_, _ = db.ExecContext(ctx, "PRAGMA incremental_vacuum(2048)")
+	_, _ = db.ExecContext(ctx, "PRAGMA shrink_memory")
+	return true, nil
 }
 
 func optimizeSQLite(ctx context.Context, db *sql.DB) error {

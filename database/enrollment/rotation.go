@@ -326,6 +326,7 @@ func rotateVerifiedDBWithSeal(ctx context.Context, db *gorm.DB, record models.Ag
 			return nil
 		})
 		if err == nil {
+			InvalidateAgentAuthCache(record.Client)
 			if outcome == ErrRefreshReuse {
 				agentcredentials.CancelStreams(record.Client)
 				privilegeddelivery.Notify(record.Client)

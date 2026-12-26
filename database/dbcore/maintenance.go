@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/internal/sqliteupkeep"
@@ -75,7 +76,16 @@ func StorageFiles() (SQLiteFileSizes, error) {
 	return sqliteFileSetSizes(resolveDatabaseFile())
 }
 
+const (
+	walCheckpointMaxAttempts = 5
+	walCheckpointRetryDelay  = 150 * time.Millisecond
+)
+
+var errSQLiteCheckpointBusy = errors.New("sqlite WAL checkpoint busy")
+
 // ReclaimSpace checkpoints the main database WAL and rewrites the SQLite file.
+// If concurrent readers keep TRUNCATE busy after bounded retries, it falls
+// back to a non-blocking PASSIVE checkpoint + incremental vacuum + shrink_memory.
 func ReclaimSpace(ctx context.Context) error {
 	if !flags.IsSQLite() {
 		return errors.New("main database maintenance is only supported for SQLite")
@@ -89,27 +99,50 @@ func ReclaimSpace(ctx context.Context) error {
 		return fmt.Errorf("get main database connection: %w", err)
 	}
 	if err := checkpointSQLiteWAL(ctx, db); err != nil {
+		if errors.Is(err, errSQLiteCheckpointBusy) {
+			return fallbackSQLiteReclaim(ctx, db)
+		}
 		return err
 	}
 	if _, err := db.ExecContext(ctx, "VACUUM"); err != nil {
 		return fmt.Errorf("vacuum main database: %w", err)
 	}
-	return checkpointSQLiteWAL(ctx, db)
+	if err := checkpointSQLiteWAL(ctx, db); err != nil {
+		if errors.Is(err, errSQLiteCheckpointBusy) {
+			return fallbackSQLiteReclaim(ctx, db)
+		}
+		return err
+	}
+	return nil
+}
+
+func fallbackSQLiteReclaim(ctx context.Context, db *sql.DB) error {
+	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	_, _ = db.ExecContext(ctx, "PRAGMA incremental_vacuum(2048)")
+	_, _ = db.ExecContext(ctx, "PRAGMA shrink_memory")
+	return nil
 }
 
 func checkpointSQLiteWAL(ctx context.Context, db *sql.DB) error {
 	var busy, logFrames, checkpointedFrames int
-	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
-		return fmt.Errorf("checkpoint main database WAL: %w", err)
+	for attempt := 1; attempt <= walCheckpointMaxAttempts; attempt++ {
+		if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+			return fmt.Errorf("checkpoint main database WAL: %w", err)
+		}
+		if busy == 0 {
+			return nil
+		}
+		if attempt < walCheckpointMaxAttempts {
+			timer := time.NewTimer(walCheckpointRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	if busy != 0 {
-		return fmt.Errorf(
-			"checkpoint main database WAL: database is busy (%d log frames, %d checkpointed)",
-			logFrames,
-			checkpointedFrames,
-		)
-	}
-	return nil
+	return fmt.Errorf("%w (%d log frames, %d checkpointed)", errSQLiteCheckpointBusy, logFrames, checkpointedFrames)
 }
 
 func sqliteFileSetSize(dsn string) (int64, error) {
