@@ -125,7 +125,7 @@ func pluginGatewayRPCError(err error) *rpc.JsonRpcError {
 	switch {
 	case errors.Is(err, plugingateway.ErrPermissionDenied):
 		code = rpc.PermissionDenied
-	case errors.Is(err, plugingateway.ErrShortRequired):
+	case errors.Is(err, plugingateway.ErrShortRequired), errors.Is(err, plugingateway.ErrInvalidShort):
 		code = rpc.InvalidParams
 	case errors.Is(err, plugin.ErrNotInstalled), errors.Is(err, plugingateway.ErrManifestLookup):
 		code = rpc.NotFound

@@ -95,7 +95,7 @@ func TestPluginRPCGatewayAccess(t *testing.T) {
 
 func TestPluginConfigurationPreservesNotFound(t *testing.T) {
 	ctx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: rpc.NewUserPrincipal("user")})
-	_, err := adminGetPluginConfiguration(ctx, &rpc.JsonRpcRequest{Params: map[string]any{"short": "../invalid-name"}})
+	_, err := adminGetPluginConfiguration(ctx, &rpc.JsonRpcRequest{Params: map[string]any{"short": "missing-plugin"}})
 	if err == nil || err.Code != rpc.NotFound {
 		t.Fatalf("manifest lookup mapping changed: %v", err)
 	}

@@ -16,6 +16,7 @@ import (
 
 var ErrPermissionDenied = errors.New("plugin management requires an admin principal")
 var ErrShortRequired = errors.New("plugin short name is required")
+var ErrInvalidShort = errors.New("invalid plugin short name")
 var ErrManifestLookup = errors.New("plugin manifest lookup failed")
 
 // Preserve the original manifest error message and transport NotFound mapping.
@@ -36,6 +37,9 @@ func authorize(ctx context.Context, short string, required bool) (string, error)
 	short = strings.TrimSpace(short)
 	if required && short == "" {
 		return "", ErrShortRequired
+	}
+	if required && !plugin.ValidShort(short) {
+		return "", ErrInvalidShort
 	}
 	return short, nil
 }

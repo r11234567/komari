@@ -1302,6 +1302,11 @@ func (m *Manager) removeInjectsLocked(short string) {
 	m.rebuildInjectSnapLocked()
 }
 
+// ValidShort reports whether short obeys the plugin short-name rule.
+func ValidShort(short string) bool {
+	return validShort(short)
+}
+
 // validShort mirrors the theme short-name rule.
 func validShort(short string) bool {
 	if short == "" || short == "default" {
