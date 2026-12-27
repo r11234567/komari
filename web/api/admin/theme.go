@@ -393,6 +393,9 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 
 	hasIndex := false
 	for _, f := range r.File {
+		if strings.Contains(f.Name, "\\") {
+			return themeInfo, fmt.Errorf("主题包包含非法路径分隔符: %s", f.Name)
+		}
 		cleanName := filepath.Clean(filepath.FromSlash(f.Name))
 		if cleanName == filepath.Join("dist", "index.html") {
 			hasIndex = true
@@ -484,6 +487,9 @@ func validateThemeArchive(files []*zip.File) error {
 	}
 	var total uint64
 	for _, file := range files {
+		if strings.Contains(file.Name, "\\") {
+			return fmt.Errorf("主题包包含非法路径分隔符: %s", file.Name)
+		}
 		if file.FileInfo().IsDir() {
 			continue
 		}
@@ -1056,17 +1062,30 @@ func ImportTheme(c *gin.Context) {
 }
 
 func UpdateThemeSettings(c *gin.Context) {
-	theme := c.Query("theme")
+	theme := strings.TrimSpace(c.Query("theme"))
 	if theme == "" {
 		api.RespondError(c, http.StatusBadRequest, "主题名称不能为空")
 		return
 	}
+	if !isThemeShort(theme) {
+		api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
+		return
+	}
+	if theme != public.DefaultTheme && !public.IsLocalThemeUsable(theme) {
+		api.RespondError(c, http.StatusNotFound, "主题不存在或不可用")
+		return
+	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	var req map[string]any
 
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if req == nil {
+		api.RespondError(c, http.StatusBadRequest, "参数错误: 配置不能为空")
 		return
 	}
 	db := dbcore.GetDBInstance()
@@ -1078,9 +1097,12 @@ func UpdateThemeSettings(c *gin.Context) {
 	}
 
 	var themeCfg models.ThemeConfiguration
-	db.Where("short = ?", theme).
+	if err := db.Where("short = ?", theme).
 		Assign(models.ThemeConfiguration{Short: theme, Data: string(data)}).
-		FirstOrCreate(&themeCfg)
+		FirstOrCreate(&themeCfg).Error; err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "保存主题配置失败: "+err.Error())
+		return
+	}
 	api.RespondSuccess(c, nil)
 }
 

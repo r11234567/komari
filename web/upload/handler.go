@@ -144,7 +144,7 @@ func (h *Handler) Cancel(c *gin.Context) {
 		return
 	}
 	if err := h.Store.Cancel(owner, request.UploadID); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		h.respondUploadError(c, err)
 		return
 	}
 	api.RespondSuccess(c, gin.H{})

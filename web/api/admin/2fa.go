@@ -1,9 +1,12 @@
 package admin
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"image/png"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -19,14 +22,16 @@ import (
 )
 
 const (
-	pending2FATTL        = 10 * time.Minute
-	maxPending2FAEntries = 512
+	pending2FATTL         = 10 * time.Minute
+	maxPending2FAEntries  = 512
+	maxPending2FAAttempts = 5
 )
 
 type pending2FAChallenge struct {
-	userUUID  string
-	secret    string
-	expiresAt time.Time
+	userUUID       string
+	secret         string
+	expiresAt      time.Time
+	failedAttempts int
 }
 
 var (
@@ -87,6 +92,33 @@ func lookupPending2FAChallenge(id, userUUID string) (string, bool) {
 	return entry.secret, true
 }
 
+func recordPending2FAFailure(id, userUUID string) bool {
+	if id == "" || userUUID == "" {
+		return false
+	}
+	now := time.Now()
+	pending2FAMu.Lock()
+	defer pending2FAMu.Unlock()
+	entry, ok := pending2FA[id]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(pending2FA, id)
+		return false
+	}
+	if entry.userUUID != userUUID {
+		return false
+	}
+	entry.failedAttempts++
+	if entry.failedAttempts >= maxPending2FAAttempts {
+		delete(pending2FA, id)
+		return true
+	}
+	pending2FA[id] = entry
+	return false
+}
+
 func deletePending2FAChallenge(id string) {
 	if id == "" {
 		return
@@ -97,31 +129,36 @@ func deletePending2FAChallenge(id string) {
 }
 
 func readEnable2FACode(c *gin.Context) string {
+	if c.Request.Body != nil {
+		origBody := c.Request.Body
+		bodyBytes, err := io.ReadAll(io.LimitReader(origBody, 4096+1))
+		c.Request.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(bodyBytes), origBody), origBody}
+		if err == nil && len(bodyBytes) > 0 && len(bodyBytes) <= 4096 {
+			var body struct {
+				Code          string `json:"code"`
+				TwoFACode     string `json:"2fa_code"`
+				TwoFactorCode string `json:"two_factor_code"`
+			}
+			if err := json.Unmarshal(bodyBytes, &body); err == nil {
+				if code := strings.TrimSpace(body.Code); code != "" {
+					return code
+				}
+				if code := strings.TrimSpace(body.TwoFACode); code != "" {
+					return code
+				}
+				if code := strings.TrimSpace(body.TwoFactorCode); code != "" {
+					return code
+				}
+			}
+		}
+	}
 	if code := strings.TrimSpace(c.GetHeader("X-2FA-Code")); code != "" {
 		return code
 	}
-	if code := strings.TrimSpace(c.GetHeader("X-Two-Factor-Code")); code != "" {
-		return code
-	}
-	if c.Request.Body == nil {
-		return ""
-	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
-	var body struct {
-		Code          string `json:"code"`
-		TwoFACode     string `json:"2fa_code"`
-		TwoFactorCode string `json:"two_factor_code"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		return ""
-	}
-	if code := strings.TrimSpace(body.Code); code != "" {
-		return code
-	}
-	if code := strings.TrimSpace(body.TwoFACode); code != "" {
-		return code
-	}
-	return strings.TrimSpace(body.TwoFactorCode)
+	return strings.TrimSpace(c.GetHeader("X-Two-Factor-Code"))
 }
 
 func Generate2FA(c *gin.Context) {
@@ -130,6 +167,17 @@ func Generate2FA(c *gin.Context) {
 	if userUUID == "" {
 		api.RespondError(c, http.StatusUnauthorized, "Invalid user")
 		return
+	}
+	user, err := accounts.GetUserByUUID(userUUID)
+	if err != nil {
+		api.RespondError(c, http.StatusUnauthorized, "Invalid user")
+		return
+	}
+	if user.TwoFactor != "" {
+		if err := api.VerifySensitive2FA(c); err != nil {
+			api.RespondError(c, http.StatusUnauthorized, err.Error())
+			return
+		}
 	}
 	secret, img, err := accounts.Generate2Fa()
 	if err != nil {
@@ -163,6 +211,9 @@ func Enable2FA(c *gin.Context) {
 		return
 	}
 	if !totp.Validate(code, secret) {
+		if recordPending2FAFailure(challengeID, userUUID) {
+			security.ClearCookie(c, security.TwoFactorSecretCookieName, security.LegacyTwoFactorSecretCookieName)
+		}
 		api.RespondError(c, 400, "Invalid TOTP code")
 		return
 	}

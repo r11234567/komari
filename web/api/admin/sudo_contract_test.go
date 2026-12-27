@@ -126,6 +126,10 @@ func TestCredentialLifecycleWritesRejectActiveSudo(t *testing.T) {
 	}{
 		{name: "policy", path: "/api/admin/agent-credentials/policy"},
 		{name: "reapprove", path: "/api/admin/agent-credentials/node-1/reapprove"},
+		{name: "2fa-enable", path: "/api/admin/2fa/enable"},
+		{name: "2fa-generate", path: "/api/admin/2fa/generate"},
+		{name: "oauth2-bind", path: "/api/admin/oauth2/bind"},
+		{name: "oauth2-unbind", path: "/api/admin/oauth2/unbind"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, w := makeAdminGinContext(http.MethodPost, tc.path, user, session, `{}`)
