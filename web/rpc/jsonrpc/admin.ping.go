@@ -2,10 +2,13 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"gorm.io/gorm"
 )
 
 // admin.ping.go
@@ -49,13 +52,16 @@ func adminAddPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 		Interval  int      `json:"interval"`
 	}
 	req.BindParams(&params)
-	if params.Name == "" || params.Target == "" || params.TaskType == "" || params.Interval == 0 {
-		return nil, rpc.MakeError(rpc.InvalidParams, "name, target, type and interval are required", nil)
+	name := strings.TrimSpace(params.Name)
+	target := strings.TrimSpace(params.Target)
+	taskType := strings.TrimSpace(params.TaskType)
+	if name == "" || target == "" || taskType == "" || params.Interval <= 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "name, target, type and a positive interval are required", nil)
 	}
 	if !params.DefaultOn && len(params.Clients) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "clients is required when default_on is false", nil)
 	}
-	taskID, err := tasks.AddPingTask(params.Clients, params.DefaultOn, params.Name, params.Target, params.TaskType, params.Interval)
+	taskID, err := tasks.AddPingTask(params.Clients, params.DefaultOn, name, target, taskType, params.Interval)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
@@ -85,11 +91,26 @@ func adminEditPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request data", nil)
 	}
 	for _, task := range params.Tasks {
-		if task == nil {
+		if task == nil || task.Id == 0 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request data", nil)
 		}
+		name := strings.TrimSpace(task.Name)
+		target := strings.TrimSpace(task.Target)
+		taskType := strings.TrimSpace(task.Type)
+		if name == "" || target == "" || taskType == "" || task.Interval <= 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "name, target, type and a positive interval are required", nil)
+		}
+		if !task.DefaultOn && len(task.Clients) == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "clients is required when default_on is false", nil)
+		}
+		task.Name = name
+		task.Target = target
+		task.Type = taskType
 	}
 	if err := tasks.EditPingTask(params.Tasks); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil

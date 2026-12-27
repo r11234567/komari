@@ -50,9 +50,13 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 	}
 	m.lastNotified = nextLast
 
-	// 按Interval分组任务
+	// 按Interval分组任务，跳过异常非正周期记录避免拖垮全部合法任务
 	taskGroups := make(map[int][]models.LoadNotification)
 	for _, task := range loadNotifications {
+		if task.Interval <= 0 {
+			logger.Errorf("notifier", "Skipping load notification task %d with invalid interval %d", task.Id, task.Interval)
+			continue
+		}
 		taskGroups[task.Interval] = append(taskGroups[task.Interval], task)
 	}
 

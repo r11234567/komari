@@ -87,6 +87,21 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 			}
 		}
 
+		if tx.Migrator().HasTable(&models.RescueSession{}) {
+			var rescueSessionIDs []string
+			if err := tx.Model(&models.RescueSession{}).Where("client = ?", clientUuid).Pluck("id", &rescueSessionIDs).Error; err != nil {
+				return fmt.Errorf("find client rescue sessions: %w", err)
+			}
+			if len(rescueSessionIDs) > 0 && tx.Migrator().HasTable(&models.RescueEvent{}) {
+				if err := tx.Where("session IN ?", rescueSessionIDs).Delete(&models.RescueEvent{}).Error; err != nil {
+					return fmt.Errorf("delete client rescue events: %w", err)
+				}
+			}
+			if err := tx.Where("client = ?", clientUuid).Delete(&models.RescueSession{}).Error; err != nil {
+				return fmt.Errorf("delete client rescue sessions: %w", err)
+			}
+		}
+
 		for label, model := range map[string]any{
 			"offline notifications":           &models.OfflineNotification{},
 			"traffic report notifications":    &models.TrafficReportNotification{},
@@ -106,6 +121,12 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 			"task results":                    &models.TaskResult{},
 			"installation baseline":           &models.ClientConfigBaseline{},
 			"deployment profile":              &models.ClientDeploymentProfile{},
+			"rescue helper state":             &models.ClientRescueHelper{},
+			"privileged revisions":            &models.ClientPrivilegedRevision{},
+			"privileged state":                &models.ClientPrivilegedState{},
+			"host operations":                 &models.ClientHostOperation{},
+			"privileged receipts":             &models.ClientPrivilegedReceipt{},
+			"agent refresh uses":              &models.AgentRefreshUse{},
 		} {
 			if !tx.Migrator().HasTable(model) {
 				continue

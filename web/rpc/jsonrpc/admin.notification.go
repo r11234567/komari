@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
+	"strings"
 
 	"github.com/komari-monitor/komari/database"
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -13,6 +15,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	"github.com/komari-monitor/komari/utils/notifier"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -138,17 +141,23 @@ func adminAddLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		Ratio     float32  `json:"ratio"`
 		Interval  int      `json:"interval"`
 	}
-	req.BindParams(&params)
-	if len(params.Clients) == 0 || params.Metric == "" || params.Threshold == 0 || params.Ratio == 0 || params.Interval == 0 {
+	if err := req.BindParams(&params); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request data", nil)
+	}
+	metric := strings.TrimSpace(params.Metric)
+	if len(params.Clients) == 0 || metric == "" || params.Threshold == 0 || params.Ratio == 0 || params.Interval == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "clients, metric, threshold, ratio and interval are required", nil)
+	}
+	if math.IsNaN(float64(params.Threshold)) || math.IsInf(float64(params.Threshold), 0) || params.Threshold < 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Threshold must be a finite non-negative number", nil)
 	}
 	if params.Interval > 4*60 || params.Interval <= 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Interval must be between 1 and 240 minutes", nil)
 	}
-	if params.Ratio <= 0 || params.Ratio > 1 {
+	if math.IsNaN(float64(params.Ratio)) || math.IsInf(float64(params.Ratio), 0) || params.Ratio <= 0 || params.Ratio > 1 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Ratio must be between 0 and 1", nil)
 	}
-	taskID, err := notification.AddLoadNotification(params.Clients, params.Name, params.Metric, params.Threshold, params.Ratio, params.Interval)
+	taskID, err := notification.AddLoadNotification(params.Clients, params.Name, metric, params.Threshold, params.Ratio, params.Interval)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
@@ -176,7 +185,31 @@ func adminEditLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any,
 	if err := req.BindParams(&params); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request data", nil)
 	}
+	if len(params.Notifications) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "At least one notification is required", nil)
+	}
+	for _, n := range params.Notifications {
+		if n == nil || n.Id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Notification id is required", nil)
+		}
+		if len(n.Clients) == 0 || strings.TrimSpace(n.Metric) == "" {
+			return nil, rpc.MakeError(rpc.InvalidParams, "clients and metric are required", nil)
+		}
+		if n.Interval < 1 || n.Interval > 4*60 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Interval must be between 1 and 240 minutes", nil)
+		}
+		if math.IsNaN(float64(n.Ratio)) || math.IsInf(float64(n.Ratio), 0) || n.Ratio <= 0 || n.Ratio > 1 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Ratio must be between 0 and 1", nil)
+		}
+		if math.IsNaN(float64(n.Threshold)) || math.IsInf(float64(n.Threshold), 0) || n.Threshold < 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Threshold must be a finite non-negative number", nil)
+		}
+		n.Metric = strings.TrimSpace(n.Metric)
+	}
 	if err := notification.EditLoadNotification(params.Notifications); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil

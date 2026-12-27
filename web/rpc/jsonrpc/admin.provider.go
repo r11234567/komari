@@ -194,22 +194,41 @@ func adminSetMessageSender(_ context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		return nil, rpc.MakeError(rpc.NotFound, "Provider not found: "+senderConfig.Name, nil)
 	}
 	secretFields := getSenderSecretFields(senderConfig.Name)
-	if existing, err := database.GetMessageSenderConfigByName(senderConfig.Name); err == nil && existing != nil {
+	var existing *models.MessageSenderProvider
+	if prev, err := database.GetMessageSenderConfigByName(senderConfig.Name); err == nil && prev != nil {
+		existing = prev
 		senderConfig.Addition = restoreAdditionSecrets(senderConfig.Addition, existing.Addition, secretFields)
+	}
+	if err := messageSender.ValidateProviderConfig(senderConfig.Name, senderConfig.Addition); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid message sender provider configuration: "+err.Error(), nil)
 	}
 	if err := database.SaveMessageSenderConfig(&senderConfig); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to save message sender provider configuration: "+err.Error(), nil)
 	}
 	selected, err := messageSender.ChannelSelected(senderConfig.Name)
 	if err != nil {
+		rollbackMessageSenderConfig(senderConfig.Name, existing)
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	if selected && !messageSender.NotificationChannelRegistered(senderConfig.Name) {
 		if err := messageSender.LoadProvider(senderConfig.Name, senderConfig.Addition); err != nil {
+			rollbackMessageSenderConfig(senderConfig.Name, existing)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to load message sender provider: "+err.Error(), nil)
 		}
 	}
 	return map[string]any{"message": "Message sender provider set successfully"}, nil
+}
+
+func rollbackMessageSenderConfig(name string, existing *models.MessageSenderProvider) {
+	if existing != nil {
+		if rollbackErr := database.SaveMessageSenderConfig(existing); rollbackErr != nil {
+			logger.Errorf("messageSender", "Failed to roll back message sender provider %s config: %v", name, rollbackErr)
+		}
+		return
+	}
+	if rollbackErr := database.DeleteMessageSenderConfigByName(name); rollbackErr != nil {
+		logger.Errorf("messageSender", "Failed to remove message sender provider %s config during rollback: %v", name, rollbackErr)
+	}
 }
 
 func adminGetOidc(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
