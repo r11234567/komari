@@ -57,7 +57,14 @@ func CheckExpire() {
 	}
 }
 
+const maxExpireNotificationLeadDays = 3650
+
 func formatExpireNotificationMessage(clientsAll []models.Client, checkTime time.Time, notificationLeadDays int) string {
+	if notificationLeadDays < 0 {
+		notificationLeadDays = 0
+	} else if notificationLeadDays > maxExpireNotificationLeadDays {
+		notificationLeadDays = maxExpireNotificationLeadDays
+	}
 	notificationThreshold := checkTime.Add(time.Duration(notificationLeadDays) * 24 * time.Hour)
 	var message string
 	for _, client := range clientsAll {

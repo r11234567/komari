@@ -353,7 +353,10 @@ func invalidBillingParams(err error) *rpc.JsonRpcError {
 }
 
 func billingRPCError(err error) *rpc.JsonRpcError {
-	if errors.Is(err, billing.ErrInvalidInput) || errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return rpc.MakeError(rpc.NotFound, err.Error(), nil)
+	}
+	if errors.Is(err, billing.ErrInvalidInput) {
 		return invalidBillingParams(err)
 	}
 	return rpc.MakeError(rpc.InternalError, err.Error(), nil)

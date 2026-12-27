@@ -14,6 +14,10 @@ const (
 	PriceSourceMigration  = "migration"
 	PriceSourceClientEdit = "client_edit"
 	PriceSourceRenewal    = "renewal"
+
+	// MaxBillingCycleDays caps recurring billing cycles to 100 years, safely below
+	// the int64 nanosecond overflow threshold (~106,751 days).
+	MaxBillingCycleDays = 36500
 )
 
 func EnsureInitialPriceVersions(db *gorm.DB, effectiveAt time.Time) error {
@@ -183,6 +187,9 @@ func clientAfterBillingUpdate(existing models.Client, updates map[string]interfa
 		if cycle < 0 && cycle != -1 {
 			return models.Client{}, false, fmt.Errorf("billing_cycle must be non-negative or -1")
 		}
+		if cycle > MaxBillingCycleDays {
+			return models.Client{}, false, fmt.Errorf("billing_cycle must not exceed %d days", MaxBillingCycleDays)
+		}
 		next.BillingCycle = cycle
 	}
 	if value, ok := updates["currency"]; ok {
@@ -250,7 +257,7 @@ func numericFloat64(value interface{}) (float64, error) {
 
 func numericInt(value interface{}) (int, error) {
 	floatValue, err := numericFloat64(value)
-	if err != nil || math.Trunc(floatValue) != floatValue || floatValue < math.MinInt || floatValue > math.MaxInt {
+	if err != nil || math.Trunc(floatValue) != floatValue || floatValue < math.MinInt || floatValue >= math.Exp2(63) {
 		return 0, fmt.Errorf("must be an integer")
 	}
 	return int(floatValue), nil

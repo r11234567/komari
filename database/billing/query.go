@@ -1289,7 +1289,7 @@ func finiteRemainingDays(expiredAt *time.Time, now time.Time) *int {
 }
 
 func remainingValue(version models.BillingPriceVersion, currency string, rates map[string]string, now time.Time) (*string, *int) {
-	if version.ExpiredAt == nil || version.PriceMicros <= 0 || version.BillingCycleDays <= 0 {
+	if version.ExpiredAt == nil || version.PriceMicros <= 0 || version.BillingCycleDays <= 0 || version.BillingCycleDays > MaxBillingCycleDays {
 		return nil, nil
 	}
 	if isLongTermExpiry(version.ExpiredAt) {
@@ -1327,7 +1327,7 @@ func RemainingByClient(ctx context.Context, db *gorm.DB, now time.Time) (map[str
 	}
 	out := make(map[string]RemainingAmount, len(versions))
 	for _, version := range versions {
-		if !version.CurrencyValid || version.PriceMicros <= 0 || version.BillingCycleDays <= 0 {
+		if !version.CurrencyValid || version.PriceMicros <= 0 || version.BillingCycleDays <= 0 || version.BillingCycleDays > MaxBillingCycleDays {
 			continue
 		}
 		value, _ := remainingValue(version, version.Currency, rates, now)

@@ -384,6 +384,9 @@ func buildDashboardBillingAlerts(clientList []models.Client, now time.Time) dash
 	if !enabled || leadDays < 0 {
 		return dashboardAlertSummary{}
 	}
+	if leadDays > maxExpireNotificationLeadDays {
+		leadDays = maxExpireNotificationLeadDays
+	}
 	deadline := now.AddDate(0, 0, leadDays)
 	result := dashboardAlertSummary{}
 	var nearest *models.Client

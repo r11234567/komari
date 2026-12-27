@@ -165,6 +165,18 @@ func recordOnlineConnection(state *notificationState, connectionID int64) (notif
 	return true, false
 }
 
+const maxOfflineGracePeriodSeconds = 604800
+
+func normalizeOfflineGracePeriod(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 5 * time.Minute // 默认宽限期
+	}
+	if seconds > maxOfflineGracePeriodSeconds {
+		return maxOfflineGracePeriodSeconds * time.Second
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // OfflineNotification 在启用通知且未在宽限期内发送的情况下，发送客户端离线通知。
 func OfflineNotification(clientID string, endedConnectionID int64) {
 	client, err := clients.GetClientByUUID(clientID)
@@ -177,10 +189,7 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		return
 	}
 
-	gracePeriod := time.Duration(notiConf.GracePeriod) * time.Second
-	if gracePeriod <= 0 {
-		gracePeriod = 5 * time.Minute // 默认宽限期
-	}
+	gracePeriod := normalizeOfflineGracePeriod(notiConf.GracePeriod)
 
 	now := time.Now().UTC()
 	state := getOrInitState(clientID)
