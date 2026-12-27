@@ -107,7 +107,7 @@ func (t *Telemetry) ChartInterval(ctx context.Context, q Query, now time.Time, r
 // the actual answerable window once, shared by both public protocols.
 func (t *Telemetry) PlanChart(ctx context.Context, q Query, now time.Time, points, retentionDays int) (Query, time.Duration, error) {
 	if retentionDays > 0 {
-		q.Start = minTime(maxTelemetryTime(q.Start, now.Add(-time.Duration(retentionDays)*24*time.Hour)), q.End)
+		q.Start = minTime(maxTelemetryTime(q.Start, now.Add(-RetentionDuration(retentionDays))), q.End)
 	}
 	return t.PlanChartInterval(ctx, q, now, TelemetryChartInterval(q.End.Sub(q.Start), points), retentionDays)
 }
@@ -116,7 +116,7 @@ func (t *Telemetry) PlanChart(ctx context.Context, q Query, now time.Time, point
 // Both protocols and CSV must respect the same retained source precision.
 func (t *Telemetry) PlanChartInterval(ctx context.Context, q Query, now time.Time, requested time.Duration, retentionDays int) (Query, time.Duration, error) {
 	if retentionDays > 0 {
-		q.Start = maxTelemetryTime(q.Start, now.Add(-time.Duration(retentionDays)*24*time.Hour))
+		q.Start = maxTelemetryTime(q.Start, now.Add(-RetentionDuration(retentionDays)))
 		q.Start = minTime(q.Start, q.End)
 	}
 	interval, err := t.ChartInterval(ctx, q, now, requested)

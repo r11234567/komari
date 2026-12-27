@@ -121,7 +121,7 @@ func (s *Store) compactMetric(ctx context.Context, metricName string, now time.T
 	if !policy.Enabled() {
 		return 0, nil
 	}
-	effectivePolicy := policy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	effectivePolicy := policy.withMetricRetention(RetentionDuration(def.RetentionDays))
 	obsoleteIntervals := rollupIntervalsOutsidePolicy(policy.Tiers, effectivePolicy.Tiers)
 	policy = effectivePolicy
 	now = now.UTC()

@@ -287,12 +287,18 @@ func adminTestGeoip(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 	var params struct {
 		IP string `json:"ip"`
 	}
-	req.BindParams(&params)
-	ip := params.IP
+	if err := req.BindParams(&params); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid GeoIP request: "+err.Error(), nil)
+	}
+	ip := strings.TrimSpace(params.IP)
 	if ip == "" {
 		if meta := rpc.MetaFromContext(ctx); meta != nil {
-			ip = meta.RemoteIP
+			ip = strings.TrimSpace(meta.RemoteIP)
 		}
+	}
+	parsedIP := net.ParseIP(ip)
+	if parsedIP == nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid IP address", nil)
 	}
 	cfg, err := config.GetAs[bool](config.GeoIpEnabledKey, false)
 	if err != nil {
@@ -301,7 +307,7 @@ func adminTestGeoip(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 	if !cfg {
 		return nil, rpc.MakeError(rpc.InvalidParams, "GeoIP is not enabled in the configuration.", nil)
 	}
-	record, err := geoip.GetGeoInfo(net.ParseIP(ip))
+	record, err := geoip.GetGeoInfo(parsedIP)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get GeoIP record: "+err.Error(), nil)
 	}

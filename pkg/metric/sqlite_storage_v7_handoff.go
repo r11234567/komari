@@ -30,7 +30,7 @@ func (s *Store) migrateSQLiteV7TierHandoff(ctx context.Context, now time.Time) (
 	s.reportMigrationProgress(MigrationPhaseHandoffTiers, 0, int64(len(definitions)), 0)
 	var migrated int64
 	for index, definition := range definitions {
-		policy := s.cfg.RollupPolicy.withMetricRetention(time.Duration(definition.RetentionDays) * 24 * time.Hour)
+		policy := s.cfg.RollupPolicy.withMetricRetention(RetentionDuration(definition.RetentionDays))
 		if definition.RetentionDays <= 0 || len(policy.Tiers) == 0 {
 			s.reportMigrationProgress(MigrationPhaseHandoffTiers, int64(index+1), int64(len(definitions)), migrated)
 			continue

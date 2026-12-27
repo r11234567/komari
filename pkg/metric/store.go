@@ -819,7 +819,7 @@ func (s *Store) DeleteMetric(ctx context.Context, name string) error {
 
 // UpdateMetricRetention updates one metric's retention policy without deleting
 // its existing data. A value of zero disables subsequent persistence. Negative
-// values are invalid.
+// values or values above MaxRetentionDays are invalid.
 func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentionDays int) (Definition, error) {
 	if err := s.ensureOpen(); err != nil {
 		return Definition{}, err
@@ -828,8 +828,8 @@ func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentio
 	if name == "" {
 		return Definition{}, fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
 	}
-	if retentionDays < 0 {
-		return Definition{}, fmt.Errorf("%w: retention days cannot be negative", ErrInvalidArgument)
+	if err := ValidateRetentionDays(retentionDays); err != nil {
+		return Definition{}, err
 	}
 
 	s.retentionMu.Lock()
@@ -865,7 +865,7 @@ func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentio
 
 // SetMetricRetention updates one metric's retention policy. A value of zero
 // disables persistence for that metric and removes its raw and rollup data.
-// Negative values are invalid.
+// Negative values or values above MaxRetentionDays are invalid.
 func (s *Store) SetMetricRetention(ctx context.Context, name string, retentionDays int) (Definition, error) {
 	if err := s.ensureOpen(); err != nil {
 		return Definition{}, err
@@ -874,8 +874,8 @@ func (s *Store) SetMetricRetention(ctx context.Context, name string, retentionDa
 	if name == "" {
 		return Definition{}, fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
 	}
-	if retentionDays < 0 {
-		return Definition{}, fmt.Errorf("%w: retention days cannot be negative", ErrInvalidArgument)
+	if err := ValidateRetentionDays(retentionDays); err != nil {
+		return Definition{}, err
 	}
 
 	s.retentionMu.Lock()
@@ -2309,7 +2309,7 @@ func (s *Store) CleanupExpiredMetricStep(ctx context.Context, metricName string,
 	if !complete {
 		return total, false, nil
 	}
-	policy := s.cfg.RollupPolicy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	policy := s.cfg.RollupPolicy.withMetricRetention(RetentionDuration(def.RetentionDays))
 	if def.RetentionDays == 0 {
 		// Zero retention means delete all materialized data. Do not leave the
 		// configured tier windows active, otherwise old rollups would survive a
@@ -2472,7 +2472,7 @@ func (s *Store) cleanupExpiredRollupsMetric(ctx context.Context, def Definition,
 	if s.sqlitePingMerged && def.Name == sqliteVirtualPingLossMetric {
 		return 0, nil
 	}
-	policy := s.cfg.RollupPolicy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	policy := s.cfg.RollupPolicy.withMetricRetention(RetentionDuration(def.RetentionDays))
 	obsolete, err := s.deleteRollupsOutsidePolicy(ctx, def.Name, policy)
 	if err != nil {
 		return 0, err

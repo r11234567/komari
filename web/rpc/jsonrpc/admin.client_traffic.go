@@ -2,13 +2,16 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"gorm.io/gorm"
 )
 
 func init() {
@@ -32,6 +35,10 @@ func adminGetClientDailyTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (a
 	if err := req.BindParams(&params); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid traffic request: "+err.Error(), nil)
 	}
+	params.UUID = strings.TrimSpace(params.UUID)
+	if params.UUID == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "uuid is required", nil)
+	}
 	days := trafficledger.DashboardHistoryDays
 	if params.Days != "" {
 		parsed, err := strconv.Atoi(params.Days)
@@ -43,7 +50,10 @@ func adminGetClientDailyTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (a
 	db := dbcore.GetDBInstance()
 	var client models.Client
 	if err := db.WithContext(ctx).Select("uuid", "name", "traffic_limit", "traffic_limit_type").Where("uuid = ?", params.UUID).First(&client).Error; err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Unknown server", nil)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, "Unknown server", nil)
+		}
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to look up server: "+err.Error(), nil)
 	}
 	now := time.Now().UTC()
 	today := trafficledger.BeijingDay(now)
