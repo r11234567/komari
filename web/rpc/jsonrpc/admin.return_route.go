@@ -3,12 +3,14 @@ package jsonrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils"
+	"gorm.io/gorm"
 )
 
 func init() {
@@ -85,6 +87,9 @@ func adminEditReturnRouteTask(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	if err := tasks.EditReturnRouteTask(&task); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	return nil, nil
@@ -96,6 +101,9 @@ func adminBatchEditReturnRouteTasks(_ context.Context, req *rpc.JsonRpcRequest) 
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	if err := tasks.EditReturnRouteTasksBatch(params); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	return nil, nil
@@ -108,7 +116,15 @@ func adminDeleteReturnRouteTask(_ context.Context, req *rpc.JsonRpcRequest) (any
 	if err := req.BindParams(&params); err != nil || len(params.IDs) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "ids are required", nil)
 	}
+	for _, id := range params.IDs {
+		if id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "task id must be positive", nil)
+		}
+	}
 	if err := tasks.DeleteReturnRouteTasks(params.IDs); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil
@@ -123,7 +139,10 @@ func adminProbeReturnRouteNow(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 	}
 	var task models.ReturnRouteTask
 	if err := dbcore.GetDBInstance().First(&task, params.ID).Error; err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
+		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	if !task.Enabled {
 		return nil, rpc.MakeError(rpc.InvalidParams, "task is disabled", nil)

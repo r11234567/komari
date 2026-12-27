@@ -27,7 +27,26 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+func ClientExists(clientUUID string) (bool, error) {
+	if clientUUID == "" {
+		return false, nil
+	}
+	var count int64
+	if err := dbcore.GetDBInstance().Model(&models.Client{}).Where("uuid = ?", clientUUID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 func DeleteClient(clientUuid string) error {
+	db := dbcore.GetDBInstance()
+	var count int64
+	if err := db.Model(&models.Client{}).Where("uuid = ?", clientUuid).Count(&count).Error; err != nil {
+		return fmt.Errorf("find client: %w", err)
+	}
+	if count == 0 {
+		return gorm.ErrRecordNotFound
+	}
 	metricstore.BlockEntityWrites(clientUuid)
 	deleted := false
 	defer func() {
@@ -39,7 +58,6 @@ func DeleteClient(clientUuid string) error {
 	if err := metricstore.DeleteEntity(context.Background(), clientUuid); err != nil {
 		return err
 	}
-	db := dbcore.GetDBInstance()
 	pingTasksChanged, err := deleteClient(db, clientUuid)
 	if err != nil {
 		return err
