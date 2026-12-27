@@ -3,6 +3,7 @@ package clients
 import (
 	"errors"
 	"github.com/google/uuid"
+	"github.com/komari-monitor/komari/database/billing"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -34,7 +35,7 @@ func TestExpiryWallClockValidationPreservationAndConcurrentRenewal(t *testing.T)
 	require.NoError(t, db.First(&client, "uuid = ?", "expiry").Error)
 	require.Equal(t, "2026-11-01T14:30:45Z", client.ExpiredAt.UTC().Format(time.RFC3339))
 	// A stale renewal must not overwrite an administrator's newer timestamp.
-	err = saveClient(db, map[string]interface{}{"uuid": "expiry", "expired_at": stamp.AddDate(0, 1, 0), "_match_expired_at": stamp})
+	err = saveClientWithSource(db, map[string]interface{}{"uuid": "expiry", "expired_at": stamp.AddDate(0, 1, 0), "_match_expired_at": stamp}, billing.PriceSourceRenewal)
 	require.True(t, errors.Is(err, ErrExpiryAlreadyChanged), "%v", err)
 	require.NoError(t, saveClient(db, map[string]interface{}{"uuid": "expiry", "expired_at": nil}))
 	client = models.Client{}

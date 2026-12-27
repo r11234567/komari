@@ -2,7 +2,9 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -13,24 +15,77 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+var ErrInvalidNotificationParams = errors.New("invalid notification parameters")
+
 const (
 	dailyReportRetentionDays = trafficledger.MetricSafetyRetentionDays
 )
 
+// EnsureClientsExist verifies every non-empty UUID in uuids exists in the clients table.
+func EnsureClientsExist(db *gorm.DB, uuids []string) error {
+	unique := make([]string, 0, len(uuids))
+	seen := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		uuid := strings.TrimSpace(raw)
+		if uuid == "" {
+			return fmt.Errorf("%w: client UUID cannot be empty", ErrInvalidNotificationParams)
+		}
+		if _, ok := seen[uuid]; ok {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		unique = append(unique, uuid)
+	}
+	if len(unique) == 0 {
+		return fmt.Errorf("%w: at least one client UUID is required", ErrInvalidNotificationParams)
+	}
+	var found []string
+	if err := db.Model(&models.Client{}).Where("uuid IN ?", unique).Pluck("uuid", &found).Error; err != nil {
+		return err
+	}
+	if len(found) != len(unique) {
+		return fmt.Errorf("client not found: %w", gorm.ErrRecordNotFound)
+	}
+	return nil
+}
+
+func normalizeNotificationUUIDs(uuids []string) ([]string, error) {
+	if len(uuids) == 0 {
+		return nil, fmt.Errorf("%w: at least one client UUID is required", ErrInvalidNotificationParams)
+	}
+	unique := make([]string, 0, len(uuids))
+	seen := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		uuid := strings.TrimSpace(raw)
+		if uuid == "" {
+			return nil, fmt.Errorf("%w: client UUID cannot be empty", ErrInvalidNotificationParams)
+		}
+		if _, ok := seen[uuid]; ok {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		unique = append(unique, uuid)
+	}
+	return unique, nil
+}
+
 func validateTrafficReportNotification(notification models.TrafficReportNotification) error {
-	if notification.Client == "" {
-		return fmt.Errorf("client UUID cannot be empty")
+	if strings.TrimSpace(notification.Client) == "" {
+		return fmt.Errorf("%w: client UUID cannot be empty", ErrInvalidNotificationParams)
 	}
 	if notification.Enable && !notification.Daily && !notification.Weekly && !notification.Monthly {
-		return fmt.Errorf("at least one cadence must be selected when enabling traffic reports")
+		return fmt.Errorf("%w: at least one cadence must be selected when enabling traffic reports", ErrInvalidNotificationParams)
 	}
 	if notification.Enable && !notification.IncludeTraffic && !notification.IncludeBilling {
-		return fmt.Errorf("at least one report content type must be selected when enabling traffic reports")
+		return fmt.Errorf("%w: at least one report content type must be selected when enabling traffic reports", ErrInvalidNotificationParams)
 	}
 	return nil
 }
 
 func ValidateTrafficReportNotifications(notifications []models.TrafficReportNotification) error {
+	if len(notifications) == 0 {
+		return fmt.Errorf("%w: at least one notification is required", ErrInvalidNotificationParams)
+	}
 	for _, notification := range notifications {
 		if err := validateTrafficReportNotification(notification); err != nil {
 			return err
@@ -40,8 +95,9 @@ func ValidateTrafficReportNotifications(notifications []models.TrafficReportNoti
 }
 
 func buildEnabledTrafficReportNotifications(uuids []string, existing []models.TrafficReportNotification) ([]models.TrafficReportNotification, error) {
-	if len(uuids) == 0 {
-		return nil, fmt.Errorf("at least one client UUID is required")
+	unique, err := normalizeNotificationUUIDs(uuids)
+	if err != nil {
+		return nil, err
 	}
 
 	existingByClient := make(map[string]models.TrafficReportNotification, len(existing))
@@ -49,17 +105,14 @@ func buildEnabledTrafficReportNotifications(uuids []string, existing []models.Tr
 		existingByClient[notification.Client] = notification
 	}
 
-	notifications := make([]models.TrafficReportNotification, 0, len(uuids))
-	for _, uuid := range uuids {
-		if uuid == "" {
-			return nil, fmt.Errorf("client UUID cannot be empty")
-		}
+	notifications := make([]models.TrafficReportNotification, 0, len(unique))
+	for _, uuid := range unique {
 		existingNotification, ok := existingByClient[uuid]
 		if !ok || (!existingNotification.Daily && !existingNotification.Weekly && !existingNotification.Monthly) {
-			return nil, fmt.Errorf("at least one cadence must be selected when enabling traffic reports")
+			return nil, fmt.Errorf("%w: at least one cadence must be selected when enabling traffic reports", ErrInvalidNotificationParams)
 		}
 		if !existingNotification.IncludeTraffic && !existingNotification.IncludeBilling {
-			return nil, fmt.Errorf("at least one report content type must be selected when enabling traffic reports")
+			return nil, fmt.Errorf("%w: at least one report content type must be selected when enabling traffic reports", ErrInvalidNotificationParams)
 		}
 		notifications = append(notifications, models.TrafficReportNotification{
 			Client: uuid,
@@ -83,8 +136,18 @@ func EditTrafficReportNotifications(notifications []models.TrafficReportNotifica
 	if err := ValidateTrafficReportNotifications(notifications); err != nil {
 		return err
 	}
+	normalized := make([]models.TrafficReportNotification, len(notifications))
+	uuids := make([]string, len(notifications))
+	for i, n := range notifications {
+		n.Client = strings.TrimSpace(n.Client)
+		normalized[i] = n
+		uuids[i] = n.Client
+	}
 	db := dbcore.GetDBInstance()
-	if err := upsertTrafficReportNotifications(db, notifications); err != nil {
+	if err := EnsureClientsExist(db, uuids); err != nil {
+		return err
+	}
+	if err := upsertTrafficReportNotifications(db, normalized); err != nil {
 		return err
 	}
 	return EnsureTrafficReportMetricRetention(context.Background())
@@ -118,16 +181,20 @@ func upsertTrafficReportNotifications(db *gorm.DB, notifications []models.Traffi
 
 // EnableTrafficReportNotifications 批量启用（仅更新 enable 字段）
 func EnableTrafficReportNotifications(uuids []string) error {
-	if len(uuids) == 0 {
-		return fmt.Errorf("at least one client UUID is required")
+	unique, err := normalizeNotificationUUIDs(uuids)
+	if err != nil {
+		return err
 	}
 
 	db := dbcore.GetDBInstance()
-	var existing []models.TrafficReportNotification
-	if err := db.Where("client IN ?", uuids).Find(&existing).Error; err != nil {
+	if err := EnsureClientsExist(db, unique); err != nil {
 		return err
 	}
-	notifications, err := buildEnabledTrafficReportNotifications(uuids, existing)
+	var existing []models.TrafficReportNotification
+	if err := db.Where("client IN ?", unique).Find(&existing).Error; err != nil {
+		return err
+	}
+	notifications, err := buildEnabledTrafficReportNotifications(unique, existing)
 	if err != nil {
 		return err
 	}
@@ -145,15 +212,16 @@ func EnableTrafficReportNotifications(uuids []string) error {
 
 // DisableTrafficReportNotifications 批量禁用
 func DisableTrafficReportNotifications(uuids []string) error {
-	if len(uuids) == 0 {
-		return fmt.Errorf("at least one client UUID is required")
+	unique, err := normalizeNotificationUUIDs(uuids)
+	if err != nil {
+		return err
 	}
 	db := dbcore.GetDBInstance()
-	var notifications []models.TrafficReportNotification
-	for _, uuid := range uuids {
-		if uuid == "" {
-			return fmt.Errorf("client UUID cannot be empty")
-		}
+	if err := EnsureClientsExist(db, unique); err != nil {
+		return err
+	}
+	notifications := make([]models.TrafficReportNotification, 0, len(unique))
+	for _, uuid := range unique {
 		notifications = append(notifications, models.TrafficReportNotification{
 			Client: uuid,
 			Enable: false,

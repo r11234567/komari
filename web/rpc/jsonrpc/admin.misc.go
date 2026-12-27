@@ -638,9 +638,12 @@ func toInt(v any, fallback int) int {
 }
 
 func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-
-	records.DeleteAll()
-	tasks.DeleteAllPingRecords()
+	if err := records.DeleteAll(); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete records: "+err.Error(), nil)
+	}
+	if err := tasks.DeleteAllPingRecords(); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete ping records: "+err.Error(), nil)
+	}
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, "clear all records", "info")
 	return nil, nil
