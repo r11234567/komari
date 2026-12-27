@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -241,6 +242,8 @@ func adminListOfflineNotifications(_ context.Context, _ *rpc.JsonRpcRequest) (an
 	return notifications, nil
 }
 
+const maxOfflineGracePeriodSeconds = 604800
+
 func adminEditOfflineNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var notifications []models.OfflineNotification
 	if err := req.BindParams(&notifications); err != nil {
@@ -255,8 +258,8 @@ func adminEditOfflineNotification(_ context.Context, req *rpc.JsonRpcRequest) (a
 		if notifications[i].Client == "" {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Client UUID cannot be empty", nil)
 		}
-		if notifications[i].GracePeriod <= 0 {
-			return nil, rpc.MakeError(rpc.InvalidParams, "GracePeriod must be a positive integer", nil)
+		if notifications[i].GracePeriod <= 0 || notifications[i].GracePeriod > maxOfflineGracePeriodSeconds {
+			return nil, rpc.MakeError(rpc.InvalidParams, fmt.Sprintf("GracePeriod must be between 1 and %d seconds", maxOfflineGracePeriodSeconds), nil)
 		}
 		uuids[i] = notifications[i].Client
 	}

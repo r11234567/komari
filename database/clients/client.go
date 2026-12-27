@@ -962,6 +962,9 @@ func parseClientBillingCycle(value interface{}) (int, error) {
 	if cycle < 0 && cycle != -1 {
 		return 0, fmt.Errorf("billing_cycle must be non-negative or -1")
 	}
+	if cycle > billing.MaxBillingCycleDays {
+		return 0, fmt.Errorf("billing_cycle must not exceed %d days", billing.MaxBillingCycleDays)
+	}
 	return cycle, nil
 }
 

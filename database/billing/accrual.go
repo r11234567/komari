@@ -153,6 +153,9 @@ func accrualEntryForInterval(db *gorm.DB, version models.BillingPriceVersion, in
 	if !end.After(start) {
 		return models.BillingEntry{}, false, nil
 	}
+	if version.BillingCycleDays <= 0 || version.BillingCycleDays > MaxBillingCycleDays {
+		return models.BillingEntry{}, false, fmt.Errorf("calculate accrual for price version %d: billing_cycle_days %d out of range", version.ID, version.BillingCycleDays)
+	}
 	seconds := end.Sub(start).Nanoseconds()
 	cycleNanos := int64(version.BillingCycleDays) * int64(24*time.Hour)
 	amount, err := multiplyRatio(version.PriceMicros, seconds, cycleNanos)

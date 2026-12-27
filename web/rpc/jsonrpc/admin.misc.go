@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -332,25 +333,29 @@ var dedicatedEndpointSettingsKeys = map[string]string{
 	config.PluginMarketSourcesKey:                         "use the market sources endpoint",
 }
 
+const maxExpireNotificationLeadDays = 3650
+
+var errInvalidMetricConfigInput = errors.New("invalid metric store config")
+
 func normalizeExpireNotificationLeadDays(value any) (int, bool) {
 	var parsed float64
 	switch typed := value.(type) {
 	case int:
-		return typed, typed >= 0
+		return typed, typed >= 0 && typed <= maxExpireNotificationLeadDays
 	case int32:
-		return int(typed), typed >= 0
+		return int(typed), typed >= 0 && typed <= maxExpireNotificationLeadDays
 	case int64:
-		if typed < 0 || typed > math.MaxInt {
+		if typed < 0 || typed > maxExpireNotificationLeadDays {
 			return 0, false
 		}
 		return int(typed), true
 	case uint:
-		if uint64(typed) > math.MaxInt {
+		if uint64(typed) > maxExpireNotificationLeadDays {
 			return 0, false
 		}
 		return int(typed), true
 	case uint64:
-		if typed > math.MaxInt {
+		if typed > maxExpireNotificationLeadDays {
 			return 0, false
 		}
 		return int(typed), true
@@ -365,7 +370,7 @@ func normalizeExpireNotificationLeadDays(value any) (int, bool) {
 	default:
 		return 0, false
 	}
-	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || math.Trunc(parsed) != parsed || parsed < 0 || parsed > float64(math.MaxInt) {
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || math.Trunc(parsed) != parsed || parsed < 0 || parsed > maxExpireNotificationLeadDays {
 		return 0, false
 	}
 	return int(parsed), true
@@ -520,7 +525,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if rawDays, ok := cfg[config.ExpireNotificationLeadDaysKey]; ok {
 		days, ok := normalizeExpireNotificationLeadDays(rawDays)
 		if !ok {
-			return nil, rpc.MakeError(rpc.InvalidParams, "expire_notification_lead_days must be a non-negative integer", nil)
+			return nil, rpc.MakeError(rpc.InvalidParams, fmt.Sprintf("expire_notification_lead_days must be an integer between 0 and %d", maxExpireNotificationLeadDays), nil)
 		}
 		cfg[config.ExpireNotificationLeadDaysKey] = days
 	}
@@ -595,6 +600,9 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 
 		merged, err := mergedMetricConfig(cfg)
 		if err != nil {
+			if errors.Is(err, errInvalidMetricConfigInput) {
+				return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+			}
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to resolve metric store config: "+err.Error(), nil)
 		}
 		testCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -728,20 +736,26 @@ func mergedMetricConfig(cfg map[string]interface{}) (*metricstore.MetricStoreCon
 	}
 
 	if v, ok := cfg[metricstore.MetricDBDriverKey]; ok {
-		if s, ok := v.(string); ok {
-			merged.Driver = s
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s must be a string", errInvalidMetricConfigInput, metricstore.MetricDBDriverKey)
 		}
+		merged.Driver = s
 	}
 
 	if v, ok := cfg[metricstore.MetricDBDSNKey]; ok {
-		if s, ok := v.(string); ok {
-			merged.DSN = s
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s must be a string", errInvalidMetricConfigInput, metricstore.MetricDBDSNKey)
 		}
+		merged.DSN = s
 	}
 	if v, ok := cfg[metricstore.MetricTablePrefixKey]; ok {
-		if s, ok := v.(string); ok {
-			merged.TablePrefix = s
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s must be a string", errInvalidMetricConfigInput, metricstore.MetricTablePrefixKey)
 		}
+		merged.TablePrefix = s
 	}
 	if v, ok := cfg[metricstore.MetricMaxOpenConnsKey]; ok {
 		merged.MaxOpenConns = toInt(v, merged.MaxOpenConns)
@@ -757,10 +771,10 @@ func mergedMetricConfig(cfg map[string]interface{}) (*metricstore.MetricStoreCon
 	}
 	data, err := json.Marshal(telemetry)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errInvalidMetricConfigInput, err)
 	}
 	if err = json.Unmarshal(data, merged); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errInvalidMetricConfigInput, err)
 	}
 
 	return merged, nil
