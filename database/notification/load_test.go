@@ -19,7 +19,11 @@ func newLoadNotificationTestDB(t *testing.T) *gorm.DB {
 	dsn := fmt.Sprintf("file:load-notif-%d?mode=memory&cache=shared", time.Now().UnixNano())
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&models.LoadNotification{}))
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.LoadNotification{}))
+	require.NoError(t, db.Create(&[]models.Client{
+		{UUID: "node-1", Token: "tok-1", Name: "Node 1"},
+		{UUID: "node-2", Token: "tok-2", Name: "Node 2"},
+	}).Error)
 	return db
 }
 
