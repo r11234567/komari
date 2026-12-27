@@ -71,10 +71,14 @@ func (s *pluginService) ClearPluginLogs(ctx context.Context, req *connect.Reques
 	if err != nil {
 		return nil, err
 	}
-	if err := pluginapp.ClearLogs(req.Msg.ShortName); err != nil {
+	short, err := requiredPluginShort(req.Msg.ShortName)
+	if err != nil {
+		return nil, err
+	}
+	if err := pluginapp.ClearLogs(short); err != nil {
 		return nil, pluginGatewayConnectError(err)
 	}
-	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "clear plugin logs:"+req.Msg.ShortName, "info")
+	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "clear plugin logs:"+short, "info")
 	return connect.NewResponse(&pluginv1.ClearPluginLogsResponse{}), nil
 }
 
@@ -137,6 +141,9 @@ func requiredPluginShort(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", connectError(connect.CodeInvalidArgument, errors.New("plugin short name is required"))
+	}
+	if !pluginapp.ValidShort(value) {
+		return "", connectError(connect.CodeInvalidArgument, plugingateway.ErrInvalidShort)
 	}
 	return value, nil
 }
@@ -264,7 +271,7 @@ func pluginGatewayConnectError(err error) error {
 	switch {
 	case errors.Is(err, plugingateway.ErrPermissionDenied):
 		code = connect.CodePermissionDenied
-	case errors.Is(err, plugingateway.ErrShortRequired):
+	case errors.Is(err, plugingateway.ErrShortRequired), errors.Is(err, plugingateway.ErrInvalidShort):
 		code = connect.CodeInvalidArgument
 	case errors.Is(err, pluginapp.ErrNotInstalled), errors.Is(err, plugingateway.ErrManifestLookup):
 		code = connect.CodeNotFound

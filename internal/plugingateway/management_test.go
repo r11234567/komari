@@ -40,6 +40,14 @@ func TestManagementValidatesNamesAndCancellation(t *testing.T) {
 	if _, _, err := Configuration(ctx, ""); !errors.Is(err, ErrShortRequired) {
 		t.Fatalf("blank config: %v", err)
 	}
+	for _, invalid := range []string{"../../etc", "../invalid-name", "default", "bad/name", "bad\\name"} {
+		if _, err := Logs(ctx, invalid); !errors.Is(err, ErrInvalidShort) {
+			t.Fatalf("logs(%q): got %v, want ErrInvalidShort", invalid, err)
+		}
+		if _, _, err := Configuration(ctx, invalid); !errors.Is(err, ErrInvalidShort) {
+			t.Fatalf("config(%q): got %v, want ErrInvalidShort", invalid, err)
+		}
+	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if err := Delete(canceled, "example"); !errors.Is(err, context.Canceled) {
@@ -65,7 +73,7 @@ func TestPluginLifecycleRequiresOperationProofAndHumanIdentity(t *testing.T) {
 
 func TestManifestLookupPreservesErrorClassification(t *testing.T) {
 	ctx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: rpc.NewUserPrincipal("user")})
-	_, _, err := Configuration(ctx, "../invalid-name")
+	_, _, err := Configuration(ctx, "missing-plugin")
 	if !errors.Is(err, ErrManifestLookup) {
 		t.Fatalf("manifest error lost classification: %v", err)
 	}
