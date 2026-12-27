@@ -327,29 +327,46 @@ func uniqueReturnRouteTaskIDs(ids []uint) []uint {
 }
 
 func DeleteReturnRouteTasks(ids []uint) error {
+	if err := deleteReturnRouteTasks(dbcore.GetDBInstance(), ids); err != nil {
+		return err
+	}
+	_ = ReloadReturnRouteSchedule()
+	return nil
+}
+
+func deleteReturnRouteTasks(db *gorm.DB, ids []uint) error {
 	if len(ids) == 0 {
 		return fmt.Errorf("task id is required")
 	}
-	err := dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("task_id IN ?", ids).Delete(&models.ReturnRouteEvent{}).Error; err != nil {
+	for _, id := range ids {
+		if id == 0 {
+			return fmt.Errorf("task id must be positive")
+		}
+	}
+	unique := uniqueReturnRouteTaskIDs(ids)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var existingCount int64
+		if err := tx.Model(&models.ReturnRouteTask{}).Where("id IN ?", unique).Count(&existingCount).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("task_id IN ?", ids).Delete(&models.ReturnRouteStatus{}).Error; err != nil {
+		if existingCount != int64(len(unique)) {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Where("task_id IN ?", unique).Delete(&models.ReturnRouteEvent{}).Error; err != nil {
 			return err
 		}
-		result := tx.Where("id IN ?", ids).Delete(&models.ReturnRouteTask{})
+		if err := tx.Where("task_id IN ?", unique).Delete(&models.ReturnRouteStatus{}).Error; err != nil {
+			return err
+		}
+		result := tx.Where("id IN ?", unique).Delete(&models.ReturnRouteTask{})
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
+		if result.RowsAffected != int64(len(unique)) {
 			return gorm.ErrRecordNotFound
 		}
 		return nil
 	})
-	if err == nil {
-		_ = ReloadReturnRouteSchedule()
-	}
-	return err
 }
 
 func GetReturnRouteOverview() (ReturnRouteOverview, error) {

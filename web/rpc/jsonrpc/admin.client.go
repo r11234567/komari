@@ -155,15 +155,32 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
+	exists, err := clients.ClientExists(params.UUID)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to check client: "+err.Error(), nil)
+	}
+	if !exists {
+		return nil, rpc.MakeError(rpc.NotFound, gorm.ErrRecordNotFound.Error(), nil)
+	}
 	metricstore.BlockEntityWrites(params.UUID)
+	deleted := false
+	defer func() {
+		if !deleted {
+			metricstore.UnblockEntityWrites(params.UUID)
+		}
+	}()
 	remote_api.CloseClientSessions(params.UUID)
 	terminal_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
 	client_api.ForgetAgentPresence(params.UUID)
 	notifier.ForgetClient(params.UUID)
 	if err := clients.DeleteClient(params.UUID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client: "+err.Error(), nil)
 	}
+	deleted = true
 	remote_api.CloseClientSessions(params.UUID)
 	terminal_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
@@ -187,6 +204,9 @@ func adminGetClient(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 	}
 	result, err := clients.GetClientByUUID(params.UUID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return result, nil
@@ -210,6 +230,9 @@ func adminGetClientToken(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	}
 	token, err := clients.GetClientTokenByUUID(params.UUID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return map[string]any{"token": token}, nil
@@ -225,6 +248,9 @@ func adminRotateClientToken(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	}
 	token, expiresAt, err := clients.RotateClientToken(params.UUID, 24*time.Hour)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
