@@ -2,6 +2,7 @@ package geoip
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -265,6 +266,9 @@ func Shutdown() error {
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
+	if len(ip) == 0 || ip.To16() == nil {
+		return nil, errors.New("invalid IP address")
+	}
 	holder, provider := acquireProvider()
 	if holder != nil {
 		defer holder.release()

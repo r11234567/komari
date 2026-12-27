@@ -117,7 +117,7 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 				if def.RetentionDays <= 0 || def.Name == sqliteVirtualPingLossMetric {
 					continue
 				}
-				from := now.Add(-time.Duration(def.RetentionDays) * 24 * time.Hour).Truncate(window)
+				from := now.Add(-RetentionDuration(def.RetentionDays)).Truncate(window)
 				until := now.Truncate(window).Add(window - time.Nanosecond)
 				rows, e := s.reader().QueryContext(ctx, t.bind(statement), def.Name, from.UnixNano(), until.UnixNano())
 				if e != nil {
@@ -161,7 +161,7 @@ func (s *Store) MigrateLegacy(ctx context.Context, cfg TelemetryConfig, observe 
 			if def.RetentionDays <= 0 || def.Name == sqliteVirtualPingLossMetric {
 				continue
 			}
-			start := maxTelemetryTime(time.Unix(0, globalStart.Int64).UTC(), now.Add(-time.Duration(def.RetentionDays)*24*time.Hour)).Truncate(window)
+			start := maxTelemetryTime(time.Unix(0, globalStart.Int64).UTC(), now.Add(-RetentionDuration(def.RetentionDays))).Truncate(window)
 			wide := Query{MetricName: def.Name, Start: start, End: now.Add(5 * time.Minute)}
 			entities, e := s.EntityIDs(ctx, wide)
 			if e != nil {

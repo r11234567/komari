@@ -172,6 +172,34 @@ func (d Definition) withDefaults() Definition {
 	return d
 }
 
+// MaxRetentionDays caps metric retention to 10 years (matching archive retention),
+// preventing int64 time.Duration overflow when computing retention durations.
+const MaxRetentionDays = 3650
+
+// ValidateRetentionDays validates a metric retention policy in days.
+// Zero disables persistence; values above MaxRetentionDays are rejected.
+func ValidateRetentionDays(days int) error {
+	if days < 0 {
+		return fmt.Errorf("%w: retention days cannot be negative", ErrInvalidArgument)
+	}
+	if days > MaxRetentionDays {
+		return fmt.Errorf("%w: retention days cannot exceed %d", ErrInvalidArgument, MaxRetentionDays)
+	}
+	return nil
+}
+
+// RetentionDuration converts retention days into a non-negative bounded time.Duration,
+// clamping values above MaxRetentionDays so legacy/corrupt rows cannot overflow int64.
+func RetentionDuration(days int) time.Duration {
+	if days <= 0 {
+		return 0
+	}
+	if days > MaxRetentionDays {
+		days = MaxRetentionDays
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
 // Validate checks whether the value is well formed.
 //
 // Validate 检查指标定义是否合法。
@@ -184,8 +212,8 @@ func (d Definition) Validate() error {
 	default:
 		return fmt.Errorf("%w: unsupported metric type %q", ErrInvalidArgument, d.Type)
 	}
-	if d.RetentionDays < 0 {
-		return fmt.Errorf("%w: retention days cannot be negative", ErrInvalidArgument)
+	if err := ValidateRetentionDays(d.RetentionDays); err != nil {
+		return err
 	}
 	return nil
 }

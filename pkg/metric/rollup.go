@@ -173,7 +173,7 @@ func (s *Store) rollupPolicyForMetric(ctx context.Context, metricName string) Ro
 	if err != nil || def.RetentionDays <= 0 {
 		return policy
 	}
-	return policy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	return policy.withMetricRetention(RetentionDuration(def.RetentionDays))
 }
 
 // Validate enforces the structural rules that make cascading composition and

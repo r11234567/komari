@@ -224,8 +224,8 @@ func adminUpdateMetricDefinition(ctx context.Context, req *rpc.JsonRpcRequest) (
 	if params.Name == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "name is required", nil)
 	}
-	if params.RetentionDays < 0 {
-		return nil, rpc.MakeError(rpc.InvalidParams, "retention_days must be a non-negative integer", nil)
+	if params.RetentionDays < 0 || params.RetentionDays > metric.MaxRetentionDays {
+		return nil, rpc.MakeError(rpc.InvalidParams, fmt.Sprintf("retention_days must be between 0 and %d", metric.MaxRetentionDays), nil)
 	}
 	store, releaseStore, err := metricstore.AcquireStore(ctx)
 	if err != nil {
@@ -233,8 +233,11 @@ func adminUpdateMetricDefinition(ctx context.Context, req *rpc.JsonRpcRequest) (
 	}
 	defer releaseStore()
 	def, err := store.UpdateMetricRetention(ctx, params.Name, params.RetentionDays)
+	if errors.Is(err, metric.ErrInvalidArgument) {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
 	if errors.Is(err, metric.ErrNotFound) {
-		return nil, rpc.MakeError(rpc.InvalidParams, "metric not found: "+params.Name, nil)
+		return nil, rpc.MakeError(rpc.NotFound, "metric not found: "+params.Name, nil)
 	}
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to update metric definition: "+err.Error(), nil)

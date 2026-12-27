@@ -303,7 +303,7 @@ func runTelemetryPass(ctx context.Context, s *metric.Store, now time.Time) (Sche
 					out.Cursor = ""
 				} else {
 					if chosen.RetentionDays > 0 {
-						out.Progress, err = t.PruneSummaries(work, chosen.Name, time.Duration(chosen.RetentionDays)*24*time.Hour, now, chunk)
+						out.Progress, err = t.PruneSummaries(work, chosen.Name, metric.RetentionDuration(chosen.RetentionDays), now, chunk)
 					}
 					if out.Progress < chunk {
 						out.Cursor = chosen.Name

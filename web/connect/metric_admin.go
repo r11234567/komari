@@ -22,12 +22,18 @@ func (s *metricsService) UpdateMetricDefinition(ctx context.Context, req *connec
 	if name == "" {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("metric name is required"))
 	}
+	if req.Msg.RetentionDays > metric.MaxRetentionDays {
+		return nil, connectError(connect.CodeInvalidArgument, fmt.Errorf("retention_days must be between 0 and %d", metric.MaxRetentionDays))
+	}
 	store, releaseStore, err := metricstore.AcquireStore(ctx)
 	if err != nil {
 		return nil, connectMetricStoreError(err)
 	}
 	defer releaseStore()
 	definition, err := store.UpdateMetricRetention(ctx, name, int(req.Msg.RetentionDays))
+	if errors.Is(err, metric.ErrInvalidArgument) {
+		return nil, connectError(connect.CodeInvalidArgument, err)
+	}
 	if errors.Is(err, metric.ErrNotFound) {
 		return nil, connectError(connect.CodeNotFound, fmt.Errorf("metric not found: %s", name))
 	}
