@@ -74,6 +74,15 @@ const corsMethods = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
 const corsRequestHeaders = "Origin, Content-Type, Authorization, Accept, If-None-Match, If-Match, If-Modified-Since, If-Unmodified-Since, Range, X-CSRF-Token, X-Requested-With, X-2FA-Code, X-Two-Factor-Code, Connect-Protocol-Version, Connect-Timeout-Ms, Connect-Content-Encoding, Connect-Accept-Encoding, Grpc-Timeout, Grpc-Encoding, Grpc-Accept-Encoding, X-Grpc-Web, X-User-Agent, X-Komari-Workspace-Grant, X-Komari-Workspace-Token, X-Komari-Credential-Authorization, X-Komari-Stream-Heartbeat, X-Komari-Signature, X-Komari-Timestamp, X-Komari-Nonce, X-Komari-Body-Mode, DPoP"
 const corsResponseHeaders = "Content-Length, ETag, Last-Modified, Accept-Ranges, Content-Range, Retry-After, Bind-Ticket-Reason, X-Komari-Workspace-Identity, X-Komari-Storage-Policy, X-Komari-SSH-Source-IP, Grpc-Status, Grpc-Message, Grpc-Status-Details-Bin, Connect-Content-Encoding, Connect-Accept-Encoding, DPoP-Nonce, WWW-Authenticate"
 
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func varyBy(header http.Header, name string) {
 	for _, value := range header.Values("Vary") {
 		for _, field := range strings.Split(value, ",") {
@@ -177,6 +186,11 @@ func (ctrl *CorsController) MiddlewareFor(match func(string) bool) gin.HandlerFu
 				return
 			}
 			AbortRequest(c, http.StatusForbidden, "request origin is not allowed")
+			return
+		}
+
+		if allowOrigin == "" && isStateChangingMethod(c.Request.Method) && strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")), "cross-site") {
+			AbortRequest(c, http.StatusForbidden, "cross-site request is not allowed")
 			return
 		}
 

@@ -279,3 +279,40 @@ func TestPrivilegedCORSSeparation(t *testing.T) {
 		}
 	}
 }
+
+func TestCorsMiddlewareBlocksCrossSiteFetchMetadataOnStateChangingRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(NewCorsController(true, "").Middleware())
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		r.Handle(m, "/api/admin/action", func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+
+	for _, tc := range []struct {
+		name      string
+		method    string
+		fetchSite string
+		want      int
+	}{
+		{"POST cross-site without Origin", http.MethodPost, "cross-site", http.StatusForbidden},
+		{"PUT cross-site without Origin", http.MethodPut, "cross-site", http.StatusForbidden},
+		{"PATCH cross-site without Origin", http.MethodPatch, "cross-site", http.StatusForbidden},
+		{"DELETE cross-site without Origin", http.MethodDelete, "cross-site", http.StatusForbidden},
+		{"GET cross-site without Origin allowed", http.MethodGet, "cross-site", http.StatusOK},
+		{"POST same-origin without Origin allowed", http.MethodPost, "same-origin", http.StatusOK},
+		{"POST non-browser without Sec-Fetch-Site allowed", http.MethodPost, "", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://panel.example/api/admin/action", nil)
+			req.Host = "panel.example"
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("got %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}

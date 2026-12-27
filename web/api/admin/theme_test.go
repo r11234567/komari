@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/stretchr/testify/require"
@@ -109,7 +110,7 @@ func TestIsThemeShortAllowsBundledDefault(t *testing.T) {
 
 func TestThemeArchiveCannotEscapeViaTraversalOrSymlink(t *testing.T) {
 	t.Chdir(t.TempDir())
-	for _, name := range []string{"../outside", "../../outside", "/tmp/outside", "dist/../../../outside"} {
+	for _, name := range []string{"../outside", "../../outside", "/tmp/outside", "dist/../../../outside", "..\\evil.txt", "dist\\index.html"} {
 		archive := themeArchive(t, map[string]string{"komari-theme.json": `{"name":"Test","short":"boundary"}`, "dist/index.html": "safe", name: "escaped"})
 		path := filepath.Join(t.TempDir(), "theme.zip")
 		if err := os.WriteFile(path, archive, 0600); err != nil {
@@ -256,4 +257,40 @@ func TestThemeDeletionFallbackRequiresAnotherTheme(t *testing.T) {
 	if found, _ := themeDeletionFallback(themes, "missing"); found {
 		t.Fatal("missing theme was reported as installed")
 	}
+}
+
+func TestUpdateThemeSettingsValidatesThemeAndPayload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.ThemeConfiguration{}))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	restore := dbcore.SetDBInstanceForTest(db)
+	t.Cleanup(restore)
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/settings", UpdateThemeSettings)
+
+	// Invalid theme name rejected with 400.
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings?theme=../etc", bytes.NewReader([]byte(`{}`))))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Uninstalled theme rejected with 404.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings?theme=missing", bytes.NewReader([]byte(`{}`))))
+	require.Equal(t, http.StatusNotFound, rec.Code)
+
+	// JSON null payload rejected with 400.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings?theme=default", bytes.NewReader([]byte(`null`))))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Valid default theme with JSON object succeeds.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/settings?theme=default", bytes.NewReader([]byte(`{"accent":"blue"}`))))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }

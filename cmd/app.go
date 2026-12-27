@@ -211,6 +211,9 @@ func (a *App) Bootstrap() error {
 		return fmt.Errorf("load trusted proxy settings: %w", err)
 	} else {
 		requestmeta.SetStoredTrustedProxies(proxies)
+		if strings.TrimSpace(requestmeta.ConfiguredTrustedProxies()) == "" {
+			logger.Warnf("security", "trusted proxies are unset and default to loopback (%s) for same-host reverse proxies; set --trusted-proxies=none (or %s=none) if running without a reverse proxy, and ensure any reverse proxy overwrites rather than appends X-Forwarded-For", requestmeta.LoopbackProxies, requestmeta.TrustedProxyEnv)
+		}
 	}
 	if err := os.MkdirAll(datadir.Resolve("./data/theme"), os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
