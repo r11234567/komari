@@ -30,6 +30,7 @@ import (
 	publicweb "github.com/komari-monitor/komari/web/public"
 	"github.com/komari-monitor/komari/web/security"
 	"github.com/komari-monitor/komari/web/signonauth"
+	"gorm.io/gorm"
 )
 
 const passkeyHTTPSOriginSetting = "passkey_https_origin"
@@ -253,6 +254,155 @@ func sensitiveSettingTargets(cfg map[string]any) ([]string, error) {
 	return targets, nil
 }
 
+var allowedAdminSettingsKeys = map[string]struct{}{
+	config.SitenameKey:                   {},
+	config.DescriptionKey:                {},
+	config.AdminDefaultPageSizeKey:       {},
+	config.ReduceMotionKey:               {},
+	config.CorsOriginCheckEnabledKey:     {},
+	config.CorsAllowedOriginsKey:         {},
+	config.WsOriginCheckEnabledKey:       {},
+	config.WsAllowedOriginsKey:           {},
+	config.PrivateSiteKey:                {},
+	config.ScriptDomainKey:               {},
+	config.SendIpAddrToGuestKey:          {},
+	config.VisitorAuditEnabledKey:        {},
+	config.RateLimitEnabledKey:           {},
+	config.SSRFProtectionEnabledKey:      {},
+	config.EulaAcceptedKey:               {},
+	config.BaseScriptsURLKey:             {},
+	config.CustomHeadKey:                 {},
+	config.CustomBodyKey:                 {},
+	config.SharedOriginThemesKey:         {},
+	config.DashboardIsolationKey:         {},
+	config.GeoIpEnabledKey:               {},
+	config.GeoIpProviderKey:              {},
+	config.OAuthEnabledKey:               {},
+	config.OAuthProviderKey:              {},
+	config.DisablePasswordLoginKey:       {},
+	config.AgentCloudflareProxyKey:       {},
+	config.AgentHTTPSOriginKey:           {},
+	passkeyHTTPSOriginSetting:            {},
+	config.TrustedProxyPeersKey:          {},
+	config.AgentLegacyTransportKey:       {},
+	config.PasskeyAllowSyncedKey:         {},
+	config.HTTPSEnabledKey:               {},
+	config.HTTPSListenKey:                {},
+	config.HTTPSRedirectHTTPKey:          {},
+	config.HTTPSCertificatePathKey:       {},
+	config.HTTPSPrivateKeyPathKey:        {},
+	config.NotificationRoutesKey:         {},
+	config.NotificationDigestEnabledKey:  {},
+	config.NotificationDigestSecondsKey:  {},
+	config.NotificationEnabledKey:        {},
+	config.NotificationMethodKey:         {},
+	config.NotificationTemplateKey:       {},
+	config.ExpireNotificationEnabledKey:  {},
+	config.ExpireNotificationLeadDaysKey: {},
+	config.LoginNotificationKey:          {},
+	config.TrafficLimitPercentageKey:     {},
+	config.TrafficReportTimeKey:          {},
+	"metric_archive_directory":           {},
+	"metric_archive_retention_days":      {},
+	"metric_archive_max_mib":             {},
+	"metric_hot_window_minutes":          {},
+	"metric_hot_retention_minutes":       {},
+	"metric_archive_segment_minutes":     {},
+	"metric_hot_budget_mib":              {},
+	metricstore.MetricDBDriverKey:        {},
+	metricstore.MetricDBDSNKey:           {},
+	metricstore.MetricTablePrefixKey:     {},
+	metricstore.MetricMaxOpenConnsKey:    {},
+	metricstore.MetricMaxIdleConnsKey:    {},
+}
+
+var dedicatedEndpointSettingsKeys = map[string]string{
+	config.RetiredAdminKey:                                "legacy administrator key is retired",
+	config.XtermjsSettingsKey:                             "use the terminal settings endpoint",
+	config.ThemeKey:                                       "use the theme selection endpoint",
+	security.TempShareConfigKey:                           "use the temporary share settings endpoint",
+	security.LegacyTempShareTokenKey:                      "use the temporary share settings endpoint",
+	security.LegacyTempShareExpiryKey:                     "use the temporary share settings endpoint",
+	metricstore.MetricRollupMinuteRetentionMinutesKey:     "use the downsampling policy endpoint",
+	metricstore.MetricRollupFiveMinuteRetentionMinutesKey: "use the downsampling policy endpoint",
+	metricstore.MetricRollupHourRetentionHoursKey:         "use the downsampling policy endpoint",
+	config.DashboardSettingsKey:                           "use the dashboard settings endpoint",
+	config.CloudflareTunnelTokenKey:                       "use the cloudflared settings endpoint",
+	config.ThemeMarketSourcesKey:                          "use the market sources endpoint",
+	config.PluginMarketSourcesKey:                         "use the market sources endpoint",
+}
+
+func normalizeExpireNotificationLeadDays(value any) (int, bool) {
+	var parsed float64
+	switch typed := value.(type) {
+	case int:
+		return typed, typed >= 0
+	case int32:
+		return int(typed), typed >= 0
+	case int64:
+		if typed < 0 || typed > math.MaxInt {
+			return 0, false
+		}
+		return int(typed), true
+	case uint:
+		if uint64(typed) > math.MaxInt {
+			return 0, false
+		}
+		return int(typed), true
+	case uint64:
+		if typed > math.MaxInt {
+			return 0, false
+		}
+		return int(typed), true
+	case float64:
+		parsed = typed
+	case json.Number:
+		var err error
+		parsed, err = typed.Float64()
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || math.Trunc(parsed) != parsed || parsed < 0 || parsed > float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(parsed), true
+}
+
+func normalizeTrafficLimitPercentage(value any) (float64, bool) {
+	var parsed float64
+	switch typed := value.(type) {
+	case int:
+		parsed = float64(typed)
+	case int32:
+		parsed = float64(typed)
+	case int64:
+		parsed = float64(typed)
+	case uint:
+		parsed = float64(typed)
+	case uint64:
+		parsed = float64(typed)
+	case float32:
+		parsed = float64(typed)
+	case float64:
+		parsed = typed
+	case json.Number:
+		var err error
+		parsed, err = typed.Float64()
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 100 {
+		return 0, false
+	}
+	return parsed, true
+}
+
 func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	cfg := make(map[string]interface{})
 	if err := req.BindParams(&cfg); err != nil {
@@ -260,6 +410,42 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	}
 	password, passwordProvided := cfg["passkey_setup_password"]
 	delete(cfg, "passkey_setup_password")
+
+	// Ignore retired/read-only response fields submitted by an older cached frontend.
+	delete(cfg, config.NotificationRoutesMigratedKey)
+	delete(cfg, config.LowResourceModeKey)
+	delete(cfg, "plugin_private_targets")
+	delete(cfg, "js_sender_private_targets")
+	delete(cfg, metricstore.MetricDownsamplingEnabledKey)
+	delete(cfg, "panel_isolation_mode")
+	delete(cfg, "panel_listen_enabled")
+	delete(cfg, "dashboard_isolation_locked")
+	delete(cfg, "dashboard_panel_origin_locked")
+	delete(cfg, "dashboard_public_origin_locked")
+	delete(cfg, "dashboard_panel_listen")
+	delete(cfg, "dashboard_public_listen")
+	delete(cfg, "public_origin")
+	delete(cfg, "panel_origin")
+	delete(cfg, "agent_legacy_count")
+	delete(cfg, "passkey_native_available")
+	delete(cfg, config.PasskeySetupKey)
+	delete(cfg, "agent_https_origin_locked")
+	delete(cfg, "passkey_https_origin_locked")
+	delete(cfg, "untrusted_https_proxy")
+	delete(cfg, "trusted_proxy_locked")
+	delete(cfg, "trusted_proxy_restart_required")
+	delete(cfg, "trusted_proxy_addresses")
+	delete(cfg, "legacy_remote_compat")
+
+	for key := range cfg {
+		if msg, blocked := dedicatedEndpointSettingsKeys[key]; blocked {
+			return nil, rpc.MakeError(rpc.InvalidParams, msg, nil)
+		}
+		if _, allowed := allowedAdminSettingsKeys[key]; !allowed {
+			return nil, rpc.MakeError(rpc.InvalidParams, "unknown or read-only setting: "+key, nil)
+		}
+	}
+
 	targets, err := sensitiveSettingTargets(cfg)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -301,20 +487,6 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 			delete(cfg, key)
 		}
 	}
-	if _, found := cfg[config.RetiredAdminKey]; found {
-		return nil, rpc.MakeError(rpc.InvalidParams, "legacy administrator key is retired", nil)
-	}
-	if _, found := cfg[config.XtermjsSettingsKey]; found {
-		return nil, rpc.MakeError(rpc.InvalidParams, "use the terminal settings endpoint", nil)
-	}
-	if _, found := cfg[config.ThemeKey]; found {
-		return nil, rpc.MakeError(rpc.InvalidParams, "use the theme selection endpoint", nil)
-	}
-	for _, key := range []string{security.TempShareConfigKey, security.LegacyTempShareTokenKey, security.LegacyTempShareExpiryKey} {
-		if _, found := cfg[key]; found {
-			return nil, rpc.MakeError(rpc.InvalidParams, "use the temporary share settings endpoint", nil)
-		}
-	}
 	if raw, found := cfg[config.AgentCloudflareProxyKey]; found {
 		if _, ok := raw.(bool); !ok {
 			return nil, rpc.MakeError(rpc.InvalidParams, "agent_cloudflare_proxy must be a boolean", nil)
@@ -325,8 +497,6 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 			return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
 		}
 	}
-	// The migration marker is internal; explicit route saves mark it in this transaction.
-	delete(cfg, config.NotificationRoutesMigratedKey)
 	if raw, ok := cfg[config.NotificationRoutesKey]; ok {
 		normalized, err := messageSender.NormalizeRoutes(raw)
 		if err != nil {
@@ -346,6 +516,20 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		if _, ok := raw.(bool); !ok {
 			return nil, rpc.MakeError(rpc.InvalidParams, "digest enabled must be boolean", nil)
 		}
+	}
+	if rawDays, ok := cfg[config.ExpireNotificationLeadDaysKey]; ok {
+		days, ok := normalizeExpireNotificationLeadDays(rawDays)
+		if !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "expire_notification_lead_days must be a non-negative integer", nil)
+		}
+		cfg[config.ExpireNotificationLeadDaysKey] = days
+	}
+	if rawPct, ok := cfg[config.TrafficLimitPercentageKey]; ok {
+		pct, ok := normalizeTrafficLimitPercentage(rawPct)
+		if !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "traffic_limit_percentage must be a finite number between 0 and 100", nil)
+		}
+		cfg[config.TrafficLimitPercentageKey] = pct
 	}
 	if rawTime, ok := cfg[config.TrafficReportTimeKey]; ok {
 		reportTime, ok := rawTime.(string)
@@ -384,31 +568,6 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 			cfg[key] = normalized
 		}
 	}
-	// Ignore retired controls submitted by an older cached frontend. The
-	// startup normalizer keeps their persisted compatibility values fixed.
-	delete(cfg, config.LowResourceModeKey)
-	delete(cfg, "plugin_private_targets")
-	delete(cfg, "js_sender_private_targets")
-	delete(cfg, metricstore.MetricDownsamplingEnabledKey)
-	delete(cfg, "panel_isolation_mode")
-	delete(cfg, "panel_listen_enabled")
-	delete(cfg, "dashboard_isolation_locked")
-	delete(cfg, "dashboard_panel_origin_locked")
-	delete(cfg, "dashboard_public_origin_locked")
-	delete(cfg, "dashboard_panel_listen")
-	delete(cfg, "dashboard_public_listen")
-	delete(cfg, "public_origin")
-	delete(cfg, "panel_origin")
-	delete(cfg, "agent_legacy_count")
-	delete(cfg, "passkey_native_available")
-	delete(cfg, config.PasskeySetupKey)
-	delete(cfg, "agent_https_origin_locked")
-	delete(cfg, "passkey_https_origin_locked")
-	delete(cfg, "untrusted_https_proxy")
-	delete(cfg, "trusted_proxy_locked")
-	delete(cfg, "trusted_proxy_restart_required")
-	delete(cfg, "trusted_proxy_addresses")
-	delete(cfg, "legacy_remote_compat")
 	for _, key := range []string{config.AgentLegacyTransportKey, config.PasskeyAllowSyncedKey, config.SharedOriginThemesKey} {
 		if value, found := cfg[key]; found {
 			if _, ok := value.(bool); !ok {
@@ -654,11 +813,38 @@ func adminOrderClients(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err := req.BindParams(&order); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
 	}
-	db := dbcore.GetDBInstance()
-	for uuid, weight := range order {
-		if err := db.Model(&models.Client{}).Where("uuid = ?", uuid).Update("weight", weight).Error; err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to update client weight: "+err.Error(), nil)
+	if len(order) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "At least one client weight is required", nil)
+	}
+	uuids := make([]string, 0, len(order))
+	for uuid := range order {
+		if strings.TrimSpace(uuid) == "" || strings.TrimSpace(uuid) != uuid {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Client UUID cannot be empty or contain surrounding whitespace", nil)
 		}
+		uuids = append(uuids, uuid)
+	}
+	sort.Strings(uuids)
+	db := dbcore.GetDBInstance()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&models.Client{}).Where("uuid IN ?", uuids).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != int64(len(uuids)) {
+			return gorm.ErrRecordNotFound
+		}
+		for _, uuid := range uuids {
+			if err := tx.Model(&models.Client{}).Where("uuid = ?", uuid).Update("weight", order[uuid]).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to update client weight: "+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, "order clients", "info")

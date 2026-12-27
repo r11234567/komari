@@ -69,6 +69,9 @@ func adminDeletePingLatencyNotifications(_ context.Context, req *rpc.JsonRpcRequ
 	if err := req.BindParams(&params); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
+	if len(params.IDs) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
+	}
 	if err := notification.DeletePingLatencyNotifications(params.IDs); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}

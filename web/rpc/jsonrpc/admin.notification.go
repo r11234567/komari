@@ -137,7 +137,7 @@ func adminAddLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		Clients   []string `json:"clients"`
 		Name      string   `json:"name"`
 		Metric    string   `json:"metric"`
-		Threshold float32  `json:"threshold"`
+		Threshold *float32 `json:"threshold"`
 		Ratio     float32  `json:"ratio"`
 		Interval  int      `json:"interval"`
 	}
@@ -145,10 +145,11 @@ func adminAddLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request data", nil)
 	}
 	metric := strings.TrimSpace(params.Metric)
-	if len(params.Clients) == 0 || metric == "" || params.Threshold == 0 || params.Ratio == 0 || params.Interval == 0 {
+	if len(params.Clients) == 0 || metric == "" || params.Threshold == nil || params.Ratio == 0 || params.Interval == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "clients, metric, threshold, ratio and interval are required", nil)
 	}
-	if math.IsNaN(float64(params.Threshold)) || math.IsInf(float64(params.Threshold), 0) || params.Threshold < 0 {
+	threshold := *params.Threshold
+	if math.IsNaN(float64(threshold)) || math.IsInf(float64(threshold), 0) || threshold < 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Threshold must be a finite non-negative number", nil)
 	}
 	if params.Interval > 4*60 || params.Interval <= 0 {
@@ -157,9 +158,9 @@ func adminAddLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 	if math.IsNaN(float64(params.Ratio)) || math.IsInf(float64(params.Ratio), 0) || params.Ratio <= 0 || params.Ratio > 1 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Ratio must be between 0 and 1", nil)
 	}
-	taskID, err := notification.AddLoadNotification(params.Clients, params.Name, metric, params.Threshold, params.Ratio, params.Interval)
+	taskID, err := notification.AddLoadNotification(params.Clients, params.Name, metric, threshold, params.Ratio, params.Interval)
 	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to add load notification", err)
 	}
 	return map[string]any{"task_id": taskID}, nil
 }
@@ -173,6 +174,9 @@ func adminDeleteLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (an
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
 	if err := notification.DeleteLoadNotification(params.ID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil
@@ -195,6 +199,11 @@ func adminEditLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any,
 		if len(n.Clients) == 0 || strings.TrimSpace(n.Metric) == "" {
 			return nil, rpc.MakeError(rpc.InvalidParams, "clients and metric are required", nil)
 		}
+		for _, c := range n.Clients {
+			if strings.TrimSpace(c) == "" {
+				return nil, rpc.MakeError(rpc.InvalidParams, "Client UUID cannot be empty", nil)
+			}
+		}
 		if n.Interval < 1 || n.Interval > 4*60 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Interval must be between 1 and 240 minutes", nil)
 		}
@@ -207,10 +216,7 @@ func adminEditLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (any,
 		n.Metric = strings.TrimSpace(n.Metric)
 	}
 	if err := notification.EditLoadNotification(params.Notifications); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
-		}
-		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to edit load notifications", err)
 	}
 	return nil, nil
 }
@@ -505,7 +511,13 @@ func adminDeletePingLossNotifications(_ context.Context, req *rpc.JsonRpcRequest
 	if err := req.BindParams(&params); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
 	}
+	if len(params.ID) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
+	}
 	if err := notification.DeletePingLossNotifications(params.ID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil

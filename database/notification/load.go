@@ -17,16 +17,36 @@ func normalizeLoadNotificationClients(clients models.StringArray) models.StringA
 }
 
 func AddLoadNotification(clients []string, name string, metric string, threshold float32, ratio float32, interval int) (uint, error) {
+	cleanClients, err := normalizeNotificationUUIDs(clients)
+	if err != nil {
+		return 0, err
+	}
 	db := dbcore.GetDBInstance()
+	if err := EnsureClientsExist(db, cleanClients); err != nil {
+		return 0, err
+	}
 	notification := models.LoadNotification{
-		Clients:   normalizeLoadNotificationClients(clients),
+		Clients:   models.StringArray(cleanClients),
 		Name:      name,
 		Metric:    strings.TrimSpace(metric),
 		Threshold: threshold,
 		Ratio:     ratio,
 		Interval:  interval,
 	}
-	if err := db.Create(&notification).Error; err != nil {
+	// GORM substitutes gorm:"default:80.00" on struct Create when Threshold == 0;
+	// force the explicit zero value inside the same transaction so all DB drivers store 0.
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&notification).Error; err != nil {
+			return err
+		}
+		if threshold == 0 {
+			if err := tx.Model(&notification).Update("threshold", float32(0)).Error; err != nil {
+				return err
+			}
+			notification.Threshold = 0
+		}
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 
@@ -57,14 +77,21 @@ func editLoadNotifications(db *gorm.DB, notifications []*models.LoadNotification
 			if notification == nil || notification.Id == 0 {
 				return gorm.ErrRecordNotFound
 			}
+			cleanClients, err := normalizeNotificationUUIDs(notification.Clients)
+			if err != nil {
+				return err
+			}
+			if err := EnsureClientsExist(tx, cleanClients); err != nil {
+				return err
+			}
 			var existing models.LoadNotification
 			if err := tx.Take(&existing, notification.Id).Error; err != nil {
 				return err
 			}
-			// Explicit map update preserves intentional zero values (name="", threshold=0, empty slice).
+			// Explicit map update preserves intentional zero values (name="", threshold=0).
 			updates := map[string]any{
 				"name":      notification.Name,
-				"clients":   normalizeLoadNotificationClients(notification.Clients),
+				"clients":   models.StringArray(cleanClients),
 				"metric":    strings.TrimSpace(notification.Metric),
 				"threshold": notification.Threshold,
 				"ratio":     notification.Ratio,
