@@ -239,15 +239,28 @@ func adminEditOfflineNotification(_ context.Context, req *rpc.JsonRpcRequest) (a
 	if len(notifications) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "At least one notification is required", nil)
 	}
-	for _, noti := range notifications {
-		if noti.Client == "" {
+	uuids := make([]string, len(notifications))
+	for i := range notifications {
+		notifications[i].Client = strings.TrimSpace(notifications[i].Client)
+		if notifications[i].Client == "" {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Client UUID cannot be empty", nil)
 		}
-		if noti.GracePeriod <= 0 {
+		if notifications[i].GracePeriod <= 0 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "GracePeriod must be a positive integer", nil)
 		}
+		uuids[i] = notifications[i].Client
 	}
-	err := dbcore.GetDBInstance().Model(&models.OfflineNotification{}).
+	db := dbcore.GetDBInstance()
+	if err := notification.EnsureClientsExist(db, uuids); err != nil {
+		if errors.Is(err, notification.ErrInvalidNotificationParams) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to edit offline notifications: "+err.Error(), nil)
+	}
+	err := db.Model(&models.OfflineNotification{}).
 		Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "client"}},
 			DoUpdates: clause.AssignmentColumns([]string{"enable", "grace_period"}),
@@ -265,11 +278,37 @@ func setOfflineNotificationEnable(req *rpc.JsonRpcRequest, enable bool) *rpc.Jso
 	if err := req.BindParams(&uuids); err != nil {
 		return rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
 	}
-	notifications := make([]models.OfflineNotification, 0, len(uuids))
-	for _, uuid := range uuids {
+	if len(uuids) == 0 {
+		return rpc.MakeError(rpc.InvalidParams, "At least one client UUID is required", nil)
+	}
+	unique := make([]string, 0, len(uuids))
+	seen := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		uuid := strings.TrimSpace(raw)
+		if uuid == "" {
+			return rpc.MakeError(rpc.InvalidParams, "Client UUID cannot be empty", nil)
+		}
+		if _, ok := seen[uuid]; ok {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		unique = append(unique, uuid)
+	}
+	db := dbcore.GetDBInstance()
+	if err := notification.EnsureClientsExist(db, unique); err != nil {
+		if errors.Is(err, notification.ErrInvalidNotificationParams) {
+			return rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
+		return rpc.MakeError(rpc.InternalError, "Failed to update offline notifications: "+err.Error(), nil)
+	}
+	notifications := make([]models.OfflineNotification, 0, len(unique))
+	for _, uuid := range unique {
 		notifications = append(notifications, models.OfflineNotification{Client: uuid, Enable: enable})
 	}
-	err := dbcore.GetDBInstance().Model(&models.OfflineNotification{}).
+	err := db.Model(&models.OfflineNotification{}).
 		Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "client"}},
 			DoUpdates: clause.AssignmentColumns([]string{"enable"}),
@@ -303,6 +342,16 @@ func adminListTrafficReport(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc
 	return list, nil
 }
 
+func mapTrafficReportNotificationError(action string, err error) *rpc.JsonRpcError {
+	if errors.Is(err, notification.ErrInvalidNotificationParams) {
+		return rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return rpc.MakeError(rpc.NotFound, err.Error(), nil)
+	}
+	return rpc.MakeError(rpc.InternalError, action+": "+err.Error(), nil)
+}
+
 func adminEditTrafficReport(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var notifications []models.TrafficReportNotification
 	if err := req.BindParams(&notifications); err != nil {
@@ -315,7 +364,7 @@ func adminEditTrafficReport(_ context.Context, req *rpc.JsonRpcRequest) (any, *r
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	if err := notification.EditTrafficReportNotifications(notifications); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to edit traffic report notifications: "+err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to edit traffic report notifications", err)
 	}
 	return nil, nil
 }
@@ -326,7 +375,7 @@ func adminEnableTrafficReport(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
 	}
 	if err := notification.EnableTrafficReportNotifications(uuids); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to enable traffic report notifications: "+err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to enable traffic report notifications", err)
 	}
 	return nil, nil
 }
@@ -337,7 +386,7 @@ func adminDisableTrafficReport(_ context.Context, req *rpc.JsonRpcRequest) (any,
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
 	}
 	if err := notification.DisableTrafficReportNotifications(uuids); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to disable traffic report notifications: "+err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to disable traffic report notifications", err)
 	}
 	return nil, nil
 }

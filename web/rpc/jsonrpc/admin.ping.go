@@ -77,6 +77,9 @@ func adminDeletePingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
 	if err := tasks.DeletePingTask(params.ID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil
@@ -139,6 +142,9 @@ func adminOrderPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.J
 		order[id] = weight
 	}
 	if err := tasks.UpdatePingTaskOrder(order); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return nil, nil

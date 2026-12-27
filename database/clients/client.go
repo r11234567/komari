@@ -577,7 +577,35 @@ func applyClientDeploymentStatuses(db *gorm.DB, clientList []models.Client) erro
 	return nil
 }
 
-var ErrExpiryAlreadyChanged = errors.New("expiry has already changed")
+var (
+	ErrExpiryAlreadyChanged = errors.New("expiry has already changed")
+	ErrInvalidClientUpdate  = errors.New("invalid client update")
+)
+
+var allowedClientEditFields = map[string]struct{}{
+	"name":                    {},
+	"region":                  {},
+	"region_override":         {},
+	"remark":                  {},
+	"public_remark":           {},
+	"weight":                  {},
+	"price":                   {},
+	"billing_cycle":           {},
+	"auto_renewal":            {},
+	"currency":                {},
+	"expiry_timezone":         {},
+	"expired_at":              {},
+	"expiry_local_datetime":   {},
+	"group":                   {},
+	"tags":                    {},
+	"hidden":                  {},
+	"traffic_limit":           {},
+	"traffic_limit_type":      {},
+	"traffic_reset_day":       {},
+	"traffic_reset_time":      {},
+	"traffic_reset_timezone":  {},
+	"traffic_reset_allowance": {},
+}
 
 func SaveClient(updates map[string]interface{}) error {
 	return SaveClientWithSource(updates, billing.PriceSourceClientEdit)
@@ -610,15 +638,35 @@ func saveClientWithSource(db *gorm.DB, updates map[string]interface{}, source st
 	return nil
 }
 
-func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source string) error {
-	clientUUID, ok := updates["uuid"].(string)
+func saveClientTransaction(db *gorm.DB, rawUpdates map[string]interface{}, source string) error {
+	clientUUID, ok := rawUpdates["uuid"].(string)
 	if !ok || clientUUID == "" {
-		return fmt.Errorf("invalid client UUID")
+		return fmt.Errorf("%w: invalid client UUID", ErrInvalidClientUpdate)
 	}
 
-	// 确保更新的字段不为空
+	var match interface{}
+	hasMatch := false
+	if source == billing.PriceSourceRenewal {
+		if rawMatch, exists := rawUpdates["_match_expired_at"]; exists {
+			stamp, err := parseExpiryInstant(rawMatch)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
+			}
+			match = stamp
+			hasMatch = true
+		}
+	}
+
+	updates := make(map[string]interface{}, len(rawUpdates))
+	for key, value := range rawUpdates {
+		if _, allowed := allowedClientEditFields[key]; allowed {
+			updates[key] = value
+		}
+	}
+
+	// 确保更新的可编辑字段不为空
 	if len(updates) == 0 {
-		return fmt.Errorf("no fields to update")
+		return fmt.Errorf("%w: no editable fields to update", ErrInvalidClientUpdate)
 	}
 
 	var existing models.Client
@@ -629,26 +677,41 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if existing.TrafficPolicyManaged {
 		for _, field := range []string{"traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone"} {
 			if _, exists := updates[field]; exists {
-				return fmt.Errorf("use the traffic policy endpoint to change a versioned billing cycle")
+				return fmt.Errorf("%w: use the traffic policy endpoint to change a versioned billing cycle", ErrInvalidClientUpdate)
 			}
 		}
+	}
+
+	if value, exists := updates["price"]; exists {
+		price, err := parseClientPrice(value)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
+		}
+		updates["price"] = price
+	}
+	if value, exists := updates["billing_cycle"]; exists {
+		cycle, err := parseClientBillingCycle(value)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
+		}
+		updates["billing_cycle"] = cycle
 	}
 
 	if v, exists := updates["traffic_limit"]; exists {
 		numeric, ok := toInt64(v)
 		if !ok || numeric < 0 {
-			return fmt.Errorf("traffic_limit must be a non-negative int64 number")
+			return fmt.Errorf("%w: traffic_limit must be a non-negative int64 number", ErrInvalidClientUpdate)
 		}
 		updates["traffic_limit"] = numeric
 	}
 	if value, exists := updates["traffic_limit_type"]; exists {
 		typeName, ok := value.(string)
 		if !ok {
-			return fmt.Errorf("traffic_limit_type must be a string")
+			return fmt.Errorf("%w: traffic_limit_type must be a string", ErrInvalidClientUpdate)
 		}
 		normalized, err := normalizeTrafficType(typeName)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		updates["traffic_limit_type"] = normalized
 	} else if limit, ok := updates["traffic_limit"].(int64); ok && limit > 0 && existing.TrafficLimit <= 0 {
@@ -658,11 +721,11 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if value, exists := updates["region_override"]; exists {
 		override, ok := value.(string)
 		if !ok {
-			return fmt.Errorf("region_override must be a string")
+			return fmt.Errorf("%w: region_override must be a string", ErrInvalidClientUpdate)
 		}
 		normalized, err := normalizeRegionOverride(override)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		updates["region_override"] = normalized
 	}
@@ -670,7 +733,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if value, exists := updates["traffic_reset_day"]; exists {
 		normalized, err := normalizeTrafficResetDay(value)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		updates["traffic_reset_day"] = normalized
 		resetDay = normalized
@@ -684,7 +747,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 		}
 		raw, ok := value.(string)
 		if !ok {
-			return fmt.Errorf("%s must be a string", field)
+			return fmt.Errorf("%w: %s must be a string", ErrInvalidClientUpdate, field)
 		}
 		var normalized string
 		var err error
@@ -694,7 +757,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 			normalized, err = trafficreset.NormalizeTimezone(raw)
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		updates[field] = normalized
 		if field == "traffic_reset_time" {
@@ -707,7 +770,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if value, exists := updates["traffic_reset_allowance"]; exists {
 		numeric, ok := toInt64(value)
 		if !ok || numeric < 0 {
-			return fmt.Errorf("traffic_reset_allowance must be a valid non-negative integer")
+			return fmt.Errorf("%w: traffic_reset_allowance must be a valid non-negative integer", ErrInvalidClientUpdate)
 		}
 		resetAllowance = numeric
 		updates["traffic_reset_allowance"] = numeric
@@ -724,14 +787,14 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 				cycle = schedule.CycleKey(now)
 			}
 			if cycle == "" {
-				return fmt.Errorf("set a traffic reset day from 1 to 31 before adding reset traffic")
+				return fmt.Errorf("%w: set a traffic reset day from 1 to 31 before adding reset traffic", ErrInvalidClientUpdate)
 			}
 			limit := existing.TrafficLimit
 			if value, ok := updates["traffic_limit"]; ok {
 				limit, _ = toInt64(value)
 			}
 			if limit > math.MaxInt64-resetAllowance {
-				return fmt.Errorf("traffic limit plus reset traffic is too large")
+				return fmt.Errorf("%w: traffic limit plus reset traffic is too large", ErrInvalidClientUpdate)
 			}
 			updates["traffic_reset_cycle"] = cycle
 		} else {
@@ -749,7 +812,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if value, exists := updates["currency"]; exists {
 		currency, ok := value.(string)
 		if !ok {
-			return fmt.Errorf("currency must be a string")
+			return fmt.Errorf("%w: currency must be a string", ErrInvalidClientUpdate)
 		}
 		currency = strings.TrimSpace(currency)
 		if strings.EqualFold(currency, "CAD") || strings.EqualFold(currency, "CA$") || strings.EqualFold(currency, "C$") {
@@ -760,17 +823,17 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	_, hasExpiredAt := updates["expired_at"]
 	localRaw, hasLocal := updates["expiry_local_datetime"]
 	if hasExpiredAt && hasLocal {
-		return fmt.Errorf("expired_at and expiry_local_datetime cannot be set together")
+		return fmt.Errorf("%w: expired_at and expiry_local_datetime cannot be set together", ErrInvalidClientUpdate)
 	}
 	timezone := existing.ExpiryTimezone
 	if raw, exists := updates["expiry_timezone"]; exists {
 		name, ok := raw.(string)
 		if !ok {
-			return fmt.Errorf("expiry_timezone must be a string")
+			return fmt.Errorf("%w: expiry_timezone must be a string", ErrInvalidClientUpdate)
 		}
 		normalized, err := expiry.NormalizeTimezone(name)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		timezone = normalized
 		updates["expiry_timezone"] = normalized
@@ -779,11 +842,11 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 		delete(updates, "expiry_local_datetime")
 		local, ok := localRaw.(string)
 		if !ok {
-			return fmt.Errorf("expiry local datetime must be YYYY-MM-DDTHH:mm:ss")
+			return fmt.Errorf("%w: expiry local datetime must be YYYY-MM-DDTHH:mm:ss", ErrInvalidClientUpdate)
 		}
 		stamp, err := expiry.ParseLocalDateTime(local, timezone)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 		updates["expired_at"] = stamp
 	} else if raw, exists := updates["expired_at"]; exists {
@@ -792,26 +855,17 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 		} else {
 			stamp, err := parseExpiryInstant(raw)
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 			}
 			updates["expired_at"] = stamp
 		}
-	}
-	match, hasMatch := updates["_match_expired_at"]
-	if hasMatch {
-		delete(updates, "_match_expired_at")
-		stamp, err := parseExpiryInstant(match)
-		if err != nil {
-			return err
-		}
-		match = stamp
 	}
 
 	updates["updated_at"] = time.Now().UTC()
 
 	if db.Migrator().HasTable(&models.BillingPriceVersion{}) {
 		if err := billing.CapturePriceVersion(db, existing, updates, source, time.Now().UTC()); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidClientUpdate, err)
 		}
 	}
 
@@ -839,6 +893,58 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 		}
 	}
 	return nil
+}
+
+func parseClientPrice(value interface{}) (float64, error) {
+	var price float64
+	switch typed := value.(type) {
+	case float64:
+		price = typed
+	case float32:
+		price = float64(typed)
+	case int:
+		price = float64(typed)
+	case int32:
+		price = float64(typed)
+	case int64:
+		price = float64(typed)
+	case uint:
+		price = float64(typed)
+	case uint32:
+		price = float64(typed)
+	case uint64:
+		price = float64(typed)
+	case json.Number:
+		parsed, err := typed.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("price must be a finite number")
+		}
+		price = parsed
+	default:
+		return 0, fmt.Errorf("price must be a finite number")
+	}
+	if math.IsNaN(price) || math.IsInf(price, 0) {
+		return 0, fmt.Errorf("price must be a finite number")
+	}
+	if price < 0 && price != -1 {
+		return 0, fmt.Errorf("price must be non-negative or -1")
+	}
+	if _, err := billing.MicrosFromFloat(price); err != nil {
+		return 0, fmt.Errorf("price: %w", err)
+	}
+	return price, nil
+}
+
+func parseClientBillingCycle(value interface{}) (int, error) {
+	parsed, ok := toInt64(value)
+	if !ok || parsed < math.MinInt || parsed > math.MaxInt {
+		return 0, fmt.Errorf("billing_cycle must be an integer")
+	}
+	cycle := int(parsed)
+	if cycle < 0 && cycle != -1 {
+		return 0, fmt.Errorf("billing_cycle must be non-negative or -1")
+	}
+	return cycle, nil
 }
 
 func toInt64(value interface{}) (int64, bool) {

@@ -170,12 +170,18 @@ func clientAfterBillingUpdate(existing models.Client, updates map[string]interfa
 		if err != nil {
 			return models.Client{}, false, fmt.Errorf("price: %w", err)
 		}
+		if price < 0 && price != -1 {
+			return models.Client{}, false, fmt.Errorf("price must be non-negative or -1")
+		}
 		next.Price = price
 	}
 	if value, ok := updates["billing_cycle"]; ok {
 		cycle, err := numericInt(value)
 		if err != nil {
 			return models.Client{}, false, fmt.Errorf("billing_cycle: %w", err)
+		}
+		if cycle < 0 && cycle != -1 {
+			return models.Client{}, false, fmt.Errorf("billing_cycle must be non-negative or -1")
 		}
 		next.BillingCycle = cycle
 	}

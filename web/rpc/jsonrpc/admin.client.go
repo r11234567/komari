@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -16,6 +17,7 @@ import (
 	remote_api "github.com/komari-monitor/komari/web/api/remote"
 	terminal_api "github.com/komari-monitor/komari/web/api/terminal"
 	deploymentapp "github.com/komari-monitor/komari/web/deployment"
+	"gorm.io/gorm"
 )
 
 // admin.client.go
@@ -127,6 +129,12 @@ func adminEditClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
 	if err := clients.SaveClient(update); err != nil {
+		if errors.Is(err, clients.ErrInvalidClientUpdate) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	if _, changed := update["traffic_reset_day"]; changed {

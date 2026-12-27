@@ -99,6 +99,9 @@ func (s *pingTaskService) DeletePingTasks(_ context.Context, req *connect.Reques
 		ids = append(ids, uint(id))
 	}
 	if err := tasks.DeletePingTask(ids); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, connectError(connect.CodeNotFound, err)
+		}
 		return nil, connectError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&adminv1.DeletePingTasksResponse{}), nil
@@ -113,6 +116,9 @@ func (s *pingTaskService) ReorderPingTasks(_ context.Context, req *connect.Reque
 		order[uint(id)] = int(weight)
 	}
 	if err := tasks.UpdatePingTaskOrder(order); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, connectError(connect.CodeNotFound, err)
+		}
 		return nil, connectError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&adminv1.ReorderPingTasksResponse{}), nil
