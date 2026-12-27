@@ -67,7 +67,11 @@ func TestUpdatePingTaskOrderAcceptsEmptyBatchWithoutDatabase(t *testing.T) {
 func TestPingLatencyRulesResetOnTaskChanges(t *testing.T) {
 	db := newPingTaskTestDB(t)
 	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.PingLossNotification{}, &models.PingLatencyNotification{}))
-	task := models.PingTask{Clients: models.StringArray{"node-a", "node-b"}, Type: "icmp", Target: "old"}
+	require.NoError(t, db.Create(&[]models.Client{
+		{UUID: "node-a", Token: "tok-a", Name: "Node A"},
+		{UUID: "node-b", Token: "tok-b", Name: "Node B"},
+	}).Error)
+	task := models.PingTask{Name: "probe", Clients: models.StringArray{"node-a", "node-b"}, Type: "icmp", Target: "old", Interval: 60}
 	require.NoError(t, db.Create(&task).Error)
 	now := time.Now().UTC().Truncate(time.Second)
 	baseline := 20.0

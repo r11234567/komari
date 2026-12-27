@@ -2,8 +2,10 @@ package tasks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -13,19 +15,93 @@ import (
 	"gorm.io/gorm"
 )
 
+var ErrInvalidPingTaskParams = errors.New("invalid ping task parameters")
+
+// NormalizePingTaskType trims, lowercases, and validates a ping task probe protocol.
+func NormalizePingTaskType(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "icmp", "tcp", "http":
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported ping task type %q", ErrInvalidPingTaskParams, raw)
+	}
+}
+
+func normalizePositiveUintIDs(ids []uint, label string) ([]uint, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("%w: %s is required", ErrInvalidPingTaskParams, label)
+	}
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			return nil, fmt.Errorf("%w: %s must be positive", ErrInvalidPingTaskParams, label)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique, nil
+}
+
+func normalizeAndValidatePingClients(db *gorm.DB, clients []string, defaultOn bool) (models.StringArray, error) {
+	unique := make([]string, 0, len(clients))
+	seen := make(map[string]struct{}, len(clients))
+	for _, raw := range clients {
+		uuid := strings.TrimSpace(raw)
+		if uuid == "" {
+			return nil, fmt.Errorf("%w: client UUID cannot be empty", ErrInvalidPingTaskParams)
+		}
+		if _, ok := seen[uuid]; ok {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		unique = append(unique, uuid)
+	}
+	if !defaultOn && len(unique) == 0 {
+		return nil, fmt.Errorf("%w: clients is required when default_on is false", ErrInvalidPingTaskParams)
+	}
+	if len(unique) > 0 {
+		var found []string
+		if err := db.Model(&models.Client{}).Where("uuid IN ?", unique).Pluck("uuid", &found).Error; err != nil {
+			return nil, err
+		}
+		if len(found) != len(unique) {
+			return nil, fmt.Errorf("client not found: %w", gorm.ErrRecordNotFound)
+		}
+	}
+	return models.StringArray(unique), nil
+}
+
 // AddPingTask 创建延迟监测任务。defaultOn 表示新加入的服务器是否自动开启此监测。
 func AddPingTask(clients []string, defaultOn bool, name string, target, task_type string, interval int) (uint, error) {
-	db := dbcore.GetDBInstance()
-	normalizedClients := normalizePingClients(models.StringArray(clients))
-	task := models.PingTask{
-		Clients:   normalizedClients,
-		DefaultOn: defaultOn,
-		Name:      name,
-		Type:      task_type,
-		Target:    target,
-		Interval:  interval,
+	name = strings.TrimSpace(name)
+	target = strings.TrimSpace(target)
+	if name == "" || target == "" || interval <= 0 {
+		return 0, fmt.Errorf("%w: name, target, type and a positive interval are required", ErrInvalidPingTaskParams)
 	}
-	err := db.Transaction(func(tx *gorm.DB) error {
+	taskType, err := NormalizePingTaskType(task_type)
+	if err != nil {
+		return 0, err
+	}
+	db := dbcore.GetDBInstance()
+	var task models.PingTask
+	err = db.Transaction(func(tx *gorm.DB) error {
+		normalizedClients, err := normalizeAndValidatePingClients(tx, clients, defaultOn)
+		if err != nil {
+			return err
+		}
+		task = models.PingTask{
+			Clients:   normalizedClients,
+			DefaultOn: defaultOn,
+			Name:      name,
+			Type:      taskType,
+			Target:    target,
+			Interval:  interval,
+		}
 		if err := tx.Create(&task).Error; err != nil {
 			return err
 		}
@@ -49,24 +125,32 @@ func AddPingTask(clients []string, defaultOn bool, name string, target, task_typ
 }
 
 func DeletePingTask(id []uint) error {
-	if len(id) == 0 {
-		return fmt.Errorf("ping task id is required")
+	unique, err := normalizePositiveUintIDs(id, "ping task id")
+	if err != nil {
+		return err
 	}
-	metricstore.BlockPingTaskWrites(id)
+	db := dbcore.GetDBInstance()
+	var existingCount int64
+	if err := db.Model(&models.PingTask{}).Where("id IN ?", unique).Count(&existingCount).Error; err != nil {
+		return err
+	}
+	if existingCount != int64(len(unique)) {
+		return gorm.ErrRecordNotFound
+	}
+	metricstore.BlockPingTaskWrites(unique)
 	deleted := false
 	defer func() {
 		if !deleted {
-			metricstore.UnblockPingTaskWrites(id)
+			metricstore.UnblockPingTaskWrites(unique)
 		}
 	}()
 	// The metric store is independent from the main database, so clean it first
 	// to avoid leaving history that can no longer be addressed through the task.
-	if err := DeletePingRecords(id); err != nil {
+	if err := DeletePingRecords(unique); err != nil {
 		return err
 	}
 
-	db := dbcore.GetDBInstance()
-	if err := deletePingTaskRows(db, id); err != nil {
+	if err := deletePingTaskRows(db, unique); err != nil {
 		return err
 	}
 	deleted = true
@@ -74,26 +158,37 @@ func DeletePingTask(id []uint) error {
 }
 
 func deletePingTaskRows(db *gorm.DB, ids []uint) error {
+	unique, err := normalizePositiveUintIDs(ids, "ping task id")
+	if err != nil {
+		return err
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
+		var existingCount int64
+		if err := tx.Model(&models.PingTask{}).Where("id IN ?", unique).Count(&existingCount).Error; err != nil {
+			return err
+		}
+		if existingCount != int64(len(unique)) {
+			return gorm.ErrRecordNotFound
+		}
 		if tx.Migrator().HasTable("ping_records") {
-			if err := tx.Exec("DELETE FROM ping_records WHERE task_id IN ?", ids).Error; err != nil {
+			if err := tx.Exec("DELETE FROM ping_records WHERE task_id IN ?", unique).Error; err != nil {
 				return fmt.Errorf("delete legacy ping records: %w", err)
 			}
 		}
-		if err := tx.Where("task_id IN ?", ids).Delete(&models.PingLossNotification{}).Error; err != nil {
+		if err := tx.Where("task_id IN ?", unique).Delete(&models.PingLossNotification{}).Error; err != nil {
 			return err
 		}
 		if tx.Migrator().HasTable(&models.PingLatencyNotification{}) {
-			if err := tx.Where("task_id IN ?", ids).Delete(&models.PingLatencyNotification{}).Error; err != nil {
+			if err := tx.Where("task_id IN ?", unique).Delete(&models.PingLatencyNotification{}).Error; err != nil {
 				return err
 			}
 		}
 
-		result := tx.Where("id IN ?", ids).Delete(&models.PingTask{})
+		result := tx.Where("id IN ?", unique).Delete(&models.PingTask{})
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
+		if result.RowsAffected != int64(len(unique)) {
 			return gorm.ErrRecordNotFound
 		}
 		return nil
@@ -109,21 +204,43 @@ func EditPingTask(tasks []*models.PingTask) error {
 }
 
 func editPingTasks(db *gorm.DB, tasks []*models.PingTask, now time.Time) error {
+	if len(tasks) == 0 {
+		return fmt.Errorf("%w: at least one ping task is required", ErrInvalidPingTaskParams)
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		for _, task := range tasks {
+			if task == nil || task.Id == 0 {
+				return fmt.Errorf("%w: ping task id is required", ErrInvalidPingTaskParams)
+			}
+			name := strings.TrimSpace(task.Name)
+			target := strings.TrimSpace(task.Target)
+			if name == "" || target == "" || task.Interval <= 0 {
+				return fmt.Errorf("%w: name, target, type and a positive interval are required", ErrInvalidPingTaskParams)
+			}
+			taskType, err := NormalizePingTaskType(task.Type)
+			if err != nil {
+				return err
+			}
+			normalizedClients, err := normalizeAndValidatePingClients(tx, task.Clients, task.DefaultOn)
+			if err != nil {
+				return err
+			}
 			var previous models.PingTask
 			if err := tx.Take(&previous, task.Id).Error; err != nil {
 				return err
 			}
-			probeChanged := previous.Type != task.Type || previous.Target != task.Target
-			task.Clients = normalizePingClients(task.Clients)
+			probeChanged := previous.Type != taskType || previous.Target != target
+			task.Name = name
+			task.Target = target
+			task.Type = taskType
+			task.Clients = normalizedClients
 			// 使用 map 显式更新，避免 GORM struct Updates 跳过 false/0/空切片等零值。
 			updates := map[string]interface{}{
-				"name":        task.Name,
-				"clients":     task.Clients,
+				"name":        name,
+				"clients":     normalizedClients,
 				"all_clients": task.DefaultOn,
-				"type":        task.Type,
-				"target":      task.Target,
+				"type":        taskType,
+				"target":      target,
 				"interval":    task.Interval,
 			}
 			if err := tx.Model(&previous).Updates(updates).Error; err != nil {
@@ -131,15 +248,15 @@ func editPingTasks(db *gorm.DB, tasks []*models.PingTask, now time.Time) error {
 			}
 			rules := tx.Model(&models.PingLatencyNotification{}).Where("task_id = ?", task.Id)
 			removed := rules.Session(&gorm.Session{})
-			if len(task.Clients) > 0 {
-				removed = removed.Where("client NOT IN ?", []string(task.Clients))
+			if len(normalizedClients) > 0 {
+				removed = removed.Where("client NOT IN ?", []string(normalizedClients))
 			}
 			if err := removed.Delete(&models.PingLatencyNotification{}).Error; err != nil {
 				return err
 			}
 			removedLoss := tx.Model(&models.PingLossNotification{}).Where("task_id = ?", task.Id)
-			if len(task.Clients) > 0 {
-				removedLoss = removedLoss.Where("client NOT IN ?", []string(task.Clients))
+			if len(normalizedClients) > 0 {
+				removedLoss = removedLoss.Where("client NOT IN ?", []string(normalizedClients))
 			}
 			if err := removedLoss.Delete(&models.PingLossNotification{}).Error; err != nil {
 				return err

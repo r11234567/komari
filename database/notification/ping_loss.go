@@ -156,18 +156,7 @@ func upsertPingLossNotifications(db *gorm.DB, notifications []*models.PingLossNo
 }
 
 func DeletePingLossNotifications(ids []uint) error {
-	if len(ids) == 0 {
-		return fmt.Errorf("at least one notification ID is required")
-	}
-	db := dbcore.GetDBInstance()
-	result := db.Where("id IN ?", ids).Delete(&models.PingLossNotification{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return deleteNotificationsByID(dbcore.GetDBInstance(), &models.PingLossNotification{}, ids)
 }
 
 func ListPingLossNotifications() ([]models.PingLossNotification, error) {

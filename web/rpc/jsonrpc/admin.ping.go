@@ -54,15 +54,29 @@ func adminAddPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 	req.BindParams(&params)
 	name := strings.TrimSpace(params.Name)
 	target := strings.TrimSpace(params.Target)
-	taskType := strings.TrimSpace(params.TaskType)
-	if name == "" || target == "" || taskType == "" || params.Interval <= 0 {
+	if name == "" || target == "" || params.Interval <= 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "name, target, type and a positive interval are required", nil)
+	}
+	taskType, err := tasks.NormalizePingTaskType(params.TaskType)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	if !params.DefaultOn && len(params.Clients) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "clients is required when default_on is false", nil)
 	}
+	for _, client := range params.Clients {
+		if strings.TrimSpace(client) == "" {
+			return nil, rpc.MakeError(rpc.InvalidParams, "client UUID cannot be empty", nil)
+		}
+	}
 	taskID, err := tasks.AddPingTask(params.Clients, params.DefaultOn, name, target, taskType, params.Interval)
 	if err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	return map[string]any{"task_id": taskID}, nil
@@ -76,7 +90,15 @@ func adminDeletePingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if len(params.ID) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
+	for _, id := range params.ID {
+		if id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "ping task id must be positive", nil)
+		}
+	}
 	if err := tasks.DeletePingTask(params.ID); err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
 		}
@@ -99,18 +121,29 @@ func adminEditPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 		}
 		name := strings.TrimSpace(task.Name)
 		target := strings.TrimSpace(task.Target)
-		taskType := strings.TrimSpace(task.Type)
-		if name == "" || target == "" || taskType == "" || task.Interval <= 0 {
+		if name == "" || target == "" || task.Interval <= 0 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "name, target, type and a positive interval are required", nil)
+		}
+		taskType, err := tasks.NormalizePingTaskType(task.Type)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 		}
 		if !task.DefaultOn && len(task.Clients) == 0 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "clients is required when default_on is false", nil)
+		}
+		for _, client := range task.Clients {
+			if strings.TrimSpace(client) == "" {
+				return nil, rpc.MakeError(rpc.InvalidParams, "client UUID cannot be empty", nil)
+			}
 		}
 		task.Name = name
 		task.Target = target
 		task.Type = taskType
 	}
 	if err := tasks.EditPingTask(params.Tasks); err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
 		}
@@ -134,9 +167,12 @@ func adminOrderPingTask(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.J
 	if err := req.BindParams(&raw); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
 	}
+	if len(raw) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "weights cannot be empty", nil)
+	}
 	for idStr, weight := range raw {
 		id, err := parseUintKey(idStr)
-		if err != nil {
+		if err != nil || id == 0 {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid task id: "+idStr, nil)
 		}
 		order[id] = weight

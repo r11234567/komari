@@ -36,17 +36,31 @@ func (s *pingTaskService) ListPingTasks(_ context.Context, _ *connect.Request[ad
 func (s *pingTaskService) CreatePingTask(_ context.Context, req *connect.Request[adminv1.CreatePingTaskRequest]) (*connect.Response[adminv1.CreatePingTaskResponse], error) {
 	name := strings.TrimSpace(req.Msg.Name)
 	target := strings.TrimSpace(req.Msg.Target)
-	taskType := strings.TrimSpace(req.Msg.Type)
-	if name == "" || target == "" || taskType == "" || req.Msg.IntervalSeconds <= 0 {
+	taskType, err := tasks.NormalizePingTaskType(req.Msg.Type)
+	if name == "" || target == "" || req.Msg.IntervalSeconds <= 0 {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("name, target, type and a positive interval are required"))
+	}
+	if err != nil {
+		return nil, connectError(connect.CodeInvalidArgument, err)
 	}
 	// default_on only enrolls agents registered later, so a task with neither
 	// default_on nor an explicit client list would probe nothing.
 	if !req.Msg.DefaultOn && len(req.Msg.Clients) == 0 {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("clients is required when default_on is false"))
 	}
+	for _, client := range req.Msg.Clients {
+		if strings.TrimSpace(client) == "" {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("client UUID cannot be empty"))
+		}
+	}
 	taskID, err := tasks.AddPingTask(req.Msg.Clients, req.Msg.DefaultOn, name, target, taskType, int(req.Msg.IntervalSeconds))
 	if err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, connectError(connect.CodeInvalidArgument, err)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, connectError(connect.CodeNotFound, err)
+		}
 		return nil, connectError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&adminv1.CreatePingTaskResponse{TaskId: uint64(taskID)}), nil
@@ -63,12 +77,20 @@ func (s *pingTaskService) UpdatePingTasks(_ context.Context, req *connect.Reques
 		}
 		name := strings.TrimSpace(task.Name)
 		target := strings.TrimSpace(task.Target)
-		taskType := strings.TrimSpace(task.Type)
-		if name == "" || target == "" || taskType == "" || task.IntervalSeconds <= 0 {
+		if name == "" || target == "" || task.IntervalSeconds <= 0 {
 			return nil, connectError(connect.CodeInvalidArgument, errors.New("name, target, type and a positive interval are required"))
+		}
+		taskType, err := tasks.NormalizePingTaskType(task.Type)
+		if err != nil {
+			return nil, connectError(connect.CodeInvalidArgument, err)
 		}
 		if !task.DefaultOn && len(task.Clients) == 0 {
 			return nil, connectError(connect.CodeInvalidArgument, errors.New("clients is required when default_on is false"))
+		}
+		for _, client := range task.Clients {
+			if strings.TrimSpace(client) == "" {
+				return nil, connectError(connect.CodeInvalidArgument, errors.New("client UUID cannot be empty"))
+			}
 		}
 		updates = append(updates, &models.PingTask{
 			Id:        uint(task.Id),
@@ -82,6 +104,9 @@ func (s *pingTaskService) UpdatePingTasks(_ context.Context, req *connect.Reques
 		})
 	}
 	if err := tasks.EditPingTask(updates); err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, connectError(connect.CodeInvalidArgument, err)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, connectError(connect.CodeNotFound, err)
 		}
@@ -96,9 +121,15 @@ func (s *pingTaskService) DeletePingTasks(_ context.Context, req *connect.Reques
 	}
 	ids := make([]uint, 0, len(req.Msg.Ids))
 	for _, id := range req.Msg.Ids {
+		if id == 0 {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("ping task id must be positive"))
+		}
 		ids = append(ids, uint(id))
 	}
 	if err := tasks.DeletePingTask(ids); err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingTaskParams) {
+			return nil, connectError(connect.CodeInvalidArgument, err)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, connectError(connect.CodeNotFound, err)
 		}
@@ -113,6 +144,9 @@ func (s *pingTaskService) ReorderPingTasks(_ context.Context, req *connect.Reque
 	}
 	order := make(map[uint]int, len(req.Msg.Weights))
 	for id, weight := range req.Msg.Weights {
+		if id == 0 {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("ping task id must be positive"))
+		}
 		order[uint(id)] = int(weight)
 	}
 	if err := tasks.UpdatePingTaskOrder(order); err != nil {

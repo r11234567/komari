@@ -118,8 +118,5 @@ func upsertPingLatencyNotifications(db *gorm.DB, rules []PingLatencyRule, now ti
 }
 
 func DeletePingLatencyNotifications(ids []uint) error {
-	if len(ids) == 0 {
-		return fmt.Errorf("at least one notification ID is required")
-	}
-	return dbcore.GetDBInstance().Where("id IN ?", ids).Delete(&models.PingLatencyNotification{}).Error
+	return deleteNotificationsByID(dbcore.GetDBInstance(), &models.PingLatencyNotification{}, ids)
 }
