@@ -27,3 +27,8 @@ func SaveMessageSenderConfig(config *models.MessageSenderProvider) error {
 	db := dbcore.GetDBInstance()
 	return db.Save(config).Error
 }
+
+func DeleteMessageSenderConfigByName(name string) error {
+	db := dbcore.GetDBInstance()
+	return db.Where("name = ?", name).Delete(&models.MessageSenderProvider{}).Error
+}

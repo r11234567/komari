@@ -14,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	adminv1 "github.com/r11234567/komari-proto/gen/go/komari/admin/v1"
 	adminv1connect "github.com/r11234567/komari-proto/gen/go/komari/admin/v1/adminv1connect"
+	"gorm.io/gorm"
 )
 
 type pingTaskService struct {
@@ -36,8 +37,8 @@ func (s *pingTaskService) CreatePingTask(_ context.Context, req *connect.Request
 	name := strings.TrimSpace(req.Msg.Name)
 	target := strings.TrimSpace(req.Msg.Target)
 	taskType := strings.TrimSpace(req.Msg.Type)
-	if name == "" || target == "" || taskType == "" || req.Msg.IntervalSeconds == 0 {
-		return nil, connectError(connect.CodeInvalidArgument, errors.New("name, target, type and interval are required"))
+	if name == "" || target == "" || taskType == "" || req.Msg.IntervalSeconds <= 0 {
+		return nil, connectError(connect.CodeInvalidArgument, errors.New("name, target, type and a positive interval are required"))
 	}
 	// default_on only enrolls agents registered later, so a task with neither
 	// default_on nor an explicit client list would probe nothing.
@@ -57,21 +58,33 @@ func (s *pingTaskService) UpdatePingTasks(_ context.Context, req *connect.Reques
 	}
 	updates := make([]*models.PingTask, 0, len(req.Msg.Tasks))
 	for _, task := range req.Msg.Tasks {
-		if task == nil {
-			return nil, connectError(connect.CodeInvalidArgument, errors.New("ping task entries cannot be empty"))
+		if task == nil || task.Id == 0 {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("ping task id is required"))
+		}
+		name := strings.TrimSpace(task.Name)
+		target := strings.TrimSpace(task.Target)
+		taskType := strings.TrimSpace(task.Type)
+		if name == "" || target == "" || taskType == "" || task.IntervalSeconds <= 0 {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("name, target, type and a positive interval are required"))
+		}
+		if !task.DefaultOn && len(task.Clients) == 0 {
+			return nil, connectError(connect.CodeInvalidArgument, errors.New("clients is required when default_on is false"))
 		}
 		updates = append(updates, &models.PingTask{
 			Id:        uint(task.Id),
 			Weight:    int(task.Weight),
-			Name:      task.Name,
+			Name:      name,
 			Clients:   task.Clients,
 			DefaultOn: task.DefaultOn,
-			Type:      task.Type,
-			Target:    task.Target,
+			Type:      taskType,
+			Target:    target,
 			Interval:  int(task.IntervalSeconds),
 		})
 	}
 	if err := tasks.EditPingTask(updates); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, connectError(connect.CodeNotFound, err)
+		}
 		return nil, connectError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&adminv1.UpdatePingTasksResponse{}), nil

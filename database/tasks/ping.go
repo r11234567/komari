@@ -137,6 +137,13 @@ func editPingTasks(db *gorm.DB, tasks []*models.PingTask, now time.Time) error {
 			if err := removed.Delete(&models.PingLatencyNotification{}).Error; err != nil {
 				return err
 			}
+			removedLoss := tx.Model(&models.PingLossNotification{}).Where("task_id = ?", task.Id)
+			if len(task.Clients) > 0 {
+				removedLoss = removedLoss.Where("client NOT IN ?", []string(task.Clients))
+			}
+			if err := removedLoss.Delete(&models.PingLossNotification{}).Error; err != nil {
+				return err
+			}
 			if probeChanged {
 				reset := models.NewPingLatencyState().UpdateValues()
 				reset["revision"] = gorm.Expr("revision + 1")

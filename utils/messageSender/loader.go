@@ -7,6 +7,35 @@ import (
 	"github.com/komari-monitor/komari/utils/messageSender/factory"
 )
 
+// ValidateProviderConfig validates that addition is a non-null JSON object and,
+// for legacy factory-backed providers, verifies config decoding and Init().
+func ValidateProviderConfig(name string, addition string) error {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(addition), &raw); err != nil || raw == nil {
+		if err != nil {
+			return fmt.Errorf("invalid configuration JSON for provider %s: %w", name, err)
+		}
+		return fmt.Errorf("configuration for provider %s must be a JSON object", name)
+	}
+	if NotificationChannelRegistered(name) {
+		return nil
+	}
+	constructor, exists := factory.GetConstructor(name)
+	if !exists {
+		return fmt.Errorf("message sender provider not found: %s", name)
+	}
+	provider := constructor()
+	if err := json.Unmarshal([]byte(addition), provider.GetConfiguration()); err != nil {
+		return fmt.Errorf("failed to load config for provider %s: %w", name, err)
+	}
+	if err := provider.Init(); err != nil {
+		_ = provider.Destroy()
+		return fmt.Errorf("failed to init provider %s: %w", name, err)
+	}
+	_ = provider.Destroy()
+	return nil
+}
+
 func LoadProvider(name string, addition string) error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
