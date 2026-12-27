@@ -2036,14 +2036,16 @@ func DeleteAllRecords(ctx context.Context) error {
 	}
 	defer release()
 
+	var errs []error
 	for _, metricName := range recordMetricNames {
 		if _, err := s.DeleteBefore(ctx, metricName, farFuture()); err != nil {
 			logger.Errorf("metricstore", "Failed to delete metric %s: %v", metricName, err)
+			errs = append(errs, fmt.Errorf("delete metric %s: %w", metricName, err))
 		}
 	}
 	clearReportTrafficStates()
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteAllPingRecords 删除全部 ping 记录（保留指标定义）。

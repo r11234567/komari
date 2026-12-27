@@ -59,3 +59,22 @@ func TestOnlyInteractiveAdminsCanUseLoginSettingsGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreCheckDoesNotHoldMutexDuringValidCallback(t *testing.T) {
+	now := time.Now()
+	var s *store
+	s = newStore(func() time.Time { return now }, func(binding) bool {
+		// Acquiring s.mu inside valid() would deadlock if check() still held it.
+		s.mu.Lock()
+		s.mu.Unlock()
+		return true
+	})
+	b := binding{user: "user", session: "session"}
+	token, err := s.create(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.check(token, b.user, b.session); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -583,13 +583,16 @@ func RescueWatchEnrollmentKey(ctx context.Context, agentID, token string) (strin
 func RescueWatchEnrollmentWithdrawn(ctx context.Context, agentID, key string) (bool, error) {
 	var row models.AgentCredential
 	err := dbcore.GetDBInstance().WithContext(ctx).
-		Select("agent_key_id", "revoked_at", "enrollment_expires_at", "lifecycle_version", "refresh_expires_at").
+		Select("agent_key_id", "revoked_at", "enrollment_expires_at", "lifecycle_version", "refresh_expires_at", "security_epoch").
 		First(&row, "client = ?", agentID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if curEpoch := dbcore.CurrentSecurityEpoch(); curEpoch > 1 && row.SecurityEpoch < curEpoch {
+		return true, nil
 	}
 	now := time.Now().UTC()
 	return row.AgentKeyID != key || row.RevokedAt != nil ||

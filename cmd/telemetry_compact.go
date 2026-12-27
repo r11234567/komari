@@ -89,7 +89,16 @@ func init() {
 // Environment keys take precedence over files in secureconfig as well. Never
 // print the material; its copy and manifest are private rollback files.
 func backupCompactMetadata(ctx context.Context, db *gorm.DB, directory, keyFile, environmentKey string) error {
+	if err := os.Chmod(directory, 0o700); err != nil {
+		return err
+	}
 	path := filepath.Join(directory, "komari.db")
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = os.Remove(path)
+		}
+	}()
 	if err := db.WithContext(ctx).Exec("VACUUM INTO '" + strings.ReplaceAll(filepath.ToSlash(path), "'", "''") + "'").Error; err != nil {
 		return err
 	}
@@ -169,7 +178,11 @@ func backupCompactMetadata(ctx context.Context, db *gorm.DB, directory, keyFile,
 	if err != nil {
 		return err
 	}
-	return writeCompactRollbackFile(filepath.Join(directory, "metadata.json"), strings.NewReader(string(b)+"\n"))
+	if err := writeCompactRollbackFile(filepath.Join(directory, "metadata.json"), strings.NewReader(string(b)+"\n")); err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
 func writeCompactRollbackFile(path string, source io.Reader) error {

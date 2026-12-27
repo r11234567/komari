@@ -79,6 +79,13 @@ type downloadResponseOptions struct {
 	OfficeCompatible bool
 }
 
+const downloadChunkSizeTTL = 30 * time.Minute
+
+type cachedDownloadChunkEntry struct {
+	size       int64
+	recordedAt time.Time
+}
+
 var (
 	uploadMu           sync.Mutex
 	uploadSessions     = make(map[string]*uploadSession)
@@ -86,20 +93,29 @@ var (
 	previewTokenMu     sync.Mutex
 	previewTokens      = make(map[string]previewToken)
 	downloadChunkMu    sync.RWMutex
-	downloadChunkSizes = make(map[string]int64)
+	downloadChunkSizes = make(map[string]cachedDownloadChunkEntry)
 )
 
 func cachedDownloadChunkSize(clientUUID string) int64 {
 	if clientUUID == "" {
 		return DefaultTransferChunkSize
 	}
+	now := time.Now()
 	downloadChunkMu.RLock()
-	size := downloadChunkSizes[clientUUID]
+	entry, ok := downloadChunkSizes[clientUUID]
 	downloadChunkMu.RUnlock()
-	if size < MinTransferChunkSize || size > MaxTransferChunkSize {
+	if !ok || entry.size < MinTransferChunkSize || entry.size > MaxTransferChunkSize {
 		return DefaultTransferChunkSize
 	}
-	return size
+	if now.Sub(entry.recordedAt) >= downloadChunkSizeTTL {
+		downloadChunkMu.Lock()
+		if current, exists := downloadChunkSizes[clientUUID]; exists && now.Sub(current.recordedAt) >= downloadChunkSizeTTL {
+			delete(downloadChunkSizes, clientUUID)
+		}
+		downloadChunkMu.Unlock()
+		return DefaultTransferChunkSize
+	}
+	return entry.size
 }
 
 func downloadChunkSizeForRequest(c *gin.Context, clientUUID string) int64 {
@@ -121,15 +137,16 @@ func rememberDownloadChunkSize(clientUUID string, size int64) {
 	if clientUUID == "" || size < MinTransferChunkSize || size > MaxTransferChunkSize {
 		return
 	}
+	now := time.Now()
 	downloadChunkMu.Lock()
-	if existing := downloadChunkSizes[clientUUID]; existing >= MinTransferChunkSize && existing < size {
+	if existing, ok := downloadChunkSizes[clientUUID]; ok && now.Sub(existing.recordedAt) < downloadChunkSizeTTL && existing.size >= MinTransferChunkSize && existing.size < size {
 		downloadChunkMu.Unlock()
 		return
 	}
 	if downloadChunkSizes == nil {
-		downloadChunkSizes = make(map[string]int64)
+		downloadChunkSizes = make(map[string]cachedDownloadChunkEntry)
 	}
-	downloadChunkSizes[clientUUID] = size
+	downloadChunkSizes[clientUUID] = cachedDownloadChunkEntry{size: size, recordedAt: now}
 	downloadChunkMu.Unlock()
 }
 
@@ -1220,7 +1237,23 @@ func SweepExpiredUploads(ctx context.Context, now time.Time, cursor string) stri
 			continue
 		}
 		session, err := loadUploadSession(id)
-		if err != nil || now.Before(session.ExpiresAt) || session.SystemUser == "" {
+		if err != nil {
+			if info, statErr := entry.Info(); statErr == nil && now.Sub(info.ModTime()) >= uploadSessionTTL {
+				removeUploadSessionState(id)
+			}
+			continue
+		}
+		if now.Before(session.ExpiresAt) {
+			continue
+		}
+		if session.SystemUser == "" {
+			if session.UUID == "" || session.WorkspaceID == "" || session.Path == "" {
+				removeUploadSessionState(id)
+			}
+			continue
+		}
+		if session.UUID == "" || session.WorkspaceID == "" || session.Path == "" {
+			removeUploadSessionState(id)
 			continue
 		}
 		if err := cancelAgentUpload(ctx, session); err == nil {

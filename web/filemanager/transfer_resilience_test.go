@@ -270,3 +270,80 @@ func TestUploadSessionDirectoryFollowsCustomDataRootAndReadOnlyCWD(t *testing.T)
 		t.Fatalf("unpinned uploadSessionDirectory() = %q, want %q", gotUnpinned, wantDir)
 	}
 }
+
+func TestDownloadChunkCacheExpiresAfterTTL(t *testing.T) {
+	const clientID = "chunk-ttl-client"
+	t.Cleanup(func() {
+		downloadChunkMu.Lock()
+		delete(downloadChunkSizes, clientID)
+		downloadChunkMu.Unlock()
+	})
+	rememberDownloadChunkSize(clientID, MinTransferChunkSize)
+	if got := cachedDownloadChunkSize(clientID); got != MinTransferChunkSize {
+		t.Fatalf("cached chunk size = %d, want %d", got, MinTransferChunkSize)
+	}
+	downloadChunkMu.Lock()
+	entry := downloadChunkSizes[clientID]
+	entry.recordedAt = time.Now().Add(-downloadChunkSizeTTL - time.Second)
+	downloadChunkSizes[clientID] = entry
+	downloadChunkMu.Unlock()
+	if got := cachedDownloadChunkSize(clientID); got != DefaultTransferChunkSize {
+		t.Fatalf("expired chunk size = %d, want default %d", got, DefaultTransferChunkSize)
+	}
+}
+
+func TestSweepExpiredUploadsRemovesMissingFieldsAndCorruptExpiredFiles(t *testing.T) {
+	dir := t.TempDir()
+	layout, err := datadir.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout.Custom = true
+	prevPinned := datadir.SwapPinned(&layout)
+	t.Cleanup(func() { datadir.SwapPinned(prevPinned) })
+	uploadDir, err := uploadSessionDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missingPathID := "orphan-missing-path"
+	if err := saveUploadSession(&uploadSession{
+		ID:          missingPathID,
+		UUID:        "client-a",
+		WorkspaceID: "ws-1",
+		SystemUser:  "root",
+		ExpiresAt:   time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacyNoUserID := "legacy-no-user-kept"
+	if err := saveUploadSession(&uploadSession{
+		ID:          legacyNoUserID,
+		UUID:        "client-a",
+		WorkspaceID: "ws-1",
+		Path:        "/tmp/legacy.bin",
+		ExpiresAt:   time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	corruptID := "orphan-corrupt-json"
+	corruptPath := filepath.Join(uploadDir, ".komari-upload-"+corruptID+".json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-uploadSessionTTL - time.Minute)
+	if err := os.Chtimes(corruptPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	SweepExpiredUploads(context.Background(), time.Now(), "")
+	for _, id := range []string{missingPathID, corruptID} {
+		if _, err := os.Stat(filepath.Join(uploadDir, ".komari-upload-"+id+".json")); !os.IsNotExist(err) {
+			t.Fatalf("expected expired orphan %s to be deleted, stat err=%v", id, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(uploadDir, ".komari-upload-"+legacyNoUserID+".json")); err != nil {
+		t.Fatalf("expected legacy record without SystemUser to be preserved: %v", err)
+	}
+}

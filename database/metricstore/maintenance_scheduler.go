@@ -297,6 +297,9 @@ func RunMaintenance(ctx context.Context, now time.Time) (SchedulerResult, error)
 		cleanupCtx, cancel := context.WithTimeout(ctx, maintenanceCleanupBudget)
 		if err := storeOperations.AcquireShared(cleanupCtx); err != nil {
 			cancel()
+			metricMaintenance.mu.Lock()
+			metricMaintenance.enqueue(cleanupTask.kind, cleanupTask.metricName, cleanupTask.due)
+			metricMaintenance.mu.Unlock()
 			errs = append(errs, fmt.Errorf("wait for cleanup maintenance slot: %w", err))
 			break
 		}

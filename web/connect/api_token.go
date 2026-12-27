@@ -108,9 +108,10 @@ func (s *apiTokenService) RevokeApiToken(ctx context.Context, req *connect.Reque
 }
 
 func (s *apiTokenService) DisableLegacyApiKey(ctx context.Context, _ *connect.Request[adminv1.DisableLegacyApiKeyRequest]) (*connect.Response[adminv1.DisableLegacyApiKeyResponse], error) {
-	_, err := requireInteractiveAdministrator(ctx)
+	owner, err := requireInteractiveAdministrator(ctx)
 	if err != nil {
 		return nil, err
 	}
+	auditlog.Log(rpc.MetaFromContext(ctx).RemoteIP, owner, "disable legacy API key (already retired)", "info")
 	return connect.NewResponse(&adminv1.DisableLegacyApiKeyResponse{}), nil
 }

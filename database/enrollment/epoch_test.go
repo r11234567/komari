@@ -40,3 +40,19 @@ func TestEpochMismatchRejectedUntilSignedRefreshUpgrades(t *testing.T) {
 	require.NoError(t, db.First(&current, "client = ?", record.Client).Error)
 	require.Equal(t, uint64(2), current.SecurityEpoch)
 }
+
+func TestRescueWatchEnrollmentWithdrawnChecksSecurityEpoch(t *testing.T) {
+	t.Cleanup(func() { dbcore.SetCurrentSecurityEpoch(1) })
+	db, _, record, _ := rotationFixture(t)
+	restore := dbcore.SetDBInstanceForTest(db)
+	t.Cleanup(restore)
+
+	withdrawn, err := RescueWatchEnrollmentWithdrawn(context.Background(), record.Client, record.AgentKeyID)
+	require.NoError(t, err)
+	require.False(t, withdrawn)
+
+	dbcore.SetCurrentSecurityEpoch(2)
+	withdrawn, err = RescueWatchEnrollmentWithdrawn(context.Background(), record.Client, record.AgentKeyID)
+	require.NoError(t, err)
+	require.True(t, withdrawn)
+}
