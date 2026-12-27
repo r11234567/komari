@@ -378,6 +378,9 @@ func percentileSorted(values []float64, p float64) float64 {
 //
 // alignTime 将时间向下对齐到指定间隔的桶起点。
 func alignTime(t time.Time, interval time.Duration) time.Time {
+	if interval <= 0 {
+		return t.UTC()
+	}
 	nano := t.UTC().UnixNano()
 	size := interval.Nanoseconds()
 	// Floor division toward negative infinity so timestamps before the Unix

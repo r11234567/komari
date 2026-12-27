@@ -184,6 +184,11 @@ func (m *manager) stop() error {
 	}
 
 	m.mu.Lock()
+	if !m.running || m.cmd != cmd || m.cmd == nil || m.cmd.Process == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	prevMessage := m.message
 	m.stopRequested = true
 	m.message = "stopping cloudflared..."
 	m.mu.Unlock()
@@ -195,6 +200,12 @@ func (m *manager) stop() error {
 		signalErr = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	if signalErr != nil {
+		m.mu.Lock()
+		if m.cmd == cmd && m.running {
+			m.stopRequested = false
+			m.message = prevMessage
+		}
+		m.mu.Unlock()
 		return signalErr
 	}
 

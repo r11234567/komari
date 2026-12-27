@@ -90,3 +90,27 @@ func TestGet2FACodeBoundsAndPreservesBody(t *testing.T) {
 		}
 	}
 }
+
+func TestSensitive2FAReplayCacheIsBounded(t *testing.T) {
+	sensitive2FAReplayCache.Lock()
+	prev := sensitive2FAReplayCache.used
+	sensitive2FAReplayCache.used = make(map[string]time.Time)
+	sensitive2FAReplayCache.Unlock()
+	t.Cleanup(func() {
+		sensitive2FAReplayCache.Lock()
+		sensitive2FAReplayCache.used = prev
+		sensitive2FAReplayCache.Unlock()
+	})
+	now := time.Now()
+	for i := 0; i < maxSensitive2FAReplayEntries+50; i++ {
+		if !claimSensitive2FACode("u-"+string(rune(i)), "123456", now.Add(time.Duration(i)*time.Millisecond)) {
+			t.Fatalf("unique key %d rejected", i)
+		}
+	}
+	sensitive2FAReplayCache.Lock()
+	size := len(sensitive2FAReplayCache.used)
+	sensitive2FAReplayCache.Unlock()
+	if size > maxSensitive2FAReplayEntries {
+		t.Fatalf("replay cache size = %d, exceeds cap %d", size, maxSensitive2FAReplayEntries)
+	}
+}

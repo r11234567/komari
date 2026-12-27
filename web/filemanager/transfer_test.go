@@ -211,11 +211,11 @@ func TestNextReducedTransferChunkSize(t *testing.T) {
 
 func TestDownloadChunkSizeRequestUsesSaferCachedValue(t *testing.T) {
 	downloadChunkMu.Lock()
-	downloadChunkSizes = map[string]int64{"client": 4 * 1024 * 1024}
+	downloadChunkSizes = map[string]cachedDownloadChunkEntry{"client": {size: 4 * 1024 * 1024, recordedAt: time.Now()}}
 	downloadChunkMu.Unlock()
 	t.Cleanup(func() {
 		downloadChunkMu.Lock()
-		downloadChunkSizes = make(map[string]int64)
+		downloadChunkSizes = make(map[string]cachedDownloadChunkEntry)
 		downloadChunkMu.Unlock()
 	})
 	gin.SetMode(gin.TestMode)

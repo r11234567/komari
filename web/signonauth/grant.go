@@ -81,15 +81,25 @@ func (s *store) create(b binding) (string, error) {
 }
 
 func (s *store) check(token, user, session string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	key := sha256.Sum256([]byte(token))
+	s.mu.Lock()
 	g, ok := s.grants[key]
 	if !ok || g.user != user || g.session != session {
+		s.mu.Unlock()
 		return ErrLocked
 	}
-	if !s.now().Before(g.expires) || !s.valid(g.binding) {
+	if !s.now().Before(g.expires) {
 		delete(s.grants, key)
+		s.mu.Unlock()
+		return ErrLocked
+	}
+	s.mu.Unlock()
+	if !s.valid(g.binding) {
+		s.mu.Lock()
+		if cur, exists := s.grants[key]; exists && cur.binding == g.binding {
+			delete(s.grants, key)
+		}
+		s.mu.Unlock()
 		return ErrLocked
 	}
 	return nil

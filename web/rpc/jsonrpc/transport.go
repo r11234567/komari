@@ -394,7 +394,7 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 		// 优先查询参数 ?Authorization=<token>，再尝试 Bearer header。
 		if token := c.Query("Authorization"); token != "" {
 			meta.ClientToken = token
-		} else if auth := c.GetHeader("Authorization"); auth != "" && len(auth) > len("Bearer ") {
+		} else if auth := c.GetHeader("Authorization"); len(auth) > len("Bearer ") && strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
 			meta.ClientToken = auth[len("Bearer "):]
 		}
 	}

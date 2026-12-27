@@ -18,7 +18,10 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 )
 
-const max2FABodyBytes = 64 << 10
+const (
+	max2FABodyBytes              = 64 << 10
+	maxSensitive2FAReplayEntries = 4096
+)
 
 var sensitive2FAReplayCache = struct {
 	sync.Mutex
@@ -82,6 +85,20 @@ func claimSensitive2FACode(userUUID, code string, now time.Time) bool {
 	}
 	if sensitive2FAReplayCache.used[key].After(now) {
 		return false
+	}
+	for len(sensitive2FAReplayCache.used) >= maxSensitive2FAReplayEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for cached, expiresAt := range sensitive2FAReplayCache.used {
+			if oldestKey == "" || expiresAt.Before(oldestExp) {
+				oldestKey = cached
+				oldestExp = expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(sensitive2FAReplayCache.used, oldestKey)
 	}
 	sensitive2FAReplayCache.used[key] = now.Add(90 * time.Second)
 	return true

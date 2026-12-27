@@ -36,7 +36,7 @@ func workerSandboxFilter() (*os.File, error) {
 		syscallNum    = 0  // struct seccomp_data.nr
 		auditArch     = 4  // struct seccomp_data.arch
 		cloneFlags    = 16 // low word of the first argument on supported architectures
-		namespaces    = unix.CLONE_NEWNS | unix.CLONE_NEWCGROUP | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWUSER | unix.CLONE_NEWPID | unix.CLONE_NEWNET
+		namespaces    = unix.CLONE_NEWNS | unix.CLONE_NEWCGROUP | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWUSER | unix.CLONE_NEWPID | unix.CLONE_NEWNET | unix.CLONE_NEWTIME
 		denied        = unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 		unimplemented = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
 	)
