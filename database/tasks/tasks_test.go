@@ -4,15 +4,29 @@ import (
 	"testing"
 	"time"
 
-	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestClearTaskResultsByTimeBeforeUsesUTCTimeValue(t *testing.T) {
-	flags.DatabaseType = flags.DatabaseTypeSQLite
-	flags.DatabaseFile = "file:task_cleanup_time?mode=memory&cache=shared"
-	db := dbcore.GetDBInstance()
+	db, err := gorm.Open(sqlite.Open("file:task_cleanup_time?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Task{}, &models.TaskResult{}); err != nil {
+		t.Fatalf("migrate db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	restore := dbcore.SetDBInstanceForTest(db)
+	t.Cleanup(func() {
+		restore()
+		_ = sqlDB.Close()
+	})
 
 	taskID := "task-cleanup-time"
 	if err := db.Create(&models.Task{TaskId: taskID, Command: "true"}).Error; err != nil {

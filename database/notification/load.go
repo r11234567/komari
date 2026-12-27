@@ -53,13 +53,8 @@ func AddLoadNotification(clients []string, name string, metric string, threshold
 	return notification.Id, ReloadLoadNotificationSchedule()
 }
 func DeleteLoadNotification(id []uint) error {
-	db := dbcore.GetDBInstance()
-	result := db.Where("id IN ?", id).Delete(&models.LoadNotification{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+	if err := deleteNotificationsByID(dbcore.GetDBInstance(), &models.LoadNotification{}, id); err != nil {
+		return err
 	}
 	return ReloadLoadNotificationSchedule()
 }

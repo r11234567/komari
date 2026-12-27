@@ -11,7 +11,11 @@ import (
 
 func TestEditPingTasksDeletesOrphanLatencyAndLossNotifications(t *testing.T) {
 	db := newPingTaskTestDB(t)
-	require.NoError(t, db.AutoMigrate(&models.PingLatencyNotification{}, &models.PingLossNotification{}))
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.PingLatencyNotification{}, &models.PingLossNotification{}))
+	require.NoError(t, db.Create(&[]models.Client{
+		{UUID: "node-a", Token: "tok-a", Name: "Node A"},
+		{UUID: "node-b", Token: "tok-b", Name: "Node B"},
+	}).Error)
 
 	task := models.PingTask{
 		Name:     "probe",

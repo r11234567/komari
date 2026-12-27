@@ -169,15 +169,19 @@ func adminDeleteLoadNotification(_ context.Context, req *rpc.JsonRpcRequest) (an
 	var params struct {
 		ID []uint `json:"id"`
 	}
-	req.BindParams(&params)
+	if err := req.BindParams(&params); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+	}
 	if len(params.ID) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
-	if err := notification.DeleteLoadNotification(params.ID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+	for _, id := range params.ID {
+		if id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "notification id must be positive", nil)
 		}
-		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+	}
+	if err := notification.DeleteLoadNotification(params.ID); err != nil {
+		return nil, mapTrafficReportNotificationError("Failed to delete load notifications", err)
 	}
 	return nil, nil
 }
@@ -514,11 +518,13 @@ func adminDeletePingLossNotifications(_ context.Context, req *rpc.JsonRpcRequest
 	if len(params.ID) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
-	if err := notification.DeletePingLossNotifications(params.ID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, rpc.MakeError(rpc.NotFound, err.Error(), nil)
+	for _, id := range params.ID {
+		if id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "notification id must be positive", nil)
 		}
-		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+	}
+	if err := notification.DeletePingLossNotifications(params.ID); err != nil {
+		return nil, mapTrafficReportNotificationError("Failed to delete ping loss notifications", err)
 	}
 	return nil, nil
 }

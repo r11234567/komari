@@ -72,8 +72,13 @@ func adminDeletePingLatencyNotifications(_ context.Context, req *rpc.JsonRpcRequ
 	if len(params.IDs) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
+	for _, id := range params.IDs {
+		if id == 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "notification id must be positive", nil)
+		}
+	}
 	if err := notification.DeletePingLatencyNotifications(params.IDs); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+		return nil, mapTrafficReportNotificationError("Failed to delete ping latency notifications", err)
 	}
 	return nil, nil
 }

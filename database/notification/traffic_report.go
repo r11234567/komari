@@ -49,6 +49,49 @@ func EnsureClientsExist(db *gorm.DB, uuids []string) error {
 	return nil
 }
 
+func normalizePositiveNotificationIDs(ids []uint) ([]uint, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("%w: at least one notification ID is required", ErrInvalidNotificationParams)
+	}
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			return nil, fmt.Errorf("%w: notification ID must be positive", ErrInvalidNotificationParams)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique, nil
+}
+
+func deleteNotificationsByID(db *gorm.DB, model any, ids []uint) error {
+	unique, err := normalizePositiveNotificationIDs(ids)
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var existingCount int64
+		if err := tx.Model(model).Where("id IN ?", unique).Count(&existingCount).Error; err != nil {
+			return err
+		}
+		if existingCount != int64(len(unique)) {
+			return gorm.ErrRecordNotFound
+		}
+		result := tx.Where("id IN ?", unique).Delete(model)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != int64(len(unique)) {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+}
+
 func normalizeNotificationUUIDs(uuids []string) ([]string, error) {
 	if len(uuids) == 0 {
 		return nil, fmt.Errorf("%w: at least one client UUID is required", ErrInvalidNotificationParams)
