@@ -45,6 +45,13 @@ func authorize(ctx context.Context, short string, required bool) (string, error)
 }
 
 func List(ctx context.Context) ([]plugin.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	meta := rpc.MetaFromContext(ctx)
+	if meta != nil && meta.Principal != nil && meta.Principal.APIToken != nil && meta.Principal.HasAPIScope(rpc.ScopePluginsRead) {
+		return plugin.List(), nil
+	}
 	if _, err := authorize(ctx, "", false); err != nil {
 		return nil, err
 	}

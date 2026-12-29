@@ -584,12 +584,14 @@ func (s *metricsService) ListPingTasks(ctx context.Context, _ *connect.Request[m
 	isToken := meta != nil && meta.Principal != nil && meta.Principal.APIToken != nil
 	result := make([]*metricsv1.PingTask, 0, len(taskList))
 	for _, task := range taskList {
-		if isToken && !task.DefaultOn {
-			allowed := false
-			for _, id := range task.Clients {
-				if meta.Principal.AllowsAgent(id) {
-					allowed = true
-					break
+		if isToken {
+			allowed := meta.Principal.APIToken.AllAgents && time.Now().Before(meta.Principal.APIToken.ExpiresAt)
+			if !allowed {
+				for _, id := range task.Clients {
+					if meta.Principal.AllowsAgent(id) {
+						allowed = true
+						break
+					}
 				}
 			}
 			if !allowed {
