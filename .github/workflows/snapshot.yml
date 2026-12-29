@@ -68,7 +68,7 @@ jobs:
               exit 1
             }
           else
-            snapshot_tag="Snapshot-$(date -u -d '+8 hours' +%y%m%d%H%M)"
+            snapshot_tag="Snapshot-$(date -u +%y%m%d%H%M)"
           fi
           echo "snapshot_tag=${snapshot_tag}" >> "${GITHUB_OUTPUT}"
           echo "app_version=${snapshot_tag}" >> "${GITHUB_OUTPUT}"
@@ -323,7 +323,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          release_time="$(date -u -d '+8 hours' '+%Y-%m-%d %H:%M')"
+          release_time="$(date -u '+%Y-%m-%d %H:%M')"
           version_hash="${GITHUB_SHA::7}"
 
           # 快照说明只列提交记录。基线取最近一个正式版标签；排除自动化提交
@@ -349,7 +349,7 @@ jobs:
           release_notes="$(printf '%s\n' \
             "<!-- komari-version-hash: ${version_hash} -->" \
             "" \
-            "快照 \`${APP_VERSION}\`，构建自 \`main\` 的 \`${version_hash}\`，${release_time}（北京时间）。" \
+            "快照 \`${APP_VERSION}\`，构建自 \`main\` 的 \`${version_hash}\`，${release_time}（UTC）。" \
             "" \
             "### ${commit_heading}" \
             "" \
