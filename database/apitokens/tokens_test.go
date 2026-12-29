@@ -74,6 +74,7 @@ func TestTokenPolicyRejectsBroadDefaultsUnknownScopesAndInfiniteLifetimes(t *tes
 	valid := Policy{Name: "read", Scopes: []string{rpc.ScopeNodesRead}, AgentIDs: []string{"node-a"}, ExpiresAt: now.Add(time.Hour)}
 	for _, alter := range []func(*Policy){
 		func(p *Policy) { p.Scopes = nil }, func(p *Policy) { p.Scopes = []string{"admin:*"} },
+		func(p *Policy) { p.Scopes = []string{"plugins:logs"} },
 		func(p *Policy) { p.AgentIDs = nil }, func(p *Policy) { p.AllAgents = true },
 		func(p *Policy) { p.ExpiresAt = time.Time{} }, func(p *Policy) { p.ExpiresAt = now.Add(MaxLifetime + time.Hour) },
 		func(p *Policy) { p.AllowedCIDRs = []string{"*"} },
@@ -83,4 +84,9 @@ func TestTokenPolicyRejectsBroadDefaultsUnknownScopesAndInfiniteLifetimes(t *tes
 		_, err := Validate(p, now)
 		require.ErrorIs(t, err, ErrPolicy)
 	}
+	all := valid
+	all.Scopes = append(rpc.AllAPITokenScopes(), rpc.ScopeNodesRead)
+	validated, err := Validate(all, now)
+	require.NoError(t, err)
+	require.Len(t, validated.Scopes, len(rpc.AllAPITokenScopes()))
 }

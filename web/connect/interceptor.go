@@ -132,11 +132,17 @@ func (i *policyInterceptor) authorize(ctx context.Context, procedure string) (co
 	if meta == nil || meta.Principal == nil {
 		return ctx, func() {}, connect.NewError(connect.CodeUnauthenticated, errors.New("authentication context is missing"))
 	}
-	if !meta.Principal.AllowsAPIProcedure(procedure) {
-		return ctx, func() {}, connect.NewError(connect.CodePermissionDenied, errors.New("API token lacks permission for this procedure"))
-	}
-	if policy.role != rpc.RoleGuest && !meta.Principal.HasRole(policy.role) {
-		return ctx, func() {}, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
+	if meta.Principal.APIToken != nil {
+		if policy.role == rpc.RoleClient || !meta.Principal.AllowsAPIProcedure(procedure) {
+			return ctx, func() {}, connect.NewError(connect.CodePermissionDenied, errors.New("API token lacks permission for this procedure"))
+		}
+	} else {
+		if !meta.Principal.AllowsAPIProcedure(procedure) {
+			return ctx, func() {}, connect.NewError(connect.CodePermissionDenied, errors.New("API token lacks permission for this procedure"))
+		}
+		if policy.role != rpc.RoleGuest && !meta.Principal.HasRole(policy.role) {
+			return ctx, func() {}, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
+		}
 	}
 	if policy.maxDuration <= 0 {
 		return ctx, func() {}, nil

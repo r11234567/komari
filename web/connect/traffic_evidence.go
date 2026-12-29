@@ -134,7 +134,10 @@ func (s *metricsService) SubmitTrafficEvidence(ctx context.Context, req *connect
 
 func trafficEvidenceReader(ctx context.Context, agent string) (*trafficevidence.Store, error) {
 	if evidenceReaderID(ctx) == "" {
-		return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator browser session is required"))
+		return nil, connectError(connect.CodePermissionDenied, errors.New("an administrator browser session or traffic:read API token is required"))
+	}
+	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.Principal != nil && !meta.Principal.AllowsAgent(agent) {
+		return nil, connectError(connect.CodePermissionDenied, errors.New("API token cannot access this node"))
 	}
 	if !validEvidenceID(agent) {
 		return nil, connectError(connect.CodeInvalidArgument, errors.New("invalid agent ID"))
@@ -155,8 +158,14 @@ func trafficEvidenceReader(ctx context.Context, agent string) (*trafficevidence.
 
 func evidenceReaderID(ctx context.Context) string {
 	meta := rpc.MetaFromContext(ctx)
-	if meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalUser && meta.SessionToken != "" {
+	if meta == nil || meta.Principal == nil {
+		return ""
+	}
+	if meta.Principal.Type == rpc.PrincipalUser && meta.SessionToken != "" {
 		return meta.UserUUID
+	}
+	if meta.Principal.APIToken != nil && meta.Principal.HasAPIScope(rpc.ScopeTrafficRead) {
+		return "api_token:" + meta.Principal.APIToken.ID
 	}
 	return ""
 }
@@ -207,7 +216,11 @@ func (s *metricsService) GetTrafficEvidenceOverview(ctx context.Context, _ *conn
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
 	result := &metrics.GetTrafficEvidenceOverviewResponse{ServerTime: timestamppb.New(now)}
+	meta := rpc.MetaFromContext(ctx)
 	for id, enabled := range nodes {
+		if meta != nil && meta.Principal != nil && !meta.Principal.AllowsAgent(id) {
+			continue
+		}
 		item := snapshots[id]
 		node := &metrics.TrafficEvidenceNode{
 			AgentId: id, AgentOnline: agent.IsAgentOnline(id), MonitoringEnabled: enabled,
@@ -286,6 +299,9 @@ func (s *metricsService) ListTrafficEvidence(ctx context.Context, req *connect.R
 }
 
 func (s *metricsService) MarkTrafficEvidenceRead(ctx context.Context, req *connect.Request[metrics.MarkTrafficEvidenceReadRequest]) (*connect.Response[metrics.MarkTrafficEvidenceReadResponse], error) {
+	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.Principal != nil && meta.Principal.APIToken != nil {
+		return nil, connectError(connect.CodePermissionDenied, errors.New("API tokens are read-only"))
+	}
 	store, err := trafficEvidenceReader(ctx, req.Msg.AgentId)
 	if err != nil {
 		return nil, err
@@ -322,8 +338,8 @@ func (s *metricsService) GetTrafficEvidenceIncident(ctx context.Context, req *co
 	if err := proto.Unmarshal(data, record); err != nil {
 		return nil, connectError(connect.CodeInternal, nil)
 	}
-	meta := rpc.MetaFromContext(ctx)
-	auditlog.EventLog("info", "Traffic evidence viewed by "+meta.UserUUID+" for agent "+req.Msg.AgentId+" incident "+req.Msg.IncidentId)
+	actor := evidenceReaderID(ctx)
+	auditlog.EventLog("info", "Traffic evidence viewed by "+actor+" for agent "+req.Msg.AgentId+" incident "+req.Msg.IncidentId)
 	return connect.NewResponse(&metrics.GetTrafficEvidenceIncidentResponse{Incident: record}), nil
 }
 

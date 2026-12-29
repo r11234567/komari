@@ -152,10 +152,24 @@ func requireDiagnosticAdmin(ctx context.Context) error {
 	return nil
 }
 
+func diagnosticTokenPrincipal(ctx context.Context, scope string) *rpc.Principal {
+	meta := rpc.MetaFromContext(ctx)
+	if meta == nil || meta.Principal == nil || meta.Principal.APIToken == nil {
+		return nil
+	}
+	if !meta.Principal.HasAPIScope(scope) {
+		return nil
+	}
+	return meta.Principal
+}
+
 func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesValue]) (reply *connect.Response[wrapperspb.BytesValue], result error) {
 	defer func() { auditArchiveAccess(ctx, "list", "", result) }()
-	if err := requireDiagnosticAdmin(ctx); err != nil {
-		return nil, err
+	token := diagnosticTokenPrincipal(ctx, rpc.ScopeQGARead)
+	if token == nil {
+		if err := requireDiagnosticAdmin(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if diagnosticSetting(flags.DiagnosticArchive, "KOMARI_PANEL_DIAGNOSTIC_ARCHIVE") == "" {
 		return diagnosticReply([]byte("[]")), nil
@@ -169,6 +183,15 @@ func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesV
 	if err != nil {
 		return nil, connectError(connect.CodeUnavailable, nil)
 	}
+	if token != nil {
+		filtered := make([]diagnosticrecords.Entry, 0, len(entries))
+		for _, entry := range entries {
+			if nodeID, ok := diagnosticrecords.NodeUUIDFromName(entry.Name); ok && token.AllowsAgent(nodeID) {
+				filtered = append(filtered, entry)
+			}
+		}
+		entries = filtered
+	}
 	encoded, err := json.Marshal(entries)
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, nil)
@@ -179,14 +202,24 @@ func listSealedRecords(ctx context.Context, _ *connect.Request[wrapperspb.BytesV
 func downloadSealedRecord(ctx context.Context, request *connect.Request[wrapperspb.BytesValue]) (reply *connect.Response[wrapperspb.BytesValue], result error) {
 	name := string(request.Msg.GetValue())
 	defer func() { auditArchiveAccess(ctx, "export", name, result) }()
-	if err := requireDiagnosticAdmin(ctx); err != nil {
-		return nil, err
+	token := diagnosticTokenPrincipal(ctx, rpc.ScopeQGAArchivesRead)
+	if token == nil {
+		if err := requireDiagnosticAdmin(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if !diagnosticrecords.ValidName(name) {
 		return nil, connectError(connect.CodeInvalidArgument, nil)
 	}
-	if err := verifyConnectHeaderCredential(ctx, request.Header(), "forensics:export", name); err != nil {
-		return nil, err
+	if token != nil {
+		nodeID, ok := diagnosticrecords.NodeUUIDFromName(name)
+		if !ok || !token.AllowsAgent(nodeID) {
+			return nil, connectError(connect.CodePermissionDenied, errors.New("API token cannot download archive for this node"))
+		}
+	} else {
+		if err := verifyConnectHeaderCredential(ctx, request.Header(), "forensics:export", name); err != nil {
+			return nil, err
+		}
 	}
 	archive, err := openDiagnosticArchive()
 	if err != nil {
@@ -205,8 +238,12 @@ func downloadSealedRecord(ctx context.Context, request *connect.Request[wrappers
 
 func auditArchiveAccess(ctx context.Context, action, name string, result error) {
 	who := "unauthenticated"
-	if m := rpc.MetaFromContext(ctx); m != nil && m.UserUUID != "" {
-		who = m.UserUUID
+	if m := rpc.MetaFromContext(ctx); m != nil {
+		if m.Principal != nil && m.Principal.APIToken != nil {
+			who = "api_token:" + m.Principal.APIToken.ID
+		} else if m.UserUUID != "" {
+			who = m.UserUUID
+		}
 	}
 	status := "success"
 	if result != nil {

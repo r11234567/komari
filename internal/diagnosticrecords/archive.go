@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/r11234567/komari-proto/diagnostics"
 	"github.com/r11234567/komari-proto/signatures"
 )
@@ -75,6 +76,20 @@ type Entry struct {
 }
 
 func ValidName(name string) bool { return bundleName.MatchString(name) }
+
+// NodeUUIDFromName extracts the canonical hyphenated node UUID from a valid
+// sealed diagnostic archive filename (<node-hex>-<stream-hex>-<seq>.tar.gz).
+func NodeUUIDFromName(name string) (string, bool) {
+	if !ValidName(name) {
+		return "", false
+	}
+	hexID := name[:32]
+	parsed, err := uuid.Parse(hexID[:8] + "-" + hexID[8:12] + "-" + hexID[12:16] + "-" + hexID[16:20] + "-" + hexID[20:32])
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
 
 // Archive writes unique immutable entries on a local filesystem. A trusted
 // deployment protects this directory and configures separate off-host retention.

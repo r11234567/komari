@@ -14,6 +14,7 @@ import (
 	connectapi "github.com/komari-monitor/komari/web/connect"
 	"github.com/komari-monitor/komari/web/filemanager"
 	installweb "github.com/komari-monitor/komari/web/install"
+	mcpweb "github.com/komari-monitor/komari/web/mcp"
 	migrationweb "github.com/komari-monitor/komari/web/migration"
 	"github.com/komari-monitor/komari/web/public"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
@@ -129,6 +130,7 @@ func registerPanelAuthAndSystemRoutes(r *gin.Engine) {
 	r.GET("/api/agent-upgrade/intent", admin.GetAgentUpgradeIntent)
 	r.POST("/api/agent-upgrade/status", admin.ReportAgentUpgradeStatus)
 	r.POST("/api/logout", public_api.Logout)
+	mcpweb.Register(r)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
 	// Office Online and image/video previews fetch this URL directly. Access is

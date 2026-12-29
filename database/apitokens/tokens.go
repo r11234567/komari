@@ -45,16 +45,16 @@ func Validate(policy Policy, now time.Time) (Policy, error) {
 	if policy.Name == "" || len(policy.Name) > 80 || !policy.ExpiresAt.After(now) || policy.ExpiresAt.After(now.Add(MaxLifetime)) {
 		return policy, fmt.Errorf("%w: name and expiry within one year are required", ErrPolicy)
 	}
-	if len(policy.Scopes) == 0 || len(policy.Scopes) > 2 || len(policy.AgentIDs) > 500 || len(policy.AllowedCIDRs) > 16 {
-		return policy, ErrPolicy
-	}
 	for _, scope := range policy.Scopes {
-		if scope != rpc.ScopeNodesRead && scope != rpc.ScopeMetricsRead {
+		if !rpc.ValidAPITokenScope(scope) {
 			return policy, ErrPolicy
 		}
 	}
 	slices.Sort(policy.Scopes)
 	policy.Scopes = slices.Compact(policy.Scopes)
+	if len(policy.Scopes) == 0 || len(policy.Scopes) > len(rpc.AllAPITokenScopes()) || len(policy.AgentIDs) > 500 || len(policy.AllowedCIDRs) > 16 {
+		return policy, ErrPolicy
+	}
 	if policy.AllAgents == (len(policy.AgentIDs) > 0) {
 		return policy, fmt.Errorf("%w: select explicit nodes or all nodes", ErrPolicy)
 	}

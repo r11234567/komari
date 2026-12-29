@@ -6,6 +6,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/requestmeta"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -67,6 +68,12 @@ func RequireRole(allowedRoles ...string) gin.HandlerFunc {
 				return
 			}
 		}
+		if slices.Contains(allowedRoles, RoleAdmin) {
+			if p := GetPrincipal(c); p != nil && p.APIToken != nil && p.AllowsAPIRequest(c.Request.Method, c.Request.URL.Path) {
+				c.Next()
+				return
+			}
+		}
 		if AuthStorageUnavailable(c) {
 			c.Header("Retry-After", "2")
 			RespondError(c, http.StatusServiceUnavailable, "authentication storage temporarily unavailable")
@@ -111,7 +118,7 @@ var publicPaths = []string{
 // 依赖 IdentityMiddleware 已设置的 role，对未认证的访客在私有站点模式下进行拦截。
 func PrivateSiteMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if p := GetPrincipal(c); p != nil && p.APIToken != nil && p.AllowsAPIProcedure(c.Request.URL.Path) {
+		if p := GetPrincipal(c); p != nil && p.APIToken != nil && p.AllowsAPIRequest(c.Request.Method, c.Request.URL.Path) {
 			c.Next()
 			return
 		}
