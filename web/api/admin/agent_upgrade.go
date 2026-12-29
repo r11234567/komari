@@ -56,6 +56,7 @@ func ListAgentUpgrades(c *gin.Context) {
 		"latest_source":             catalog.Source,
 		"fallback_version":          catalog.FallbackVersion,
 		"fallback_snapshot_version": catalog.FallbackSnapshotVersion,
+		"release_times":             catalog.ReleaseTimes,
 		"readiness":                 readiness,
 	}
 	if !catalog.CheckedAt.IsZero() {
@@ -101,6 +102,8 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 		seen[id] = struct{}{}
 		deduped = append(deduped, id)
 	}
+	currentVersions := make([]string, 0, len(deduped))
+	nodeInfos := make(map[string]agentupgrade.NodeInfo, len(deduped))
 	for _, id := range deduped {
 		client, err := clients.GetClientByUUID(id)
 		if err != nil || strings.TrimSpace(client.UUID) == "" {
@@ -116,13 +119,21 @@ func ScheduleAgentUpgrades(c *gin.Context) {
 			api.RespondError(c, http.StatusBadRequest, "agent "+id+" credentials are revoked")
 			return
 		}
-		nodeInfo := agentupgrade.NodeInfo{
+		info := agentupgrade.NodeInfo{
 			UUID:           client.UUID,
 			OS:             client.OS,
 			Virtualization: client.Virtualization,
 			Version:        client.Version,
 		}
-		if err := agentupgrade.ValidateTargetForNode(nodeInfo, targetVersion); err != nil {
+		nodeInfos[id] = info
+		if strings.TrimSpace(client.Version) != "" {
+			currentVersions = append(currentVersions, client.Version)
+		}
+	}
+	releaseTimes := agentupgrade.GetReleaseTimes(c.Request.Context(), currentVersions...)
+	for _, id := range deduped {
+		nodeInfo := nodeInfos[id]
+		if err := agentupgrade.ValidateTargetForNodeWithReleaseTimes(nodeInfo, targetVersion, releaseTimes); err != nil {
 			api.RespondError(c, http.StatusBadRequest, err.Error())
 			return
 		}

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -156,6 +157,30 @@ func parseSnapshotTimestamp(raw string) (uint64, bool) {
 	return v, true
 }
 
+func parseSnapshotTime(raw string) (time.Time, bool) {
+	match := snapshotTagRe.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(match) != 2 {
+		return time.Time{}, false
+	}
+	digits := match[1]
+	var layout string
+	switch len(digits) {
+	case 10:
+		layout = "0601021504"
+	case 12:
+		layout = "200601021504"
+	case 14:
+		layout = "20060102150405"
+	default:
+		return time.Time{}, false
+	}
+	parsed, err := time.ParseInLocation(layout, digits, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
+}
+
 func isLegacySemver(version string) bool {
 	parsed, err := parseSemver(version)
 	if err != nil {
@@ -208,6 +233,13 @@ func ValidateNodeSupport(node NodeInfo) error {
 // monotonic upgrade ordering. Panel-managed upgrades never permit downgrades;
 // downgrading requires running komari-host --allow-downgrade over local SSH.
 func ValidateTargetForNode(node NodeInfo, targetVersion string) error {
+	return ValidateTargetForNodeWithReleaseTimes(node, targetVersion, nil)
+}
+
+// ValidateTargetForNodeWithReleaseTimes compares a stable SemVer node against a
+// Snapshot target chronologically when the stable release publication timestamp
+// is known, allowing newer Snapshots while rejecting older ones as downgrades.
+func ValidateTargetForNodeWithReleaseTimes(node NodeInfo, targetVersion string, releaseTimes map[string]time.Time) error {
 	target := strings.TrimSpace(targetVersion)
 	if err := ValidateTargetTagFormat(target); err != nil {
 		return err
@@ -247,6 +279,14 @@ func ValidateTargetForNode(node NodeInfo, targetVersion string) error {
 		return nil
 	}
 	if currentSemverErr == nil && targetIsSnap {
+		if targetSnapTime, ok := parseSnapshotTime(target); ok && releaseTimes != nil {
+			if publishedAt, hasPublished := releaseTimes[NormalizeVersion(current)]; hasPublished && !publishedAt.IsZero() {
+				if targetSnapTime.After(publishedAt) {
+					return nil
+				}
+				return fmt.Errorf("refusing to downgrade agent %s from %s (published %s) to older snapshot %s", node.UUID, current, publishedAt.UTC().Format(time.RFC3339), target)
+			}
+		}
 		return fmt.Errorf("refusing to switch agent %s from stable version %s to snapshot %s", node.UUID, current, target)
 	}
 	if currentSemverErr != nil && targetSemverErr == nil {
