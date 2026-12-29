@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,15 +33,18 @@ const (
 	IntentTTL               = 24 * time.Hour
 	latestCacheTTL          = 10 * time.Minute
 	latestErrorCacheTTL     = 1 * time.Minute
+	latestTagMissTTL        = 5 * time.Minute
 	latestStableReleaseEP   = "https://api.github.com/repos/r11234567/komari-agent/releases/latest"
-	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=10"
+	latestReleaseEP         = "https://api.github.com/repos/r11234567/komari-agent/releases?per_page=20"
+	latestReleaseTagEPBase  = "https://api.github.com/repos/r11234567/komari-agent/releases/tags/"
 )
 
 var (
-	latestReleaseMaxBytes  int64 = 16 << 20
-	latestStableReleaseURL       = latestStableReleaseEP
-	latestReleaseURL             = latestReleaseEP
-	latestReleaseClient          = http.DefaultClient
+	latestReleaseMaxBytes   int64 = 16 << 20
+	latestStableReleaseURL        = latestStableReleaseEP
+	latestReleaseURL              = latestReleaseEP
+	latestReleaseTagURLBase       = latestReleaseTagEPBase
+	latestReleaseClient           = http.DefaultClient
 )
 
 // SignedUpgradeIntent matches komari-agent's hostcmd.PanelUpgradeIntent JSON contract.
@@ -339,11 +343,13 @@ func ListActive(reportedVersions map[string]string) ([]SignedUpgradeIntent, erro
 }
 
 var latestCache struct {
-	mu          sync.Mutex
-	tag         string
-	snapshotTag string
-	checkedAt   time.Time
-	lastSuccess bool
+	mu           sync.Mutex
+	tag          string
+	snapshotTag  string
+	releaseTimes map[string]time.Time
+	tagMissAt    map[string]time.Time
+	checkedAt    time.Time
+	lastSuccess  bool
 }
 
 func parseThreePartSemver(version string) ([3]int, bool) {
@@ -422,9 +428,24 @@ func selectFallbackSnapshotVersion(reportedVersions map[string]string) string {
 }
 
 type githubReleaseItem struct {
-	TagName    string `json:"tag_name"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
+	TagName     string `json:"tag_name"`
+	Draft       bool   `json:"draft"`
+	Prerelease  bool   `json:"prerelease"`
+	PublishedAt string `json:"published_at"`
+	CreatedAt   string `json:"created_at"`
+}
+
+func releaseItemTime(item githubReleaseItem) (time.Time, bool) {
+	for _, raw := range []string{item.PublishedAt, item.CreatedAt} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapshot string) {
@@ -461,62 +482,65 @@ func selectLatestReleases(items []githubReleaseItem) (latestStable, latestSnapsh
 	return latestStable, latestSnapshot
 }
 
-func fetchStableRelease(ctx context.Context, endpoint string) (tag string, ok bool) {
+func fetchStableRelease(ctx context.Context, endpoint string) (tag string, times map[string]time.Time, ok bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		logger.Warnf("agent-upgrade", "failed to build stable release request (%s): %v", endpoint, err)
-		return "", false
+		return "", nil, false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
 	resp, err := latestReleaseClient.Do(req)
 	if err != nil {
 		logger.Warnf("agent-upgrade", "failed to fetch stable release (%s): %v", endpoint, err)
-		return "", false
+		return "", nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", false
+		return "", nil, false
 	}
 	if resp.StatusCode != http.StatusOK {
 		logger.Warnf("agent-upgrade", "stable release endpoint (%s) returned HTTP %d", endpoint, resp.StatusCode)
-		return "", false
+		return "", nil, false
 	}
 	var item githubReleaseItem
 	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&item); err != nil {
 		logger.Warnf("agent-upgrade", "failed to decode stable release (%s): %v", endpoint, err)
-		return "", false
+		return "", nil, false
 	}
 	if item.Draft || item.Prerelease {
-		return "", true
+		return "", nil, true
 	}
 	candidate := strings.TrimSpace(item.TagName)
 	if candidate == "" || ValidateReleaseTag(candidate) != nil {
-		return "", false
+		return "", nil, false
 	}
 	if _, err := parseSemver(candidate); err != nil {
-		return "", false
+		return "", nil, false
 	}
-	return candidate, true
+	if ts, hasTS := releaseItemTime(item); hasTS {
+		times = map[string]time.Time{NormalizeVersion(candidate): ts}
+	}
+	return candidate, times, true
 }
 
-func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot string, ok bool) {
+func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot string, times map[string]time.Time, ok bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		logger.Warnf("agent-upgrade", "failed to build release list request (%s): %v", endpoint, err)
-		return "", "", false
+		return "", "", nil, false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "komari-panel")
 	resp, err := latestReleaseClient.Do(req)
 	if err != nil {
 		logger.Warnf("agent-upgrade", "failed to fetch release list (%s): %v", endpoint, err)
-		return "", "", false
+		return "", "", nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		logger.Warnf("agent-upgrade", "release list endpoint (%s) returned HTTP %d", endpoint, resp.StatusCode)
-		return "", "", false
+		return "", "", nil, false
 	}
 	// Stream-decode one release object at a time so huge asset arrays are
 	// discarded immediately instead of blowing memory or discarding item #0 on EOF.
@@ -524,7 +548,7 @@ func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot st
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('[') {
 		logger.Warnf("agent-upgrade", "release list (%s) did not start with JSON array: %v", endpoint, err)
-		return "", "", false
+		return "", "", nil, false
 	}
 	var items []githubReleaseItem
 	truncated := false
@@ -538,10 +562,155 @@ func fetchReleaseList(ctx context.Context, endpoint string) (stable, snapshot st
 		items = append(items, item)
 	}
 	if len(items) == 0 && truncated {
-		return "", "", false
+		return "", "", nil, false
+	}
+	times = make(map[string]time.Time, len(items))
+	for _, item := range items {
+		if item.Draft {
+			continue
+		}
+		tag := strings.TrimSpace(item.TagName)
+		if tag == "" || ValidateReleaseTag(tag) != nil {
+			continue
+		}
+		if ts, hasTS := releaseItemTime(item); hasTS {
+			times[NormalizeVersion(tag)] = ts
+		}
 	}
 	s, snap := selectLatestReleases(items)
-	return s, snap, true
+	return s, snap, times, true
+}
+
+func mergeReleaseTimesLocked(incoming map[string]time.Time) {
+	if len(incoming) == 0 {
+		return
+	}
+	if latestCache.releaseTimes == nil {
+		latestCache.releaseTimes = make(map[string]time.Time, len(incoming))
+	}
+	for k, v := range incoming {
+		if !v.IsZero() {
+			latestCache.releaseTimes[k] = v.UTC()
+			if latestCache.tagMissAt != nil {
+				delete(latestCache.tagMissAt, k)
+			}
+		}
+	}
+}
+
+func fetchReleaseTimeByTag(ctx context.Context, tag string) (time.Time, bool) {
+	base := strings.TrimRight(latestReleaseTagURLBase, "/") + "/"
+	endpoint := base + url.PathEscape(tag)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return time.Time{}, false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "komari-panel")
+	resp, err := latestReleaseClient.Do(req)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, false
+	}
+	var item githubReleaseItem
+	if err := json.NewDecoder(io.LimitReader(resp.Body, latestReleaseMaxBytes)).Decode(&item); err != nil {
+		return time.Time{}, false
+	}
+	if item.Draft {
+		return time.Time{}, false
+	}
+	return releaseItemTime(item)
+}
+
+func cloneReleaseTimesLocked() map[string]time.Time {
+	if len(latestCache.releaseTimes) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(latestCache.releaseTimes))
+	for k, v := range latestCache.releaseTimes {
+		out[k] = v
+	}
+	return out
+}
+
+// LookupReleaseTime resolves the UTC publication timestamp for a release tag
+// (with or without leading "v") from cache or GitHub Releases tags endpoint.
+func LookupReleaseTime(ctx context.Context, version string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(version)
+	if trimmed == "" || ValidateReleaseTag(trimmed) != nil {
+		return time.Time{}, false
+	}
+	key := NormalizeVersion(trimmed)
+	if ts, ok := parseSnapshotTime(trimmed); ok {
+		return ts, true
+	}
+	if _, err := parseSemver(trimmed); err != nil {
+		return time.Time{}, false
+	}
+	_, _, _, _ = fetchLatestReleaseCatalog(ctx)
+
+	latestCache.mu.Lock()
+	if ts, ok := latestCache.releaseTimes[key]; ok && !ts.IsZero() {
+		latestCache.mu.Unlock()
+		return ts, true
+	}
+	if missAt, ok := latestCache.tagMissAt[key]; ok && time.Since(missAt) < latestTagMissTTL {
+		latestCache.mu.Unlock()
+		return time.Time{}, false
+	}
+	latestCache.mu.Unlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	candidates := []string{key}
+	if !strings.HasPrefix(trimmed, "v") {
+		candidates = append(candidates, "v"+key)
+	} else if trimmed != key {
+		candidates = []string{trimmed, key}
+	}
+	for _, candidate := range candidates {
+		if ts, ok := fetchReleaseTimeByTag(reqCtx, candidate); ok {
+			latestCache.mu.Lock()
+			mergeReleaseTimesLocked(map[string]time.Time{key: ts})
+			latestCache.mu.Unlock()
+			return ts, true
+		}
+	}
+	latestCache.mu.Lock()
+	if latestCache.tagMissAt == nil {
+		latestCache.tagMissAt = make(map[string]time.Time)
+	}
+	latestCache.tagMissAt[key] = time.Now()
+	latestCache.mu.Unlock()
+	return time.Time{}, false
+}
+
+// GetReleaseTimes warms the release catalog and fetches publication timestamps
+// for any requested SemVer tags missing from the cache.
+func GetReleaseTimes(ctx context.Context, versions ...string) map[string]time.Time {
+	_, _, _, _ = fetchLatestReleaseCatalog(ctx)
+	seen := make(map[string]struct{}, len(versions))
+	for _, raw := range versions {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		key := NormalizeVersion(v)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, err := parseSemver(v); err == nil {
+			_, _ = LookupReleaseTime(ctx, v)
+		}
+	}
+	latestCache.mu.Lock()
+	defer latestCache.mu.Unlock()
+	return cloneReleaseTimesLocked()
 }
 
 func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, checkedAt time.Time, ok bool) {
@@ -563,19 +732,21 @@ func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, ch
 	var (
 		wg               sync.WaitGroup
 		stableFromLatest string
+		stableTimes      map[string]time.Time
 		stableOK         bool
 		stableFromList   string
 		snapFromList     string
+		listTimes        map[string]time.Time
 		listOK           bool
 	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		stableFromLatest, stableOK = fetchStableRelease(reqCtx, latestStableReleaseURL)
+		stableFromLatest, stableTimes, stableOK = fetchStableRelease(reqCtx, latestStableReleaseURL)
 	}()
 	go func() {
 		defer wg.Done()
-		stableFromList, snapFromList, listOK = fetchReleaseList(reqCtx, latestReleaseURL)
+		stableFromList, snapFromList, listTimes, listOK = fetchReleaseList(reqCtx, latestReleaseURL)
 	}()
 	wg.Wait()
 
@@ -587,6 +758,8 @@ func fetchLatestReleaseCatalog(ctx context.Context) (stable, snapshot string, ch
 	nextSnap := snapFromList
 
 	latestCache.mu.Lock()
+	mergeReleaseTimesLocked(listTimes)
+	mergeReleaseTimesLocked(stableTimes)
 	if (stableOK || listOK) && (nextStable != "" || nextSnap != "") {
 		if stableOK || nextStable != "" {
 			latestCache.tag = nextStable
@@ -612,6 +785,7 @@ type ReleaseCatalog struct {
 	Source                  string
 	FallbackVersion         string
 	FallbackSnapshotVersion string
+	ReleaseTimes            map[string]string
 	CheckedAt               time.Time
 }
 
@@ -621,6 +795,18 @@ func GetReleaseCatalog(ctx context.Context, reportedVersions map[string]string) 
 	remoteStable, remoteSnapshot, checkedAt, ok := fetchLatestReleaseCatalog(ctx)
 	fallbackStable := selectFallbackAgentVersion(reportedVersions)
 	fallbackSnapshot := selectFallbackSnapshotVersion(reportedVersions)
+	versionsToLookup := make([]string, 0, len(reportedVersions))
+	for _, ver := range reportedVersions {
+		versionsToLookup = append(versionsToLookup, ver)
+	}
+	rawTimes := GetReleaseTimes(ctx, versionsToLookup...)
+	var releaseTimes map[string]string
+	if len(rawTimes) > 0 {
+		releaseTimes = make(map[string]string, len(rawTimes))
+		for k, ts := range rawTimes {
+			releaseTimes[k] = ts.UTC().Format(time.RFC3339)
+		}
+	}
 	hasRemote := remoteStable != "" || remoteSnapshot != ""
 	var source string
 	switch {
@@ -639,6 +825,7 @@ func GetReleaseCatalog(ctx context.Context, reportedVersions map[string]string) 
 		Source:                  source,
 		FallbackVersion:         fallbackStable,
 		FallbackSnapshotVersion: fallbackSnapshot,
+		ReleaseTimes:            releaseTimes,
 		CheckedAt:               checkedAt,
 	}
 }

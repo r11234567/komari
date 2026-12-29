@@ -232,3 +232,81 @@ func TestLatestAgentReleaseHandlesLargePayloadAndShortErrorCache(t *testing.T) {
 		t.Fatalf("expected 3 HTTP hits after recovery, got %d", hits)
 	}
 }
+
+func TestValidateTargetForNodeWithReleaseTimesAndCatalog(t *testing.T) {
+	published := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	times := map[string]time.Time{"1.3.0": published}
+	node := NodeInfo{UUID: "node-1", OS: "Debian GNU/Linux 12", Virtualization: "kvm", Version: "1.3.0"}
+
+	if err := ValidateTargetForNodeWithReleaseTimes(node, "Snapshot-2612290514", times); err != nil {
+		t.Fatalf("expected newer snapshot to be allowed: %v", err)
+	}
+	if err := ValidateTargetForNodeWithReleaseTimes(node, "Snapshot-2612270514", times); err == nil || !strings.Contains(err.Error(), "older snapshot") {
+		t.Fatalf("expected older snapshot to be rejected as downgrade, got: %v", err)
+	}
+	if err := ValidateTargetForNodeWithReleaseTimes(node, "Snapshot-2612290514", nil); err == nil || !strings.Contains(err.Error(), "refusing to switch") {
+		t.Fatalf("expected missing release time to keep conservative refusal, got: %v", err)
+	}
+
+	origStableURL := latestStableReleaseURL
+	origListURL := latestReleaseURL
+	origTagBase := latestReleaseTagURLBase
+	origClient := latestReleaseClient
+	t.Cleanup(func() {
+		latestStableReleaseURL = origStableURL
+		latestReleaseURL = origListURL
+		latestReleaseTagURLBase = origTagBase
+		latestReleaseClient = origClient
+		latestCache.mu.Lock()
+		latestCache.tag = ""
+		latestCache.snapshotTag = ""
+		latestCache.releaseTimes = nil
+		latestCache.tagMissAt = nil
+		latestCache.checkedAt = time.Time{}
+		latestCache.lastSuccess = false
+		latestCache.mu.Unlock()
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/latest":
+			_, _ = w.Write([]byte(`{"tag_name":"1.3.0","published_at":"2026-12-28T12:00:00Z"}`))
+		case "/list":
+			_, _ = w.Write([]byte(`[
+				{"tag_name":"Snapshot-2612290514","prerelease":true,"published_at":"2026-12-29T05:14:00Z"},
+				{"tag_name":"1.3.0","published_at":"2026-12-28T12:00:00Z"}
+			]`))
+		case "/tags/1.2.105", "/tags/v1.2.105":
+			_, _ = w.Write([]byte(`{"tag_name":"1.2.105","published_at":"2026-12-25T08:00:00Z"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	latestStableReleaseURL = srv.URL + "/latest"
+	latestReleaseURL = srv.URL + "/list"
+	latestReleaseTagURLBase = srv.URL + "/tags/"
+	latestReleaseClient = srv.Client()
+
+	latestCache.mu.Lock()
+	latestCache.tag = ""
+	latestCache.snapshotTag = ""
+	latestCache.releaseTimes = nil
+	latestCache.tagMissAt = nil
+	latestCache.checkedAt = time.Time{}
+	latestCache.lastSuccess = false
+	latestCache.mu.Unlock()
+
+	cat := GetReleaseCatalog(t.Context(), map[string]string{"n1": "1.3.0", "n2": "1.2.105"})
+	if cat.Source != "github" {
+		t.Fatalf("got source=%q, want github", cat.Source)
+	}
+	if cat.ReleaseTimes["1.3.0"] != "2026-12-28T12:00:00Z" {
+		t.Fatalf("missing/wrong 1.3.0 release time: %+v", cat.ReleaseTimes)
+	}
+	if cat.ReleaseTimes["1.2.105"] != "2026-12-25T08:00:00Z" {
+		t.Fatalf("missing/wrong 1.2.105 release time: %+v", cat.ReleaseTimes)
+	}
+}
