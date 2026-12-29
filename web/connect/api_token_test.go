@@ -25,6 +25,7 @@ import (
 	"github.com/komari-monitor/komari/web/security"
 	adminv1 "github.com/r11234567/komari-proto/gen/go/komari/admin/v1"
 	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
+	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -263,4 +264,108 @@ func TestApiAuthenticationPreservesPluginOwnedForeignBearer(t *testing.T) {
 		router.ServeHTTP(response, request)
 		require.Equal(t, test.status, response.Code, response.Body.String())
 	}
+}
+
+func TestApiTokenPluginsReadListsPluginsWithoutLeakingLogsOrConfig(t *testing.T) {
+	ctx, owner, _ := actionFixture(t)
+	_, secret, err := apitokens.Create(ctx, owner, apitokens.Policy{
+		Name:      "plugins-reader",
+		Scopes:    []string{rpc.ScopePluginsRead},
+		AllAgents: true,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, "")
+	require.NoError(t, err)
+	router := gin.New()
+	router.Use(api.APIAuthenticationMiddleware(), security.NewCorsController(true, "").Middleware(), api.IdentityMiddleware(), api.PrivateSiteMiddleware())
+	Register(router)
+	invoke := func(path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Connect-Protocol-Version", "1")
+		request.Header.Set("Authorization", "Bearer "+secret)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+	listResp := invoke("/komari.plugin.v1.PluginService/ListPlugins", "{}")
+	require.Equal(t, http.StatusOK, listResp.Code, listResp.Body.String())
+	require.Equal(t, http.StatusForbidden, invoke("/komari.plugin.v1.PluginService/GetPluginLogs", `{"shortName":"demo"}`).Code)
+	require.Equal(t, http.StatusForbidden, invoke("/komari.plugin.v1.PluginService/GetPluginConfiguration", `{"shortName":"demo"}`).Code)
+}
+
+func TestApiTokenListPingTasksEnforcesNodeAllowlistForDefaultOnTasks(t *testing.T) {
+	ctx, owner, _ := actionFixture(t)
+	nodeA, _, err := clients.CreateClient()
+	require.NoError(t, err)
+	nodeB, _, err := clients.CreateClient()
+	require.NoError(t, err)
+	db := dbcore.GetDBInstance()
+	taskRows := []models.PingTask{
+		{Name: "ping-default-on-B", DefaultOn: true, Clients: models.StringArray{nodeB}, Type: "icmp", Target: "1.1.1.1", Interval: 60},
+		{Name: "ping-manual-B", DefaultOn: false, Clients: models.StringArray{nodeB}, Type: "icmp", Target: "1.0.0.1", Interval: 60},
+		{Name: "ping-default-on-A", DefaultOn: true, Clients: models.StringArray{nodeA}, Type: "icmp", Target: "8.8.8.8", Interval: 60},
+		{Name: "ping-default-on-empty", DefaultOn: true, Clients: models.StringArray{}, Type: "icmp", Target: "9.9.9.9", Interval: 60},
+	}
+	require.NoError(t, db.Create(&taskRows).Error)
+	t.Cleanup(func() {
+		for _, task := range taskRows {
+			db.Delete(&models.PingTask{}, task.Id)
+		}
+	})
+
+	_, secretA, err := apitokens.Create(ctx, owner, apitokens.Policy{
+		Name:      "latency-node-a",
+		Scopes:    []string{rpc.ScopeLatencyRead},
+		AgentIDs:  []string{nodeA},
+		AllAgents: false,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, "")
+	require.NoError(t, err)
+	_, secretAll, err := apitokens.Create(ctx, owner, apitokens.Policy{
+		Name:      "latency-all",
+		Scopes:    []string{rpc.ScopeLatencyRead},
+		AllAgents: true,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, "")
+	require.NoError(t, err)
+
+	router := gin.New()
+	router.Use(api.APIAuthenticationMiddleware(), security.NewCorsController(true, "").Middleware(), api.IdentityMiddleware(), api.PrivateSiteMiddleware())
+	Register(router)
+	listNames := func(secret string) []string {
+		request := httptest.NewRequest(http.MethodPost, "/komari.metrics.v1.MetricsService/ListPingTasks", strings.NewReader("{}"))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Connect-Protocol-Version", "1")
+		request.Header.Set("Authorization", "Bearer "+secret)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var decoded struct {
+			Tasks []struct {
+				Name string `json:"name"`
+			} `json:"tasks"`
+		}
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &decoded))
+		names := make([]string, 0, len(decoded.Tasks))
+		for _, task := range decoded.Tasks {
+			names = append(names, task.Name)
+		}
+		return names
+	}
+
+	require.Equal(t, []string{"ping-default-on-A"}, listNames(secretA))
+	allNames := listNames(secretAll)
+	require.ElementsMatch(t, []string{"ping-default-on-B", "ping-manual-B", "ping-default-on-A", "ping-default-on-empty"}, allNames)
+
+	expiredCtx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{
+		Principal: rpc.NewAPITokenPrincipal(rpc.APITokenPolicy{
+			ID:        "tok-expired",
+			Scopes:    []string{rpc.ScopeLatencyRead},
+			AllAgents: true,
+			ExpiresAt: time.Now().Add(-time.Minute),
+		}),
+	})
+	expiredResp, err := (&metricsService{}).ListPingTasks(expiredCtx, connect.NewRequest(&metricsv1.ListPingTasksRequest{}))
+	require.NoError(t, err)
+	require.Empty(t, expiredResp.Msg.Tasks)
 }

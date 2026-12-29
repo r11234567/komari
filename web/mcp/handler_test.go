@@ -127,4 +127,32 @@ func TestMCPEndpointAuthAndProtocol(t *testing.T) {
 	require.NoError(t, json.Unmarshal(crossNodeRec.Body.Bytes(), &crossResp))
 	require.True(t, crossResp.Result.IsError)
 	require.Contains(t, crossResp.Result.Content[0].Text, errForbiddenTool.Error())
+
+	// plugins:read PAT must be able to call list_plugins without admin role error.
+	pluginToken := rpc.NewAPITokenPrincipal(rpc.APITokenPolicy{
+		ID:        "tok-plugins",
+		Scopes:    []string{rpc.ScopePluginsRead},
+		AllAgents: true,
+		ExpiresAt: time.Now().Add(time.Hour),
+	})
+	pluginAuthed := setupMCPRouter(pluginToken)
+	pluginRec := postMCP(pluginAuthed, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_plugins"},
+	})
+	require.Equal(t, http.StatusOK, pluginRec.Code)
+	var pluginResp struct {
+		Error  *rpcError `json:"error"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(pluginRec.Body.Bytes(), &pluginResp))
+	require.Nil(t, pluginResp.Error)
+	require.False(t, pluginResp.Result.IsError, "list_plugins failed: %+v", pluginResp.Result.Content)
 }

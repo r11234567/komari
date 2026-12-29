@@ -243,6 +243,8 @@ func TestPrivilegedCORSSeparation(t *testing.T) {
 	}))
 	privilegedPaths := []string{
 		"/api/admin/settings",
+		"/api/mcp",
+		"/api/mcp/stream",
 		"/komari.browser.v1.BrowserService/GetPublicInfo",
 		"/api/me",
 		"/api/login",
@@ -277,6 +279,23 @@ func TestPrivilegedCORSSeparation(t *testing.T) {
 		if rec := performCORSRequest(r, http.MethodGet, "https://panel.example"+path, "panel.example", "https://evil.example"); rec.Code != http.StatusOK {
 			t.Fatalf("public path %s with CorsOriginCheckEnabled=false = %d, want 200", path, rec.Code)
 		}
+	}
+
+	// Verify /api/mcp POST stays isolated from mutable publicCors allowlists.
+	mcpRouter := gin.New()
+	mcpPanelCors := NewCorsController(true, "").WithTrustedOrigins("https://panel.example")
+	mcpPublicCors := NewCorsController(true, "https://evil.example").WithTrustedOrigins("https://panel.example")
+	mcpRouter.Use(mcpPanelCors.MiddlewareFor(IsPrivilegedAPIPath))
+	mcpRouter.Use(mcpPublicCors.MiddlewareFor(func(path string) bool {
+		return IsAPIPath(path) && !IsPrivilegedAPIPath(path)
+	}))
+	mcpRouter.POST("/api/mcp", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	if rec := performCORSRequest(mcpRouter, http.MethodPost, "https://panel.example/api/mcp", "panel.example", "https://evil.example"); rec.Code != http.StatusForbidden || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("POST /api/mcp from allowlisted publicCors origin = %d (ACAO=%q), want 403 empty", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rec := performCORSRequest(mcpRouter, http.MethodPost, "https://panel.example/api/mcp", "panel.example", ""); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/mcp without Origin = %d, want 200", rec.Code)
 	}
 }
 

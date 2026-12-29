@@ -208,6 +208,7 @@ func IsAPIPath(path string) bool {
 // a mutable public CORS allowlist.
 func IsPrivilegedAPIPath(path string) bool {
 	return path == "/api/admin" || strings.HasPrefix(path, "/api/admin/") ||
+		path == "/api/mcp" || strings.HasPrefix(path, "/api/mcp/") ||
 		strings.HasPrefix(path, "/komari.") ||
 		path == "/api/me" ||
 		path == "/api/login" || path == "/api/logout" ||

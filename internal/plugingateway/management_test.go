@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
@@ -76,5 +77,73 @@ func TestManifestLookupPreservesErrorClassification(t *testing.T) {
 	_, _, err := Configuration(ctx, "missing-plugin")
 	if !errors.Is(err, ErrManifestLookup) {
 		t.Fatalf("manifest error lost classification: %v", err)
+	}
+}
+
+func TestPluginListAllowsPluginsReadAPITokenOnly(t *testing.T) {
+	validToken := rpc.NewAPITokenPrincipal(rpc.APITokenPolicy{
+		ID:        "tok-plugins-read",
+		Scopes:    []string{rpc.ScopePluginsRead},
+		AllAgents: true,
+		ExpiresAt: time.Now().Add(time.Hour),
+	})
+	ctx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: validToken})
+	if _, err := List(ctx); err != nil {
+		t.Fatalf("List with valid plugins:read token failed: %v", err)
+	}
+	if _, err := Logs(ctx, "example"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("Logs with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+	if _, _, err := Configuration(ctx, "example"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("Configuration with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+	if err := SaveConfiguration(ctx, "example", nil); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("SaveConfiguration with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+	if err := SetEnabled(ctx, "example", true); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("SetEnabled with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+	if err := Delete(ctx, "example"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("Delete with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+	if err := Uninstall(ctx, "example", true); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("Uninstall with plugins:read token: got %v, want ErrPermissionDenied", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := List(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled List: got %v, want context.Canceled", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		principal *rpc.Principal
+	}{
+		{
+			name: "other scope",
+			principal: rpc.NewAPITokenPrincipal(rpc.APITokenPolicy{
+				ID:        "tok-nodes-only",
+				Scopes:    []string{rpc.ScopeNodesRead},
+				AllAgents: true,
+				ExpiresAt: time.Now().Add(time.Hour),
+			}),
+		},
+		{
+			name: "expired plugins:read",
+			principal: rpc.NewAPITokenPrincipal(rpc.APITokenPolicy{
+				ID:        "tok-plugins-expired",
+				Scopes:    []string{rpc.ScopePluginsRead},
+				AllAgents: true,
+				ExpiresAt: time.Now().Add(-time.Minute),
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deniedCtx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{Principal: tc.principal})
+			if _, err := List(deniedCtx); !errors.Is(err, ErrPermissionDenied) {
+				t.Fatalf("List(%s): got %v, want ErrPermissionDenied", tc.name, err)
+			}
+		})
 	}
 }
