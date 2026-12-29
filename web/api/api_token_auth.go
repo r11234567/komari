@@ -202,7 +202,7 @@ func APIAuthenticationMiddleware(pluginRoute ...func(method, pattern string) boo
 		}
 		SetPrincipal(c, principal)
 		security.SetPrincipalHeader(c, principal)
-		if !principal.AllowsAPIProcedure(c.Request.URL.Path) {
+		if !principal.AllowsAPIRequest(c.Request.Method, c.Request.URL.Path) {
 			security.AbortRequest(c, http.StatusForbidden, "API token lacks permission for this procedure")
 			return
 		}

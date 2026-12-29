@@ -580,8 +580,22 @@ func (s *metricsService) ListPingTasks(ctx context.Context, _ *connect.Request[m
 	if err != nil {
 		return nil, connectError(connect.CodeInternal, err)
 	}
+	meta := rpc.MetaFromContext(ctx)
+	isToken := meta != nil && meta.Principal != nil && meta.Principal.APIToken != nil
 	result := make([]*metricsv1.PingTask, 0, len(taskList))
 	for _, task := range taskList {
+		if isToken && !task.DefaultOn {
+			allowed := false
+			for _, id := range task.Clients {
+				if meta.Principal.AllowsAgent(id) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				continue
+			}
+		}
 		result = append(result, &metricsv1.PingTask{TaskId: uint64(task.Id), Name: task.Name, Type: task.Type, Interval: durationpb.New(time.Duration(max(task.Interval, 0)) * time.Second)})
 	}
 	return connect.NewResponse(&metricsv1.ListPingTasksResponse{Tasks: result}), nil
