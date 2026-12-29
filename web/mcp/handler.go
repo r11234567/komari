@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -119,10 +120,11 @@ func defaultTools() []toolSpec {
 			Description: "Query performance metric time series for authorized nodes.",
 			Scope:       rpc.ScopeMetricsRead,
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"metric_names"},
 				"properties": map[string]any{
 					"agent_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"metric_names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"metric_names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1},
 					"hours":        map[string]any{"type": "integer", "minimum": 1, "maximum": 168, "default": 1},
 					"max_points":   map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "default": 120},
 				},
@@ -248,6 +250,13 @@ func defaultTools() []toolSpec {
 	}
 }
 
+func toolAvailable(p *rpc.Principal, tool toolSpec) bool {
+	if tool.Scope == rpc.ScopeQGAArchivesRead {
+		return p != nil && p.APIToken != nil && p.HasAPIScope(rpc.ScopeQGAArchivesRead)
+	}
+	return p != nil && p.HasAPIScope(tool.Scope)
+}
+
 // Register mounts the read-only Streamable HTTP MCP endpoint at /api/mcp.
 func Register(r *gin.Engine) {
 	tools := defaultTools()
@@ -285,7 +294,7 @@ func Register(r *gin.Engine) {
 			c.JSON(http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "invalid JSON-RPC 2.0 request"}})
 			return
 		}
-		if req.Method == "notifications/initialized" {
+		if len(bytes.TrimSpace(req.ID)) == 0 || strings.HasPrefix(req.Method, "notifications/") {
 			c.Status(http.StatusAccepted)
 			return
 		}
@@ -305,7 +314,7 @@ func Register(r *gin.Engine) {
 		case "tools/list":
 			visible := make([]toolSpec, 0, len(tools))
 			for _, tool := range tools {
-				if p.HasAPIScope(tool.Scope) {
+				if toolAvailable(p, tool) {
 					visible = append(visible, tool)
 				}
 			}
@@ -324,8 +333,12 @@ func Register(r *gin.Engine) {
 				c.JSON(http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + call.Name}})
 				return
 			}
-			if !p.HasAPIScope(tool.Scope) {
-				c.JSON(http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32003, Message: errForbiddenTool.Error()}})
+			if !toolAvailable(p, tool) {
+				msg := errForbiddenTool.Error()
+				if tool.Scope == rpc.ScopeQGAArchivesRead && p.APIToken == nil {
+					msg = "download_qga_archive requires an API token with qga:archives:read scope"
+				}
+				c.JSON(http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32003, Message: msg}})
 				return
 			}
 			callCtx, cancel := context.WithTimeout(c.Request.Context(), toolCallTimeout)
