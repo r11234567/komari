@@ -4,6 +4,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -218,12 +219,13 @@ func TestRelayWorkerUpgradeKeepaliveAndControlFrames(t *testing.T) {
 
 	t.Run("rejects invalid frame type and oversized control frame", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			kind int
-			data []byte
+			name    string
+			kind    int
+			data    []byte
+			wantErr string
 		}{
-			{name: "unknown frame type", kind: 99, data: nil},
-			{name: "oversized ping", kind: websocket.PingMessage, data: make([]byte, 126)},
+			{name: "unknown frame type", kind: 99, wantErr: "invalid plugin WebSocket frame type"},
+			{name: "oversized ping", kind: websocket.PingMessage, data: make([]byte, 126), wantErr: "plugin stream body exceeds its limit"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				hostConn, workerConn := unixSocketPair(t)
@@ -236,10 +238,17 @@ func TestRelayWorkerUpgradeKeepaliveAndControlFrames(t *testing.T) {
 				defer client.Close()
 				waitWorkerReady(t, workerConn)
 
-				require.NoError(t, writeWorkerWSMessage(workerConn, tc.kind, tc.data))
+				// The relay can close immediately after reading an oversized length.
+				// Queue the whole fixture in one write so its payload cannot race
+				// that close, and require the precise protocol rejection below.
+				frame := binary.BigEndian.AppendUint32([]byte{byte(tc.kind)}, uint32(len(tc.data)))
+				frame = append(frame, tc.data...)
+				n, err := workerConn.Write(frame)
+				require.NoError(t, err)
+				require.Equal(t, len(frame), n)
 				select {
 				case err := <-relayErr:
-					require.Error(t, err)
+					require.EqualError(t, err, tc.wantErr)
 				case <-time.After(2 * time.Second):
 					t.Fatalf("relayWorkerUpgrade did not reject %s", tc.name)
 				}
