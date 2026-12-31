@@ -15,6 +15,7 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/database/trafficledger"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/pkg/selfupdate"
 	"github.com/komari-monitor/komari/protocol/v1"
@@ -31,7 +32,7 @@ type pingStat struct {
 	Name   string  `json:"name"`
 	Latest int     `json:"latest"`
 	Avg    int     `json:"avg"`
-	Tail   float64 `json:"tail"` // (P99-P50)/P50
+	Tail   float64 `json:"tail"` // metric.PingVolatility
 	Loss   float64 `json:"loss"` // 丢包率 %
 	Min    int     `json:"min"`
 	Max    int     `json:"max"`
@@ -101,7 +102,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 			values = append(values, r.Value)
 			sum += r.Value
 			valid++
-			if minLat == 0 || r.Value < minLat {
+			if valid == 1 || r.Value < minLat {
 				minLat = r.Value
 			}
 			if r.Value > maxLat {
@@ -143,10 +144,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 			p50 = percentile(values, 0.50)
 			p99 = percentile(values, 0.99)
 		}
-		tail := 0.0
-		if p50 > 0 && p99 >= p50 {
-			tail = float64(p99-p50) / float64(p50)
-		}
+		tail := metric.PingVolatility(valid, float64(p50), float64(p99))
 		lossRate := 0.0
 		if total > 0 {
 			lossRate = float64(lossCount) / float64(total) * 100

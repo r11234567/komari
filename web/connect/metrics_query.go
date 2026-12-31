@@ -893,8 +893,8 @@ func connectPingStats(agentID string, summary metric.SeriesSummary, tasksByID ma
 		if stat.Latest == nil {
 			stat.Latest = aggregateLatest(avg[id])
 		}
-		if stat.P50 != nil && stat.P99 != nil && *stat.P50 > 0 && *stat.P99 >= *stat.P50 {
-			stat.P99P50Ratio = (*stat.P99 - *stat.P50) / math.Max(math.Min(*stat.P50, 50), 10)
+		if stat.P50 != nil && stat.P99 != nil {
+			stat.P99P50Ratio = metric.PingVolatility(valid, *stat.P50, *stat.P99)
 		}
 		if task, ok := tasksByID[id]; ok {
 			stat.Name, stat.Type, stat.ProbeInterval = task.Name, task.Type, durationpb.New(time.Duration(max(task.Interval, 0))*time.Second)
