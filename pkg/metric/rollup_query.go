@@ -636,6 +636,10 @@ func (s *Store) Series(ctx context.Context, query AggregateQuery, now time.Time)
 // Compatible raw filters share QueryBatch, while multiple aggregations of the
 // same physical series share one bucket state.
 func (s *Store) SeriesBatch(ctx context.Context, queries []AggregateQuery, now time.Time) ([][]AggregatePoint, error) {
+	return s.seriesBatch(ctx, queries, now, false)
+}
+
+func (s *Store) seriesBatch(ctx context.Context, queries []AggregateQuery, now time.Time, wholeWindow bool) ([][]AggregatePoint, error) {
 	if t := s.telemetry.Load(); t != nil {
 		return t.SeriesBatch(ctx, queries, now)
 	}
@@ -656,7 +660,7 @@ func (s *Store) SeriesBatch(ctx context.Context, queries []AggregateQuery, now t
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return s.seriesBatchWithinGate(ctx, queries, now)
+	return s.seriesBatchWithinGate(ctx, queries, now, wholeWindow)
 }
 
 // SeriesSummary contains the aggregate views used by the ping statistics API.
@@ -708,7 +712,9 @@ func (s *Store) PingSummariesForEntities(ctx context.Context, q AggregateQuery, 
 			queries[i] = q
 			queries[i].EntityID = id
 		}
-		values, err := s.PingSeriesSummaryBatch(ctx, queries, now)
+		// The card needs one distribution per task, independent of chart
+		// resolution. Keep the planned interval for physical reads.
+		values, err := s.pingSeriesSummaryBatch(ctx, queries, now, true)
 		if err != nil {
 			return out, err
 		}

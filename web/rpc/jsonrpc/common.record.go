@@ -9,6 +9,7 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	recordsdb "github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
+	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -311,7 +312,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				valid++
 				sum += r.Value
 				latencies = append(latencies, r.Value)
-				if minLat == 0 || r.Value < minLat {
+				if valid == 1 || r.Value < minLat {
 					minLat = r.Value
 				}
 				if r.Value > maxLat {
@@ -353,12 +354,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				p50 = getPercentileInt(latencies, 0.50)
 				p99 = getPercentileInt(latencies, 0.99)
 			}
-			ratio := 0.0
-			if p50 > 0 && p99 >= p50 {
-				jitterMs := float64(p99 - p50)
-				adjustedBase := math.Max(math.Min(float64(p50), 50.0), 10.0)
-				ratio = jitterMs / adjustedBase
-			}
+			ratio := metric.PingVolatility(valid, float64(p50), float64(p99))
 			lossRate := 0.0
 			if total > 0 {
 				lossRate = float64(lossCount) / float64(total) * 100

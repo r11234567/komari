@@ -17,20 +17,21 @@ type seriesBatchKey struct {
 }
 
 type seriesBatchGroup struct {
-	key        seriesBatchKey
-	query      AggregateQuery
-	policy     RollupPolicy
-	indices    []int
-	rawOnly    bool
-	needDigest bool
-	hasRate    bool
+	key         seriesBatchKey
+	query       AggregateQuery
+	policy      RollupPolicy
+	indices     []int
+	rawOnly     bool
+	needDigest  bool
+	hasRate     bool
+	wholeWindow bool
 }
 
 // seriesBatchWithinGate evaluates compatible aggregation views from a shared
 // physical read. Raw-only groups from every metric and entity are loaded by a
 // single QueryBatch call; rollup-backed groups share one collected bucket state
 // across all requested aggregations of the same physical series.
-func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQuery, now time.Time) ([][]AggregatePoint, error) {
+func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQuery, now time.Time, wholeWindow bool) ([][]AggregatePoint, error) {
 	physical := append([]AggregateQuery(nil), queries...)
 	virtualLoss := make([]bool, len(physical))
 	for index := range physical {
@@ -58,7 +59,7 @@ func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQu
 		}
 		group := groups[key]
 		if group == nil {
-			group = &seriesBatchGroup{key: key, query: query, policy: s.rollupPolicyForMetric(ctx, query.MetricName)}
+			group = &seriesBatchGroup{wholeWindow: wholeWindow, key: key, query: query, policy: s.rollupPolicyForMetric(ctx, query.MetricName)}
 			groups[key] = group
 			order = append(order, key)
 		}
@@ -140,7 +141,28 @@ func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQu
 	return result, nil
 }
 
+// Merge counts, moments and digests in time order before projecting
+// percentiles and standard deviation. Neither statistic can be averaged.
+func mergePingWindow(buckets map[rollupKey]*rollupBucket, start time.Time) map[rollupKey]*rollupBucket {
+	keys := make([]rollupKey, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sortRollupKeys(keys)
+	out := make(map[rollupKey]*rollupBucket)
+	for _, k := range keys {
+		b := buckets[k]
+		k.bucket = start.UnixNano()
+		if out[k] == nil {
+			out[k] = &rollupBucket{tagsHash: b.tagsHash, tagsJSON: b.tagsJSON}
+		}
+		out[k].mergeStored(b)
+	}
+	return out
+}
+
 func (s *Store) buildSeriesBatchGroup(result [][]AggregatePoint, physical []AggregateQuery, virtualLoss []bool, group *seriesBatchGroup, raw []Point, buckets map[rollupKey]*rollupBucket) error {
+	mergeWindow := group.wholeWindow
 	for _, queryIndex := range group.indices {
 		query := physical[queryIndex]
 		var points []AggregatePoint
@@ -149,13 +171,17 @@ func (s *Store) buildSeriesBatchGroup(result [][]AggregatePoint, physical []Aggr
 		// is reserved for stored rollups, where the original values no longer
 		// exist. This keeps raw P50/P99 bit-for-bit compatible.
 		if raw != nil && (query.Aggregation == AggRate || query.Aggregation == aggPingLossRate || isPercentile(query.Aggregation)) {
-			points, err = AggregatePoints(raw, query)
+			points, err = aggregatePoints(raw, query, group.wholeWindow)
 		} else {
 			if buckets == nil {
 				buckets, err = foldRawPoints(nil, raw, group.query.Interval, s.cfg.RollupPolicy.compression(), group.query.PreserveSeries, false)
 				if err != nil {
 					return err
 				}
+			}
+			if mergeWindow {
+				buckets = mergePingWindow(buckets, group.query.Start)
+				mergeWindow = false
 			}
 			points, err = rollupGroupsToPoints(buckets, query)
 		}
@@ -175,6 +201,10 @@ func (s *Store) buildSeriesBatchGroup(result [][]AggregatePoint, physical []Aggr
 // view for multiple entity filters through SeriesBatch. Results preserve the
 // input order and the existing SeriesSummary contract.
 func (s *Store) PingSeriesSummaryBatch(ctx context.Context, queries []AggregateQuery, now time.Time) ([]SeriesSummary, error) {
+	return s.pingSeriesSummaryBatch(ctx, queries, now, false)
+}
+
+func (s *Store) pingSeriesSummaryBatch(ctx context.Context, queries []AggregateQuery, now time.Time, wholeWindow bool) ([]SeriesSummary, error) {
 	if t := s.telemetry.Load(); t != nil {
 		if len(queries) > 64 {
 			return nil, ErrTelemetryBackpressure
@@ -202,7 +232,7 @@ func (s *Store) PingSeriesSummaryBatch(ctx context.Context, queries []AggregateQ
 		loss.Aggregation = AggAvg
 		flat = append(flat, loss)
 	}
-	series, err := s.SeriesBatch(ctx, flat, now)
+	series, err := s.seriesBatch(ctx, flat, now, wholeWindow)
 	if err != nil {
 		return nil, err
 	}

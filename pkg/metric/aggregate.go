@@ -22,6 +22,10 @@ type aggregateGroupKey struct {
 //
 // AggregatePoints 在内存中按查询配置将原始点分桶并聚合。
 func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, error) {
+	return aggregatePoints(points, query, false)
+}
+
+func aggregatePoints(points []Point, query AggregateQuery, wholeWindow bool) ([]AggregatePoint, error) {
 	if err := query.Validate(); err != nil {
 		return nil, err
 	}
@@ -44,7 +48,10 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 		if err != nil {
 			return nil, err
 		}
-		bucket := alignTime(point.Timestamp, query.Interval).UnixNano()
+		bucket := query.Start.UnixNano()
+		if !wholeWindow {
+			bucket = alignTime(point.Timestamp, query.Interval).UnixNano()
+		}
 		series := aggregateSeriesKey{
 			metricName: point.MetricName,
 			entityID:   point.EntityID,

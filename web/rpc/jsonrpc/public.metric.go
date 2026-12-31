@@ -1031,9 +1031,8 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 			stat.Type = task.Type
 			stat.Interval = task.Interval
 		}
-		if p50 != nil && p99 != nil && *p50 > 0 && *p99 >= *p50 {
-			adjustedBase := math.Max(math.Min(*p50, 50.0), 10.0)
-			stat.P99P50Ratio = (*p99 - *p50) / adjustedBase
+		if p50 != nil && p99 != nil {
+			stat.P99P50Ratio = metric.PingVolatility(valid, *p50, *p99)
 		}
 		out = append(out, stat)
 	}
